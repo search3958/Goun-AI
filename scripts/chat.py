@@ -15,7 +15,11 @@
   python scripts/chat.py --bundle outputs/kouun-0.05b --mode raw --prompt "孤雲LLMは"
 
 デバイスは Mac なら MPS (無ければ CPU)、GPU があれば CUDA を自動選択。
-対話中コマンド: /mode qa_ja|qa_en|raw, /temp 0.8, /top_p 0.9, /max 128, /seed 1234, /help, /quit
+対話中コマンド: /mode qa_ja|qa_en|raw, /temp 0.6, /top_p 0.9, /top_k 40, /rep 1.15, /max 128, /seed 1234, /help, /quit
+
+生成の既定値: temperature=0.6, top_p=0.9, top_k=40, repetition_penalty=1.15。
+qa_ja / qa_en / qa_code では「\\n## 指示」「\\n## Instruction」「\\n## 回答」「\\n## Response」を
+停止文字列として自動適用し（--no-stop で無効化）、出力が別の質問形式に混線するのを防ぎます。
 """
 from __future__ import annotations
 
@@ -33,13 +37,19 @@ import torch  # noqa: E402
 from kouun.generate import build_allowed_mask, format_prompt, generate, load_tokenizer  # noqa: E402
 from kouun.io_utils import detect_device, dtype_from_str, load_bundle, prepare_for_inference  # noqa: E402
 
+# qa_ja / qa_en / qa_code で生成が別の質問・回答ヘッダに混線したらそこで止める停止文字列
+STOP_STRINGS = ["\n## 指示", "\n## Instruction", "\n## 回答", "\n## Response"]
+
 HELP_TEXT = """コマンド:
   /mode qa_ja|qa_en|raw   プロンプト形式を切替（qa_ja=「## 指示 … ## 回答」, qa_en=「## Instruction … ## Response」, raw=そのまま）
-  /temp <値>              temperature (0 で greedy)
-  /top_p <値>             top_p
+  /temp <値>              temperature (0 で greedy, 既定 0.6)
+  /top_p <値>             top_p (既定 0.9)
+  /topk <値>              top_k (0 で無効, 既定 40)
+  /rep <値>               repetition_penalty (1.0 で無効, 既定 1.15)
   /max <値>               最大生成トークン数
   /seed <値>              乱数シード (none で無効)
   /raw <テキスト>         mode に関係なく raw プロンプトで生成
+  /stop on|off            停止文字列（## 指示 等での自動停止）の ON/OFF
   /help                   このヘルプ
   /quit, /exit            終了"""
 
@@ -51,8 +61,13 @@ def main(argv=None):
     p.add_argument("--tokenizer", type=str, default=None, help="tokenizer.json を別の場所から読む場合")
     p.add_argument("--mode", default="qa_ja", choices=["qa_ja", "qa_en", "qa_code", "raw"],
                    help="プロンプト形式 (既定 qa_ja)")
-    p.add_argument("--temperature", type=float, default=0.8, help="0 で greedy (既定 0.8)")
-    p.add_argument("--top-p", type=float, default=0.9)
+    p.add_argument("--temperature", type=float, default=0.6, help="0 で greedy (既定 0.6)")
+    p.add_argument("--top-p", type=float, default=0.9, help="top_p (既定 0.9)")
+    p.add_argument("--top-k", type=int, default=40, help="上位 k トークンだけからサンプル (0 で無効, 既定 40)")
+    p.add_argument("--repetition-penalty", type=float, default=1.15,
+                   help="繰り返しペナルティ (1.0 で無効, 既定 1.15)")
+    p.add_argument("--no-stop", action="store_true",
+                   help="qa_ja/qa_en/qa_code の自動停止文字列（## 指示 等）を使わない")
     p.add_argument("--max-new-tokens", type=int, default=128)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--device", default="auto", help="auto | cpu | mps | cuda | cuda:N")
@@ -84,18 +99,27 @@ def main(argv=None):
     print(f"孤雲LLM 読込完了: bundle={args.bundle} config={cfg.name} weights={info['format']} "
           f"device={device} dtype={next(model.parameters()).dtype} vocab={vocab_actual:,}/{cfg.vocab_size:,} "
           f"max_seq_len={cfg.max_seq_len}", flush=True)
+    print(f"生成設定: temp={args.temperature}  top_p={args.top_p}  top_k={args.top_k}  "
+          f"rep={args.repetition_penalty}  max_new={args.max_new_tokens}  "
+          f"stop={'off' if args.no_stop else 'on'}", flush=True)
 
     state = {
         "mode": args.mode, "temperature": args.temperature, "top_p": args.top_p,
+        "top_k": args.top_k, "repetition_penalty": args.repetition_penalty,
+        "use_stop": not args.no_stop,
         "max_new_tokens": args.max_new_tokens, "seed": args.seed,
     }
 
-    def ask(text: str, raw: bool = False) -> str:
+    def ask(text: str, raw: bool = False):
+        mode = "raw" if raw else state["mode"]
         prompt = text if raw else format_prompt(text, state["mode"])
+        stops = STOP_STRINGS if (state["use_stop"] and mode in ("qa_ja", "qa_en", "qa_code")) else None
         t0 = time.time()
         out = generate(
             model, tok, prompt, max_new_tokens=state["max_new_tokens"],
-            temperature=state["temperature"], top_p=state["top_p"], seed=state["seed"],
+            temperature=state["temperature"], top_p=state["top_p"],
+            top_k=state["top_k"], repetition_penalty=state["repetition_penalty"],
+            stop_strings=stops, seed=state["seed"],
             allowed_mask=allowed_mask, device=device,
             bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id,
         )
@@ -122,8 +146,12 @@ def main(argv=None):
         return
 
     # ---- 対話ループ ----
-    print(f"モード={state['mode']}  temp={state['temperature']}  top_p={state['top_p']}  "
-          f"max_new={state['max_new_tokens']}  (/help でコマンド一覧, /quit で終了)", flush=True)
+    def config_line() -> str:
+        return (f"モード={state['mode']}  temp={state['temperature']}  top_p={state['top_p']}  "
+                f"top_k={state['top_k']}  rep={state['repetition_penalty']}  "
+                f"max_new={state['max_new_tokens']}  stop={'on' if state['use_stop'] else 'off'}")
+
+    print(f"{config_line()}  (/help でコマンド一覧, /quit で終了)", flush=True)
     while True:
         try:
             line = input("\nあなた> ").strip()
@@ -153,6 +181,21 @@ def main(argv=None):
             elif cmd == "/top_p":
                 state["top_p"] = float(rest)
                 print(f"top_p = {state['top_p']}")
+            elif cmd in ("/topk", "/top_k"):
+                state["top_k"] = int(rest)
+                print(f"top_k = {state['top_k']}")
+            elif cmd in ("/rep", "/repetition_penalty", "/repetition-penalty"):
+                state["repetition_penalty"] = float(rest)
+                print(f"repetition_penalty = {state['repetition_penalty']}")
+            elif cmd == "/stop":
+                if rest.lower() in ("on", "true", "1", ""):
+                    state["use_stop"] = True
+                elif rest.lower() in ("off", "false", "0"):
+                    state["use_stop"] = False
+                else:
+                    print("使い方: /stop on | /stop off")
+                    continue
+                print(f"stop = {'on' if state['use_stop'] else 'off'}")
             elif cmd == "/max":
                 state["max_new_tokens"] = int(rest)
                 print(f"max_new_tokens = {state['max_new_tokens']}")

@@ -13,7 +13,13 @@ outputs/
 *.ckpt
 *.npy
 *.npz
+
+# 個人情報を含む生データ・掃除済みデータ・コーパス（絶対にコミットしない）
 data/
+/kaggle/
+xuexi-data-1/
+xuexi_clean*
+*.stats.json
 
 # OS / エディタ
 .DS_Store

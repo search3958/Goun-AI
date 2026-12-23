@@ -1,16 +1,23 @@
 """自己回帰生成ユーティリティ。
 
 - 語彙外 ID と特殊トークン (bos/pad/unk) は生成時に -inf マスク（eos は終了条件）
-- greedy (temperature=0) / temperature + top_p サンプリング
+- greedy (temperature=0) / temperature + top_p + top_k サンプリング
+- repetition_penalty は HuggingFace 準拠（プロンプト＋生成済みの全トークンの logit を
+  正なら割り、負なら掛ける）
+- stop_strings: 生成テキスト内に停止文字列が現れたら、その手前で切り捨てて停止
+  (stop_reason = "stop_string")
+- Byte-level BPE の途中バイトで末尾に出る孤立 U+FFFD (``) だけを停止時に軽く整える
+  （途中の文字や本来のトークンは消さない）
 """
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 from tokenizers import Tokenizer
 
 BOS_ID, EOS_ID, PAD_ID, UNK_ID = 0, 1, 2, 3
+REPLACEMENT_CHAR = "\ufffd"
 
 
 def load_tokenizer(path: str) -> Tokenizer:
@@ -49,12 +56,68 @@ def format_prompt(text: str, mode: str = "qa_ja") -> str:
     raise ValueError(f"unknown mode: {mode!r} (qa_ja | qa_en | raw)")
 
 
+def _normalize_stop_strings(stop_strings) -> List[str]:
+    """停止文字列を空文字なしの list[str] に整える。"""
+    if not stop_strings:
+        return []
+    if isinstance(stop_strings, str):
+        stop_strings = [stop_strings]
+    return [s for s in stop_strings if isinstance(s, str) and len(s) > 0]
+
+
+def _find_stop(text: str, stop_strings: Sequence[str]) -> Optional[Tuple[str, str]]:
+    """生成テキストに最も早く現れた停止文字列を探す。
+
+    見つかれば (停止文字列より手前のテキスト, 一致した停止文字列) を返す。無ければ None。
+    """
+    best_pos: Optional[int] = None
+    best_stop: Optional[str] = None
+    for stop in stop_strings:
+        pos = text.find(stop)
+        if pos != -1 and (best_pos is None or pos < best_pos):
+            best_pos = pos
+            best_stop = stop
+    if best_pos is None or best_stop is None:
+        return None
+    return text[:best_pos], best_stop
+
+
+def _decode_clean(tok: Tokenizer, ids: List[int]) -> Tuple[str, List[int], int]:
+    """decode して、末尾に残った孤立 replacement char (不完全 UTF-8) だけを落とす。
+
+    Byte-level BPE では生成が途中で止まるとマルチバイト文字の途中バイトだけが残り、
+    末尾が U+FFFD になることがある。末尾が U+FFFD のあいだだけ末尾トークンを 1 つずつ
+    削って再 decode する（最大 4 トークン = UTF-8 1 文字分）。
+    途中の U+FFFD や、正常にデコードできるトークンには触れない。
+
+    戻り値: (整えたテキスト, 整えた ID 列, 削ったトークン数)
+    """
+    text = tok.decode(ids, skip_special_tokens=False)
+    trimmed = list(ids)
+    dropped = 0
+    while trimmed and dropped < 4 and text.endswith(REPLACEMENT_CHAR):
+        trimmed = trimmed[:-1]
+        text = tok.decode(trimmed, skip_special_tokens=False)
+        dropped += 1
+    return text, trimmed, dropped
+
+
 @torch.no_grad()
 def generate(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
-             temperature: float = 0.0, top_p: float = 0.9, seed: Optional[int] = None,
+             temperature: float = 0.0, top_p: float = 0.9, top_k: int = 0,
+             repetition_penalty: float = 1.0,
+             stop_strings: Optional[Sequence[str]] = None,
+             seed: Optional[int] = None,
              allowed_mask: Optional[torch.Tensor] = None, device: Optional[torch.device] = None,
              bos_id: int = BOS_ID, eos_id: int = EOS_ID) -> dict:
-    """自己回帰生成。戻り値: generated_ids / generated_text / stop_reason などの dict。"""
+    """自己回帰生成。戻り値: generated_ids / generated_text / stop_reason などの dict。
+
+    追加パラメータ（すべて既定値で従来と同一動作）:
+      repetition_penalty : 1.0 で無効。>1.0 で HF 準拠の penalty
+                           (プロンプト＋生成済みトークン: logit>0 なら割り、<=0 なら掛ける)
+      top_k              : 0 で無効。>0 なら上位 k トークン以外を -inf に
+      stop_strings       : 生成テキスト内に現れたらその手前で切り捨てて停止する文字列のリスト
+    """
     device = device or next(model.parameters()).device
     prompt_ids: List[int] = tok.encode(prompt, add_special_tokens=False).ids
     ids = [bos_id] + prompt_ids
@@ -63,6 +126,13 @@ def generate(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
     out_ids: List[int] = []
     stop_reason = "max_new_tokens"
     max_len = getattr(getattr(model, "cfg", None), "max_seq_len", None)
+    rep_pen = float(repetition_penalty) if repetition_penalty is not None else 1.0
+    if rep_pen <= 0.0:
+        rep_pen = 1.0
+    top_k = int(top_k) if top_k is not None else 0
+    stops = _normalize_stop_strings(stop_strings)
+    matched_stop: Optional[str] = None
+
     was_training = model.training
     model.eval()
     for _ in range(max_new_tokens):
@@ -71,8 +141,20 @@ def generate(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
             break
         logits, _mtp = model(x)
         step_logits = logits[0, -1].float()
+        # ---- repetition_penalty (HF 準拠) ----
+        # プロンプト＋これまでに生成したトークンすべてに同じ penalty をかける。
+        if rep_pen != 1.0:
+            uniq = torch.unique(x[0])
+            selected = step_logits.index_select(0, uniq)
+            selected = torch.where(selected > 0, selected / rep_pen, selected * rep_pen)
+            step_logits = step_logits.clone()
+            step_logits.index_copy_(0, uniq, selected)
         if allowed_mask is not None:
             step_logits = step_logits.masked_fill(~allowed_mask, float("-inf"))
+        # ---- top_k ----
+        if top_k > 0 and top_k < step_logits.numel():
+            kth = torch.topk(step_logits, top_k).values[-1]
+            step_logits = step_logits.masked_fill(step_logits < kth, float("-inf"))
         if temperature is None or temperature <= 0:
             next_id = int(torch.argmax(step_logits).item())
         else:
@@ -93,12 +175,38 @@ def generate(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
             break
         out_ids.append(next_id)
         x = torch.cat([x, torch.tensor([[next_id]], dtype=torch.long, device=device)], dim=1)
+        # ---- stop_strings: トークン境界をまたぐ停止文字列も検出できるようテキストで見る ----
+        if stops:
+            hit = _find_stop(tok.decode(out_ids, skip_special_tokens=False), stops)
+            if hit is not None:
+                stop_reason = "stop_string"
+                matched_stop = hit[1]
+                break
     if was_training:
         model.train()
+
+    text = tok.decode(out_ids, skip_special_tokens=False)
+    if stops:
+        hit = _find_stop(text, stops)
+        if hit is not None:
+            text, matched_stop = hit
+            stop_reason = "stop_string"
+            # 切り捨て位置に合わせて ID 列もそろえる（Byte-level BPE は decode→encode がほぼ可逆）
+            out_ids = tok.encode(text, add_special_tokens=False).ids
+    # 停止時のみ、末尾の孤立 replacement char (不完全 UTF-8) を軽く整える
+    text, out_ids, dropped_tail = _decode_clean(tok, out_ids)
+    if stops:
+        # 万一 re-encode 後に停止文字列が残っていたらもう一度切る（安全策）
+        hit = _find_stop(text, stops)
+        if hit is not None:
+            text = hit[0]
+            matched_stop = hit[1]
     return {
         "generated_ids": out_ids,
-        "generated_text": tok.decode(out_ids, skip_special_tokens=False),
+        "generated_text": text,
         "generated_token_count": len(out_ids),
         "prompt_token_count": len(prompt_ids),
         "stop_reason": stop_reason,
+        "matched_stop": matched_stop,
+        "dropped_incomplete_tail": dropped_tail,
     }

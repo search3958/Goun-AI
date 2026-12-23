@@ -37,6 +37,26 @@ python scripts/chat.py --bundle outputs/demo   # 対話 CLI で話しかける
 `outputs/demo/` に小さな日本語・英語・コードのコーパスを作り、
 トークナイザ学習 → 極小モデル (`d_model=64`) で 30 step 学習 → `chat.py` で答えを生成、まで一気に確認します（数十秒〜）。
 
+### Mac 実機 (Apple Silicon / MPS) での確認結果（2026-12-23）
+
+MacBook Pro（Apple Silicon・`device=mps`・`dtype=torch.float32`）で
+`scripts/run_mac_demo.sh`（vocab=600 の極小トークナイザ＋ tiny model 30 step）→
+`chat.py --bundle outputs/demo` まで一気通貫で動作しました。
+
+```
+孤雲LLM 読込完了: bundle=outputs/demo config=0.05b weights=safetensors device=mps dtype=torch.float32 vocab=600/600 max_seq_len=4096
+モード=qa_ja  temp=0.6  top_p=0.9  top_k=40  rep=1.15  ...
+あなた> ひ
+[128 tokens, stop=max_new_tokens, 5.1s]     ← MPS で 128 tokens が約 4〜5 秒
+```
+
+- 30 step でも日本語・英語・コードが混ざった応答が返り、MPS での推論が実用的に動くことを確認。
+- 一方 `vocab=600` の Byte-level BPE では次の 3 つが目立ったため、この版で対策しました:
+  1. 末尾の `�`（不完全 UTF-8・置換文字）→ 停止時に末尾の孤立 U+FFFD だけを軽く整理（`kouun/generate.py`）
+  2. 記号連打・同じ文の繰り返し → `repetition_penalty`（既定 1.15）＋ `top_k`（既定 40）＋ `temperature`（既定 0.6）
+  3. `## 指示` / `## Instruction` の混線 → `stop_strings` で別ヘッダに差し掛かったらそこで停止
+- 文字化け・混線を根本から減らすには **語彙 16384〜65536 でトークナイザを再学習**（2-2 節）＋多ソースの学習データ（2-1b 節）が効きます。
+
 ---
 
 ## 2. 本格的な学習
@@ -73,6 +93,90 @@ python scripts/train.py --hf-dataset wikitext --hf-config wikitext-2-raw-v1 \
 
 例: 英語の物語なら `--hf-dataset roneneldan/TinyStories`、日本語なら日本語コーパス系のデータセット名を指定。
 
+### 2-1b. Wikipedia 以外も含む多ソース学習データを集める（`scripts/prepare_corpus.py`）
+
+Hugging Face `datasets` のストリーミングで、**非 gated の 8 ソース**から日本語・英語・コード・対話を
+バランス良く集めて `data/corpus/` にソース別 `.jsonl` と `manifest.json` を作ります。
+（`data/` は `.gitignore` 済み。ダウンロードしたデータはコミットされません）
+
+```bash
+# 0) まず計画だけ確認（ネットワーク不要・ライセンス/予算/manifest を確認）
+python scripts/prepare_corpus.py --profile starter --dry-run
+
+# 1) Mac / 短時間 T4×2 向け: ~150MB（日本語・英語・物語・Python・日本語コード指示・対話）
+python scripts/prepare_corpus.py --profile starter --out-dir data/corpus
+
+# 2) 本格 0.05B〜0.1B 向け: ~750MB（目安 500MB〜1GB）
+python scripts/prepare_corpus.py --profile standard --out-dir data/corpus
+
+# 3) Kaggle 長時間向け: ~2.2GB+
+python scripts/prepare_corpus.py --profile large --out-dir data/corpus
+
+# ソースを選んで・量を抑えて取得（例: Wikipedia なしの 7 ソース、半分の量、各 2 万件まで）
+python scripts/prepare_corpus.py --profile starter \
+  --sources wiki_ja,fineweb_ja,fineweb_edu,tinystories,stack_python,code_ja,oasst_ja \
+  --scale 0.5 --max-docs 20000 --out-dir data/corpus
+
+# 比率（重み）を変えたいときは --weights、ソース別上限は --max-docs name=N 形式
+python scripts/prepare_corpus.py --profile starter --weights "wiki_ja=30,fineweb_ja=40" \
+  --max-docs "wiki_ja=5000,code_ja=1000" --out-dir data/corpus
+```
+
+収録ソース（すべて非 gated / ライセンス明記）:
+
+| ソース名 (`--sources`) | HF データセット (config) | ライセンス | 内容・役割 | starter 比率 |
+|---|---|---|---|---|
+| `wiki_ja` | `wikimedia/wikipedia` (`20231101.ja`) | CC-BY-SA-3.0 | 日本語百科事典 | 18 |
+| `wiki_en` | `wikimedia/wikipedia` (`20231101.en`) | CC-BY-SA-3.0 | 英語百科事典 | 12 |
+| `fineweb_ja` | `HuggingFaceFW/fineweb-2` (`jpn_Jpan`) | ODC-By 1.0 | 高品質な日本語 Web | 25 |
+| `fineweb_edu` | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | ODC-By 1.0 | 教育品質の英語 Web | 20 |
+| `tinystories` | `roneneldan/TinyStories` | CDLA-Sharing-1.0 | 英語の短い物語・基礎会話 | 5 |
+| `stack_python` | `ml6team/the-stack-smol-python` | permissive (The Stack) | Python の実コード | 8 |
+| `code_ja` | `ronantakizawa/python-code-instructions-japanese` | MIT | 日本語のコード指示→回答（`## 指示 … ## 回答` に整形） | 5 |
+| `oasst_ja` | `llm-jp/oasst2-33k-ja` | Apache-2.0 | 日本語の対話（SFT・`## 指示 … ## 回答` に整形） | 2 |
+
+- 出力: `data/corpus/{source}.jsonl`（1 行 1 JSON `{"text": ..., "source": "<source>"}`）＋ `data/corpus/manifest.json`（各ソースの件数・バイト数・ライセンス・出典 URL・状態）
+- **1 ソースが回線や設定ミスで失敗しても、エラーを `manifest.json` の `errors` に記録して残りは続行**します（`status`: `target_reached` / `exhausted` / `max_docs` / `error` / `partial_error`）。読込失敗は `--retries`（既定 1 回）再試行。
+- そのまま次のトークナイザ・学習の `--data` に渡せます（フォルダなら再帰的に読む）:
+  ```bash
+  python scripts/train_tokenizer.py --data data/corpus --out outputs/kouun-0.05b/tokenizer.json --vocab-size 32768
+  ```
+
+### 2-1c. `xuexi-data-1` を掃除して使う（`scripts/clean_xuexi.py`）
+
+Kaggle の `zaicianri/xuexi-data-1` 等（Gemini アプリのエクスポート `Gemini.txt`＋自作ドキュメント群）を
+学習用 JSONL にします。**個人情報を含むので出力は `data/`（gitignore 済み）に置き、絶対にコミットしないこと。**
+
+```bash
+# Kaggle
+python scripts/clean_xuexi.py \
+  --input /kaggle/input/datasets/zaicianri/xuexi-data-1 \
+  --output data/xuexi_clean.jsonl
+
+# ローカル（~/Downloads/xuexi-data-1 など）
+python scripts/clean_xuexi.py --input ~/Downloads/xuexi-data-1 --output data/xuexi_clean.jsonl
+```
+
+やること:
+
+- `Gemini.txt` 以外の `.md` / `.txt`（`mosaicboard.md` 等 13 ファイル）→ そのまま UTF-8 文書として収録
+  （`{"text": ..., "source": "xuexi_docs:<filename>"}`）。文書内のメール/電話もマスク。
+- `Gemini.txt`（Google「Gemini アプリ アクティビティ」形式）→
+  - 「このアクティビティが記録されている理由…」以降のフッター定型文と `サービス:...詳細: https://gemini.google.com/app/...` を削除
+  - HTML エンティティ（`&lt;`, `&gt;`, `&amp;`, `&emsp;`, `&quot;` 等）を `html.unescape` で復元
+  - **個人情報マスキング**: 電話番号 (`090-1234-5678` / `+81 …` / 11 桁携帯 / 10〜11 桁) → `[PHONE]`、メール → `[EMAIL]`
+  - 送信メッセージ（質問＋回答）は学習フォーマット `## 指示 … ## 回答 …` に整形（`source: xuexi_gemini:message`）
+  - Canvas 作成履歴のコード等は `xuexi_gemini:canvas`、分岐は `xuexi_gemini:branch` として収録
+  - 短すぎる・日付が壊れた・空のレコードは除外
+- 統計 JSON（件数・採用数・マスク数など）を `<output>.stats.json` に出力し、標準出力にも表示（`--stats-json` で変更可）。
+- 実行例（実データ 2026-12-23）: ドキュメント 13/13 採用、Gemini 7309 件 → 7126 件採用（message 7085 / canvas 39 / branch 1 / other 1）、合計 7,139 件・約 63MB、マスク 353 レコード（phone 359 / email 447）。
+- 出力をそのまま学習データに（`--data` はファイル/フォルダのカンマ区切り可）:
+  ```bash
+  python scripts/train_tokenizer.py --data data/xuexi_clean.jsonl --out outputs/kouun-0.05b/tokenizer.json --vocab-size 32768
+  python scripts/train.py --data data/xuexi_clean.jsonl --tokenizer outputs/kouun-0.05b/tokenizer.json \
+    --out outputs/kouun-0.05b --preset 0.05b --vocab-size auto --steps 600
+  ```
+
 ### 2-2. トークナイザ学習（Byte-level BPE）
 
 ```bash
@@ -82,6 +186,35 @@ python scripts/train_tokenizer.py --data data/ --out outputs/kouun-0.05b/tokeniz
 - 特殊トークン: `<|bos|>=0, <|eos|>=1, <|pad|>=2, <|unk|>=3`
 - `--vocab-size` は上限（既定 65536）。データが小さければ実際の語彙はもっと小さくなります
 - 埋め込みテーブルの語彙数はモデル側の `vocab_size`（既定 65536）と一致し、`--vocab-size auto` でトークナイザ実測に自動で合わせられます
+
+#### 語彙 16384〜65536 での再学習（推奨）
+
+`vocab=600` の demo 用トークナイザは 1 文字が何バイトにも割れるため文字化けが出ます。
+多ソースコーパス（2-1b）や `xuexi_clean.jsonl`（2-1c）でトークナイザを作り直しましょう。
+
+| 用途・データ量 | 推奨 `--vocab-size` |
+|---|---|
+| demo / 極小確認 | 600〜1024（`run_mac_demo.sh` のまま） |
+| 多ソース starter (~150MB) × 0.05B | **16384〜32768** |
+| standard / large（500MB〜2GB+）× 0.05B〜1B | **32768〜65536** |
+
+```bash
+# 16384（軽量・高速、語彙が少なめ）
+python scripts/train_tokenizer.py --data data/corpus,data/xuexi_clean.jsonl \
+  --out outputs/kouun-0.05b/tokenizer.json --vocab-size 16384
+
+# 32768（starter〜standard のバランス型・おすすめ）
+python scripts/train_tokenizer.py --data data/corpus,data/xuexi_clean.jsonl \
+  --out outputs/kouun-0.05b/tokenizer.json --vocab-size 32768
+
+# 65536（large・本格学習、既定値）
+python scripts/train_tokenizer.py --data data/corpus,data/xuexi_clean.jsonl \
+  --out outputs/kouun-0.05b/tokenizer.json --vocab-size 65536
+```
+
+- 学習時は `--vocab-size auto` を付けると、埋め込み語彙数がトークナイザの実測値に自動で合います（save 後の `chat.py` もそのまま動く）。
+- **語彙を変えたら重みは作り直し**（旧 `--resume` は語彙サイズ不一致で使えません）。`outputs/kouun-0.05b` は別フォルダ（例: `outputs/kouun-0.05b-v2`）にすると古い成果物と混ざりません。
+- `data/` の中の古いトークン列キャッシュ（`outputs/.../.cache_tokens_*.npy`）はトークナイザ/データから自動で別名になるので、わざわざ消さなくて大丈夫です。
 
 ### 2-3. 学習（Mac: MPS / CPU）
 
@@ -113,8 +246,25 @@ python scripts/chat.py --bundle outputs/kouun-0.05b --mode qa_en --prompt "What 
 python scripts/chat.py --bundle outputs/kouun-0.05b --mode raw --prompt "孤雲LLMは"
 ```
 
-主なオプション: `--temperature`（0 で greedy、既定 0.8）, `--top-p`（既定 0.9）, `--max-new-tokens`（既定 128）, `--device`, `--seed`。
-対話中は `/mode qa_ja|qa_en|raw`, `/temp 0.5`, `/top_p 0.9`, `/max 256`, `/seed 1234`, `/help`, `/quit` が使えます。
+主なオプション: `--temperature`（0 で greedy、既定 **0.6**）, `--top-p`（既定 0.9）, `--top-k`（既定 **40**、0 で無効）, `--repetition-penalty`（既定 **1.15**、1.0 で無効）, `--max-new-tokens`（既定 128）, `--device`, `--seed`。
+起動時に `生成設定: temp=… top_p=… top_k=… rep=… stop=on/off` のバナーが出ます。
+
+```bash
+# 繰り返し・記号連打を抑え、別ヘッダへの混線で止める（既定のまま）
+python scripts/chat.py --bundle outputs/demo
+
+# 設定を変える例: greedy・ペナルティなし・停止文字列なし（従来の挙動）
+python scripts/chat.py --bundle outputs/demo --temperature 0 --repetition-penalty 1.0 --top-k 0 --no-stop
+
+# 非対話 1 回（qa_ja では停止文字列が自動で効く）
+python scripts/chat.py --bundle outputs/demo --mode qa_ja --prompt "日本の首都はどこですか？"
+```
+
+- `repetition_penalty` は HuggingFace 準拠（プロンプト＋生成済みのトークンの logit を、正なら割り・負なら掛ける）。
+- `top_k > 0` なら上位 k トークン以外を `-inf` に。
+- `stop_strings` は `qa_ja` / `qa_en` / `qa_code` で `["\n## 指示", "\n## Instruction", "\n## 回答", "\n## Response"]` を自動適用し、生成テキスト内に現れたらその手前で切り捨てて `stop_reason="stop_string"` で停止（`--no-stop` で無効）。
+- 生成が止まったとき、末尾に残った不完全 UTF-8 の孤立 U+FFFD (`�`) だけを軽く整理します（途中の文字は消しません）。
+- 対話中は `/mode qa_ja|qa_en|raw`, `/temp 0.6`, `/top_p 0.9`, `/topk 40`, `/rep 1.15`, `/stop on|off`, `/max 256`, `/seed 1234`, `/help`, `/quit` が使えます。
 
 ---
 
@@ -127,24 +277,36 @@ Kaggle Notebook の **Accelerator: GPU T4 x2** で、`Goun-AI` を clone（ま�
 # 0) 依存（Kaggle は torch / tokenizers 等はプリインストール。datasets など不足分だけ入れる）
 pip install -q safetensors tqdm datasets
 
-# 1) トークナイザ学習（データは Kaggle Dataset のパス）
-#    例: /kaggle/input/xuexi-data-1 や /kaggle/input/datasets/zaicianri/xuexi-data-1
-python scripts/train_tokenizer.py \
-  --data /kaggle/input/datasets/zaicianri/xuexi-data-1 \
-  --out outputs/kouun-0.05b/tokenizer.json
+# 1) xuexi-data-1 を掃除（個人情報マスク済み。出力は data/ = .gitignore 済み、絶対にコミットしない）
+python scripts/clean_xuexi.py \
+  --input /kaggle/input/datasets/zaicianri/xuexi-data-1 \
+  --output data/xuexi_clean.jsonl
 
-# 2) T4×2 で DDP 学習
+# 2) Wikipedia 以外も含む多ソースコーパスを取得（starter ~150MB / standard ~750MB / large ~2.2GB+）
+#    Kaggle の長時間 run なら --profile large、様子見なら standard がおすすめ
+python scripts/prepare_corpus.py --profile standard --out-dir data/corpus
+
+# 3) トークナイザ学習（語彙 16384〜65536 で再学習。まずは 32768 がおすすめ）
+python scripts/train_tokenizer.py \
+  --data data/corpus,data/xuexi_clean.jsonl \
+  --out outputs/kouun-0.05b/tokenizer.json --vocab-size 32768
+
+# 4) T4×2 で DDP 学習（--vocab-size auto でトークナイザ実測の語彙に合わせる）
 torchrun --standalone --nproc_per_node=2 scripts/train.py \
-  --data /kaggle/input/datasets/zaicianri/xuexi-data-1 \
+  --data data/corpus,data/xuexi_clean.jsonl \
   --tokenizer outputs/kouun-0.05b/tokenizer.json \
   --out outputs/kouun-0.05b \
-  --preset 0.05b \
+  --preset 0.05b --vocab-size auto \
   --steps 600 --seq-len 256 --micro-batch 8 --grad-accum 1 \
   --time-limit 0 --save-every 200
 
-# 3) 対話・生成（学習したバンドルをそのまま読む）
+# 5) 対話・生成（学習したバンドルをそのまま読む。既定で top_k=40 / rep=1.15 / temp=0.6 / stop=on）
 python scripts/chat.py --bundle outputs/kouun-0.05b --prompt "日本の首都はどこですか？"
 ```
+
+- Kaggle Dataset を直接使うだけ（掃除なし）なら `--data /kaggle/input/datasets/zaicianri/xuexi-data-1` のままでも動きます。ただし `Gemini.txt` のフッター定型文が大量に入るため、4〜5 の手順のように `clean_xuexi.py` を挟むのがおすすめ。
+- Kaggle の作業ディレクトリは肥大化すると保存時間に響くので、`data/corpus` は必要な profile だけ取得（`--sources` で絞る、`--scale` で減らす）しても OK。
+- トークナイザを 16384 / 65536 に変えたいときは 3 の `--vocab-size` だけ差し替え（4 は `auto` のまま）。
 
 DDP のポイント:
 
@@ -171,15 +333,17 @@ Goun-AI/
 │   ├── model.py            # KouunLLM (KouunForCausalLM) + MTP 1 段 + パラメータ集計
 │   ├── io_utils.py         # detect_device / resolve_compute_dtype / save_bundle / load_bundle
 │   ├── data.py             # 柔軟なデータローダー (.txt/.jsonl/.json/.csv/.parquet, HF datasets)
-│   └── generate.py         # 自己回帰生成 (greedy / temperature + top_p, 語彙外・特殊トークンマスク)
+│   └── generate.py         # 自己回帰生成 (greedy / temperature + top_p + top_k, repetition_penalty, stop_strings, 語彙外・特殊トークンマスク)
 ├── scripts/
 │   ├── setup_mac.sh        # Mac ワンコマンドセットアップ
 │   ├── train_tokenizer.py  # Byte-level BPE トークナイザ学習
 │   ├── train.py            # 学習 (単一デバイス / torchrun DDP)
-│   ├── chat.py             # ターミナル対話 CLI (--prompt で非対話も可)
+│   ├── chat.py             # ターミナル対話 CLI (--prompt で非対話も可, top_k/rep/stop 対応)
+│   ├── clean_xuexi.py      # xuexi-data-1 クリーニング (Gemini.txt 解析・PII マスク → data/xuexi_clean.jsonl)
+│   ├── prepare_corpus.py   # 多ソース学習データ取得 (HF 非 gated 8 ソース, manifest.json 付き)
 │   └── run_mac_demo.sh     # Mac ミニ demo
 ├── requirements.txt
-├── .gitignore              # outputs/ .venv/ *.safetensors *.bin __pycache__ などを除外
+├── .gitignore              # outputs/ data/ .venv/ *.safetensors *.bin __pycache__ などを除外（個人情報を含む生データはコミットしない）
 └── README.md
 ```
 
@@ -223,3 +387,5 @@ Goun-AI/
 - **`torchrun` が無い** → `python -m torch.distributed.run --standalone --nproc_per_node=2 scripts/train.py ...` と同じです。
 - **データが変わったのに前にのトークン列が使われる** → キャッシュはデータ・トークナイザの指定から自動で別ファイル名になります。`--no-cache` でも無効化できます。
 - **`safetensors` が無い** → 自動で `pytorch_model.bin` に保存・読込します（`pip install safetensors` 推奨）。
+- **`prepare_corpus.py` で 1 ソースがエラーになる / 取得が遅い** → そのソースだけ `manifest.json` に `error` / `partial_error` として記録し、残りは続行します。`--retries 3` で読込再試行を増やす、`--sources` でそのソースを外して再実行する、のどちらかで続けられます（Kanji ではなく `wiki_ja` などのソース名を確認）。
+- **`chat.py` で `�` や同じ文の繰り返しが出る** → `--repetition-penalty 1.15`（既定）・`--top-k 40`（既定）・`--temperature 0.6`（既定）が効いているか起動バナーを確認。demo の `vocab=600` では限界があるので、語彙 16384〜65536 で再学習（2-2 節）してください。
