@@ -68,7 +68,7 @@ if ! python -m pip install -r requirements.txt; then
     echo ""
     echo "[!] 通常インストールに失敗しました。Intel Mac 向けに torch==2.2.2 で再試行します ..."
     python -m pip install "torch==2.2.2" "numpy<2"
-    python -m pip install tokenizers safetensors tqdm datasets
+    python -m pip install "tokenizers>=0.15,<1.0" safetensors tqdm datasets
   else
     echo ""
     echo "[!] pip install に失敗しました。上のエラーを確認してください（ネットワーク接続など）。"

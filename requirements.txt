@@ -1,7 +1,7 @@
 # 孤雲LLM (Goun-AI) — Mac / Kaggle 共通の必要パッケージ
 #   pip install -r requirements.txt
 torch>=2.2
-tokenizers>=0.15
+tokenizers>=0.15,<1.0
 safetensors>=0.4
 numpy>=1.24
 tqdm>=4.66
