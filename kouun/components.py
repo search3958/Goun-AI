@@ -537,8 +537,11 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
     tril, cmask = _ssd_masks(Q, nc, x.device)
 
     # --- intra-chunk ---
-    diff = dA_cs.unsqueeze(-1) - dA_cs.unsqueeze(-2)      # [B,H,C,Q,Q]  diff[i,j]
-    decay = torch.exp(diff.clamp(max=0.0)) * tril
+    # v4: clamp(max=0) は dA_cs が単調非増加 (dA=dd*A<=0) なので下三角では不要。
+    # 上三角は masked_fill(-inf) → exp=0 で消す。clamp が保存していた [B,H,C,Q,Q] の
+    # 中間テンソル (diff) が backward 用に残らず、mask (bool キャッシュ) だけで済む。
+    diff = dA_cs.unsqueeze(-1) - dA_cs.unsqueeze(-2)      # [B,H,C,Q,Q]
+    decay = torch.exp(diff.masked_fill(~tril, float("-inf")))
     # C_i · B_j はグループ単位で 1 回だけ計算する (G=1 なら従来の head ごと計算より H 倍速い)
     CB = torch.matmul(Cg, Bg.transpose(-1, -2))            # [B,G,C,Q,Q]
     if rep > 1:
@@ -564,7 +567,7 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
     # h_prev[c] = chunk c-1 終了時点の状態なので、累積は c-1 まで (cum_prev[c] = cum[c-1])
     cum_prev = torch.cat([torch.zeros_like(cum[..., :1]), cum[..., :-1]], dim=-1)
     cdiff = cum_prev.unsqueeze(-1) - cum.unsqueeze(-2)    # [B,H,C,C] (c, c') = Σ_{k=c'+1..c-1} chunk_log[k]
-    cmat = torch.exp(cdiff.clamp(max=0.0)) * cmask
+    cmat = torch.exp(cdiff.masked_fill(~cmask, float("-inf")))
     S_flat = S.reshape(B, H, nc, P * N)
     S_prev = torch.matmul(cmat, S_flat).reshape(B, H, nc, P, N)   # [B,H,C,P,N]
 

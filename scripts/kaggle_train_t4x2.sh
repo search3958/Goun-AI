@@ -11,12 +11,15 @@
 #     LR_SCHEDULE=wsd (warmup-stable-decay。time-limit 残り 20% で lr を min_lr まで cos decay)
 #     OPTIMIZER=adamw (adamw | muon: Muon は 2D 隠れ層重みに Newton-Schulz 直交化 + 他は AdamW)
 #     BETA2=0.95 / Z_LOSS=1e-4 / EMA=1 (ema-decay 0.995, 終盤 30% で重み平均)
-#     FINAL_MIX=oasst_ja,wiki_ja (ラスト 15% で対話・知識系のサンプル比重を上げる)
+#     FINAL_MIX=oasst_ja,wiki_ja (SFT 無効時のラスト 15% 対話・知識ブースト)
+#     SFT_ENABLE=1 / SFT_DATA=data/sft/sft.jsonl / SFT_FRAC=0.15 / SFT_RATIO=0.7
+#       (v4: prepare_sft.py で日本語＋英語のクリーン指示→回答を作り、ラスト 15% を SFT フェーズで仕上げる)
 #
 #   実行内容:
 #     0) 不足している依存 (safetensors / tqdm / datasets / tokenizers) を確認
 #     1) prepare_corpus.py … data/corpus/manifest.json が無いときだけ取得（日本語会話・Web 主役の新比率）
 #     2) xuexi-data-1 を自動検出したら clean_xuexi.py --drop-apology --drop-code-heavy で掃除して学習データに追加
+#     2.5) prepare_sft.py … data/sft/sft.jsonl (日本語＋英語の SFT 指示→回答) が無いときだけ生成
 #     3) train_tokenizer.py --max-mb … outputs/.../tokenizer.json が無いときだけ学習
 #     4) torchrun --standalone --nproc_per_node=2 scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO"
 #        --lr-schedule wsd --optimizer <adamw|muon> --z-loss 1e-4 --beta2 0.95 [--ema] [--final-mix ...]
@@ -58,6 +61,11 @@ EMA_START_FRAC="${EMA_START_FRAC:-0.85}"
 FINAL_MIX="${FINAL_MIX:-oasst_ja,wiki_ja}"
 FINAL_MIX_FRAC="${FINAL_MIX_FRAC:-0.15}"
 FINAL_MIX_RATIO="${FINAL_MIX_RATIO:-0.5}"
+SFT_ENABLE="${SFT_ENABLE:-1}"
+SFT_DATA="${SFT_DATA:-data/sft/sft.jsonl}"
+SFT_FRAC="${SFT_FRAC:-0.15}"
+SFT_RATIO="${SFT_RATIO:-0.7}"
+SFT_MAX_PER_SOURCE="${SFT_MAX_PER_SOURCE:-12000}"
 TOKENIZER_MAX_MB="${TOKENIZER_MAX_MB:-128}"
 MUON_LR="${MUON_LR:-}"
 MIN_LR="${MIN_LR:-}"
@@ -103,7 +111,12 @@ usage() {
   BETA2=0.95            AdamW beta2
   Z_LOSS=1e-4           z-loss 係数 (0 で無効)
   EMA=1                 1 なら終盤の重み平均 (EMA/SWA) を保存
-  FINAL_MIX=oasst_ja,wiki_ja  ラスト FINAL_MIX_FRAC で比重を上げるデータ (空で無効)
+  FINAL_MIX=oasst_ja,wiki_ja  ラスト FINAL_MIX_FRAC で比重を上げるデータ (SFT 無効時。空で無効)
+  SFT_ENABLE=1          1 なら prepare_sft.py で SFT データを生成してラスト SFT_FRAC を仕上げる
+  SFT_DATA=data/sft/sft.jsonl  SFT データの出力先 (JSONL)
+  SFT_FRAC=0.15         SFT フェーズの割合 (学習のラスト何割か)
+  SFT_RATIO=0.7         SFT フェーズのバッチに占める SFT データの割合
+  SFT_MAX_PER_SOURCE=12000  prepare_sft.py の 1 ソースあたり上限件数
   TOKENIZER_MAX_MB=128  トークナイザ学習に使うテキスト上限 MiB (空で無制限)
   CE_MODE=auto          cross entropy 方式 auto | chunked | full
   MOE_MODE= / MOE_ROUTER= / HEAD_MODE= / SSM_MODE= / RESIDUAL_MODE=  各 v2/v3 スイッチ (空で既定)
@@ -115,8 +128,9 @@ usage() {
   0) 依存ライブラリの不足チェック（足りなければ pip install）
   1) prepare_corpus.py … data/corpus/manifest.json が無いときだけ取得
   2) xuexi-data-1 自動検出（/kaggle/input/... など）→ clean_xuexi.py --drop-apology --drop-code-heavy → data/xuexi_clean.jsonl
+  2.5) prepare_sft.py … data/sft/sft.jsonl (日本語＋英語の SFT 指示→回答) が無いときだけ生成 (v4)
   3) train_tokenizer.py --max-mb … tokenizer.json が無いときだけ学習
-  4) torchrun --standalone --nproc_per_node=<N> scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO" --final-save-dtype <...> --time-limit <...> --lr-schedule wsd ...
+  4) torchrun --standalone --nproc_per_node=<N> scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO" --sft-data ... --sft-frac ... --final-save-dtype <...> --time-limit <...> --lr-schedule wsd ...
      ※ 既存の重みがあれば --resume で途中再開を自動判定（語彙が変わったときは最初から）
   5) 軽い推論スモークテスト（chat.py --prompt で日本語・英語・コード 3 問）
   6) tar.gz 作成コマンドとダウンロード／Release 配布の案内
@@ -139,6 +153,11 @@ usage() {
   --lr-schedule <s>      学習率 cosine | wsd (既定 wsd)
   --ema / --no-ema       EMA/SWA の有効/無効 (既定 有効)
   --z-loss <v>           z-loss 係数 (既定 1e-4)
+  --no-sft                SFT フェーズを無効化して final-mix を使う
+  --sft-data <path>      SFT データの出力先 JSONL (既定 data/sft/sft.jsonl)
+  --sft-frac <f>         SFT フェーズの割合 (既定 0.15)
+  --sft-ratio <r>        SFT フェーズのバッチに占める SFT 割合 (既定 0.7)
+  --sft-max-per-source <N>  prepare_sft.py の 1 ソースあたり上限件数 (既定 12000)
   --dry-run              実行予定のコマンドを表示するだけ（何も変更しない）
   -h, --help             このヘルプ
 
@@ -197,6 +216,16 @@ while [[ $# -gt 0 ]]; do
     --no-ema)           EMA=0 ;;
     --final-mix)        need_value "$1" "$#"; FINAL_MIX="$2"; shift ;;
     --final-mix=*)      FINAL_MIX="${1#*=}" ;;
+    --sft-enable)       SFT_ENABLE=1 ;;
+    --no-sft)           SFT_ENABLE=0 ;;
+    --sft-data)         need_value "$1" "$#"; SFT_DATA="$2"; shift ;;
+    --sft-data=*)       SFT_DATA="${1#*=}" ;;
+    --sft-frac)         need_value "$1" "$#"; SFT_FRAC="$2"; shift ;;
+    --sft-frac=*)       SFT_FRAC="${1#*=}" ;;
+    --sft-ratio)        need_value "$1" "$#"; SFT_RATIO="$2"; shift ;;
+    --sft-ratio=*)      SFT_RATIO="${1#*=}" ;;
+    --sft-max-per-source) need_value "$1" "$#"; SFT_MAX_PER_SOURCE="$2"; shift ;;
+    --sft-max-per-source=*) SFT_MAX_PER_SOURCE="${1#*=}" ;;
     --out)              need_value "$1" "$#"; OUT_DIR="$2"; shift ;;
     --out=*)            OUT_DIR="${1#*=}" ;;
     --nproc)            need_value "$1" "$#"; NPROC="$2"; shift ;;
@@ -230,6 +259,7 @@ echo "  xuexi-max-ratio  : $XUEXI_MAX_RATIO"
 echo "  lr-schedule      : $LR_SCHEDULE   optimizer: $OPTIMIZER   beta2: $BETA2   z-loss: $Z_LOSS"
 echo "  ema              : $EMA (decay=$EMA_DECAY, start=$EMA_START_FRAC)"
 echo "  final-mix        : ${FINAL_MIX:-off}"
+echo "  sft              : enable=$SFT_ENABLE data=$SFT_DATA frac=$SFT_FRAC ratio=$SFT_RATIO max_per_source=$SFT_MAX_PER_SOURCE"
 echo "  save-every       : $SAVE_EVERY"
 echo "  out              : $OUT_DIR"
 echo "  dry-run          : $DRY_RUN"
@@ -318,6 +348,22 @@ fi
 echo "[情報] 学習データ (--data): $DATA_PARTS"
 
 # ===========================================================================
+# 2.5) SFT データセット (v4: 日本語＋英語の指示→回答) 未生成時のみ
+# ===========================================================================
+echo ""
+echo "== 2.5) SFT データセット (prepare_sft.py, 出力: $SFT_DATA) =="
+if [[ "$SFT_ENABLE" == "1" ]]; then
+  if [[ -f "$SFT_DATA" ]]; then
+    echo "[OK] 既存の SFT データを使います: $SFT_DATA"
+  else
+    echo "[情報] $SFT_DATA が無いので prepare_sft.py で生成します (max-per-source=$SFT_MAX_PER_SOURCE)"
+    run "$PY" scripts/prepare_sft.py --out "$SFT_DATA" --max-per-source "$SFT_MAX_PER_SOURCE"
+  fi
+else
+  echo "[情報] SFT は無効 (--no-sft / SFT_ENABLE=0)。ラスト区間は final-mix を使います"
+fi
+
+# ===========================================================================
 # 3) トークナイザ学習（未作成時のみ）
 # ===========================================================================
 echo ""
@@ -385,7 +431,9 @@ EXTRA_ARGS=(
 if [[ "$EMA" == "1" ]]; then
   EXTRA_ARGS+=(--ema --ema-decay "$EMA_DECAY" --ema-start-frac "$EMA_START_FRAC")
 fi
-if [[ -n "$FINAL_MIX" ]]; then
+if [[ "$SFT_ENABLE" == "1" ]]; then
+  EXTRA_ARGS+=(--sft-data "$SFT_DATA" --sft-frac "$SFT_FRAC" --sft-ratio "$SFT_RATIO")
+elif [[ -n "$FINAL_MIX" ]]; then
   EXTRA_ARGS+=(--final-mix "$FINAL_MIX" --final-mix-frac "$FINAL_MIX_FRAC" --final-mix-ratio "$FINAL_MIX_RATIO")
 fi
 if [[ -n "$MUON_LR" ]]; then EXTRA_ARGS+=(--muon-lr "$MUON_LR"); fi

@@ -604,3 +604,133 @@ Goun-AI/
 - **LoRA-MoE 学習時の capacity ドロップ** → v3 から `LoRAMoE` も学習時は capacity factor（既定 1.25）で expert ごとに上位 capacity 件だけを処理します（sparse expert と同じ容量意味論。aux-loss-free bias の負荷分散で通常はほぼドロップしません）。
 
 **CPU 実測（`python scripts/bench_v3.py`、0.05B / vocab 16384 / 4 threads）**: 詳細は 3-f 節。LoRA-MoE eval 1.98x・学習 fwd+bwd 2.1〜2.6x、Mamba-2 cached prefill 1.15〜1.35x、generate_cached 16 tokens 105〜109 tok/s（1.05〜1.10x）、MoE の aten op 数は GPU パスで学習 744→327 / eval 230→72、学習ループのホスト読み出しは 13〜15→1 回/step。
+
+---
+
+## 7. v4 アップデート（Packed MoE・QA 形式整合・英語対話＆ SFT 仕上げ）
+
+v3 実測で見つかった **速度ボトルネック (MoE 重み pack コピー / CE 投影)** と、
+**品質問題 (`What is Python?` → `import numpy as np` 等)** をまとめて直したアップデートです。
+
+### 7-1. Packed MoE パラメータ化 (`kouun/moe.py: PackedSwiGLUExperts`)
+
+- v3 までは routed experts を `nn.ModuleList([SwiGLU ...])` で持ち、**毎 forward に `torch.cat` + `torch.stack` で**
+  `[E, D, 2F]` / `[E, F, D]` へ pack し直して bmm していました（GPU の padded 経路）。
+- v4 では最初から **packed パラメータ** `gate_up: [E, D, 2F]` / `down: [E, F, D]` を直接保持し、
+  bmm がそのままパラメータを読むので pack コピーがゼロになります。
+- **既存チェックポイント互換**: `state_dict()` は従来の `experts.{i}.gate_proj.weight` /
+  `up_proj.weight` / `down_proj.weight` 形式で保存し、読み込み時は pre-hook で packed テンソルへ自動変換します
+  （v2/v3 の `29733a0` の重みもそのまま `load_bundle` / `--resume` 可）。
+- `moe.experts[e](x)` / `.gate_proj.weight` / `.grad` の旧インターフェースもビューとして残しています。
+- `LoRAMoE` の autocast 時の重みキャストコピーも削減、`--optimizer muon` は packed 3D expert 重みを
+  バッチ Newton-Schulz で引き続き直交化します (`is_muon_parameter`)。
+- **Mamba-2 SSD backward の軽量化 (`kouun/components.py: ssd_chunked`)**: `dA_cs` は単調非増加なので
+  下三角の `clamp(max=0)` を廃止し、上三角は `masked_fill(-inf)` → `exp=0` に変更。clamp が backward 用に
+  保存していた `[B,H,C,Q,Q]` の中間テンソル (diff / cdiff) が残らなくなり、保存はキャッシュ済みの bool mask だけになります。
+  forward・全入力の勾配が逐次参照と一致することを `tests/test_v4_features.py` で検証しています。
+
+**CPU 実測 (`python scripts/bench_v4.py`, torch 2.16 CPU 4 threads, D=512 / F=128 / E=12 / top_k=2 / 512 tokens / cap=107 / 4 層)**
+
+| 経路 | v3 (pack 方式) | v4 (packed) | 倍率 |
+|---|---:|---:|---:|
+| 1 層あたり pack コスト (`cat`+`stack`) | 1.73 ms | 0.00 ms | — |
+| 4 層 forward | 24.7 ms | 6.9 ms | **3.58x** |
+| 4 層 fwd+bwd | 56.8 ms | 23.7 ms | **2.40x** |
+
+（eval 出力の最大絶対差 0.000e+00。CUDA の padded 経路では「pack コピー + メモリ」がそのまま消えるため、
+T4×2 の学習 step でも同方向の短縮が見込まれます。）
+
+### 7-2. QA が崩れる根本原因（調査結果）
+
+`chat.py` のプロンプト形式 (`kouun/generate.py: format_prompt`) は:
+
+- `qa_ja` → `## 指示\n<質問>\n## 回答\n`
+- `qa_en` / `qa_code` → `## Instruction\n<質問>\n## Response\n`
+
+v3 の `prepare_corpus.py` の **旧 8 ソース** が実際に出すテンプレートを HF の先頭行で確認すると:
+
+| ソース | 出力テンプレート |
+|---|---|
+| wiki_ja / wiki_en / fineweb_ja / fineweb_edu / tinystories / stack_python | 生テキストのみ（テンプレート無し） |
+| oasst_ja (llm-jp/oasst2-33k-ja) | `## 指示 … ## 回答 …`（日本語のみ） |
+| code_ja (python-code-instructions-japanese) | `## 指示 … ## 回答 …`（**日本語の指示** + Python コード回答） |
+
+→ **英語の `## Instruction … ## Response` は事実上学習データに存在しません**（xuexi_clean の Gemini 会話も
+`--mix xuexi=0.05` の 5% 上限 + `--drop-code-heavy` でほぼ消える）。さらに英語側の回答らしい連続パターンは
+`stack_python` の生コードと `code_ja` の Python 回答（例: `output` に `sklearn` を含む行が 745 件確認）なので、
+見たことのない `## Response` の後は最頻の英語コードパターン `import numpy as np` / `from sklearn ...` に流れます。
+`qa_ja` で質問文そのものが反復されるのも、対話形式が旧 8 ソース中 2 ソース（約 21%）しかなく、
+0.05B・37.5M tokens では指示追従が未学習のまま「続きの自然な文」として質問の繰り返しが高確率になるためです。
+
+**v4 の修正 (汎用の多言語 SFT。テスト問の答えを書くようなカンニングは一切しません):**
+
+1. `scripts/prepare_corpus.py` に **非 gated の英語対話・指示ソース** を追加（HF datasets-server で実在確認済み）:
+
+   | ソース | データセット | 重み | テンプレート |
+   |---|---|---:|---|
+   | dolly_ja | kunishou/databricks-dolly-15k-ja | 10 | `## 指示/## 回答` |
+   | oasst_en | OpenAssistant/oasst1 (lang=en) | 14 | `## Instruction/## Response` |
+   | dolly_en | databricks/databricks-dolly-15k | 6 | `## Instruction/## Response` |
+   | alpaca_en | yahma/alpaca-cleaned | 8 | `## Instruction/## Response` |
+   | code_en | sahil2801/CodeAlpaca-20k | 2 | `## Instruction/## Response` |
+
+   旧 8 ソースの重みは不変（`--sources` で旧 8 だけ選んだときの配分も従来どおり）。全 13 ソース時の合計重みは 190。
+   `oasst1` は 1 行 1 メッセージの木構造を `build_oasst1_conversations()` で会話に再構成します。
+2. **`scripts/prepare_sft.py`（新規）**: 日本語 + 英語のクリーン SFT データセットを
+   `{"text": ..., "source": ...}` の JSONL で生成（7 ソース: oasst_ja / dolly_ja / code_ja / oasst_en / dolly_en / alpaca_en / code_en）。
+   出力は `## 指示/## 回答` と `## Instruction/## Response` の 2 形式に統一され、`sft_manifest.json` に
+   ソース別件数・テンプレート別件数を記録します。
+3. **`train.py --sft-data / --sft-dir / --sft-frac 0.15 / --sft-ratio 0.7`**:
+   学習のラスト `--sft-frac`（既定 15%）で SFT データのサンプラーへ切り替え、バッチの `--sft-ratio`（既定 70%）を
+   クリーンな指示→回答データにします（`--sft-dir data/sft` のようにディレクトリ指定も可。manifest は無視）。
+   DDP (`torchrun`) でも各 rank が同じ SFT データからサンプルします。学習ログには `sft_phase` 列と
+   `hyperparameters.sft_info`、`summary.sft_used/sft_steps` が入ります。
+4. `chat.py --mode auto`: 入力に日本語 (かな/漢字)・韓国語が含まれれば `qa_ja`、英語なら `qa_en` を自動選択。
+5. 既存 `--final-mix` は残しています（SFT 無効時や `--no-sft` のときの従来ブースト）。
+
+### 7-3. CE モードの整理 (`--ce-mode auto|chunked|full`)
+
+- `auto`: **CUDA は chunked（ピーク VRAM 削減）・CPU は full（1 回の大きい GEMM が速い）** のまま。
+- chunked は `[N, V]` logits を作らずチャンクごとに linear+CE するので、CPU でも時間はほぼ同じで
+  logits メモリを 1/8 に削減（下の実測）。`--head-mode adaptive` は 2 段ソフトマックスで tail を cluster ごとに計算。
+
+**CPU 実測 (`scripts/bench_v4.py`, 2048 tokens / D=512 / V=16384)**
+
+| モード | fwd+bwd (ms) | logits 目安 MB |
+|---|---:|---:|
+| full | 311.1 | 134.2 |
+| chunked(256) | 313.0 | 16.8 |
+| chunked(512) | 335.2 | 33.6 |
+| chunked(1024) | 323.3 | 67.1 |
+| adaptive (core=2048, cluster=256) | 316.9 | 17.2 |
+
+### 7-4. Kaggle v4 実行コマンド
+
+`kaggle_train_t4x2.sh` はステップ 2.5 で `prepare_sft.py` を自動実行し、学習に
+`--sft-data data/sft/sft.jsonl --sft-frac 0.15 --sft-ratio 0.7` を渡します（`--no-sft` で無効化）。
+
+```bash
+# 一発 (corpus → xuexi clean → SFT データ → tokenizer → DDP 学習 → スモークテスト)
+./scripts/kaggle_train_t4x2.sh
+
+# 中身を明示する場合
+python scripts/prepare_corpus.py --profile starter --out-dir data/corpus
+python scripts/clean_xuexi.py --input /kaggle/input/datasets/zaicianri/xuexi-data-1 \
+    --output data/xuexi_clean.jsonl --drop-apology --drop-code-heavy
+python scripts/prepare_sft.py --out data/sft/sft.jsonl --max-per-source 12000
+python scripts/train_tokenizer.py --data data/corpus,data/xuexi_clean.jsonl \
+    --out outputs/kouun-0.05b/tokenizer.json --vocab-size 16384 --max-mb 128
+torchrun --standalone --nproc_per_node=2 scripts/train.py \
+    --data data/corpus,data/xuexi_clean.jsonl \
+    --tokenizer outputs/kouun-0.05b/tokenizer.json --out outputs/kouun-0.05b \
+    --preset 0.05b --vocab-size auto --steps 6000 --seq-len 256 \
+    --micro-batch 24 --grad-accum 1 --save-every 200 --final-save-dtype float16 \
+    --time-limit 1200 --lr-schedule wsd --optimizer adamw --beta2 0.95 --z-loss 1e-4 \
+    --ce-mode auto --ema --ema-decay 0.995 --ema-start-frac 0.85 \
+    --mix xuexi=0.05 \
+    --sft-data data/sft/sft.jsonl --sft-frac 0.15 --sft-ratio 0.7
+```
+
+- 旧 v3 チェックポイントも `--resume` で読めます（legacy state_dict 自動変換）。ただしコーパス比率と
+  SFT データが変わるため、品質比較は新規学習で行うのがおすすめです。
+- ベンチ: `python scripts/bench_v4.py`、追加テスト: `tests/test_v4_features.py`（全 106 テスト）。

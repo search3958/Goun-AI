@@ -494,7 +494,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="ラスト --final-mix-frac で比重を上げる対話・知識系データ (カンマ区切り名。例: oasst_ja,wiki_ja)")
     p.add_argument("--final-mix-frac", type=float, default=0.15, help="終盤ブースト区間の割合 (既定 0.15)")
     p.add_argument("--final-mix-ratio", type=float, default=0.5,
-                   help="終盤ブースト区間でブーストデータを使うバッチ割合 (既定 0.5)")
+                   help="終盤ブースト区間でバッチに占める boost データの割合 (既定 0.5)")
+    p.add_argument("--sft-data", default=None,
+                   help="v4 SFT 仕上げ用データ (カンマ区切りのファイル/ディレクトリ。例: data/sft/sft.jsonl)")
+    p.add_argument("--sft-dir", default=None,
+                   help="v4 SFT 仕上げ用データのディレクトリ (中を再帰的に読む。例: data/sft)")
+    p.add_argument("--sft-frac", type=float, default=0.15,
+                   help="学習のラスト何割を SFT フェーズにするか (既定 0.15)")
+    p.add_argument("--sft-ratio", type=float, default=0.7,
+                   help="SFT フェーズでバッチに占める SFT データの割合 (既定 0.7)")
     p.add_argument("--ce-mode", default="auto", choices=["auto", "chunked", "full"],
                    help="cross entropy の計算方式。auto=CUDA なら chunked / CPU は full, chunked=チャンクごとに "
                         "linear+CE (ピーク VRAM 削減), full=一括 logits")
@@ -908,6 +916,40 @@ def main(argv=None):
             if is_main:
                 log("  [final-mix] DDP では無効化します")
 
+        # ---- v4 SFT フェーズ (--sft-data / --sft-dir): ラスト --sft-frac を高品質な指示→回答で仕上げる ----
+        sft_sampler = None
+        sft_desc = None
+        sft_specs = [p.strip() for p in str(args.sft_data or "").split(",") if p.strip()]
+        if args.sft_dir:
+            sft_specs.append(str(args.sft_dir).strip())
+        if sft_specs and args.sft_frac > 0:
+            try:
+                from kouun.data import build_token_stream, iter_documents, resolve_sft_paths
+                sft_files = resolve_sft_paths(sft_specs)
+                if sft_files:
+                    sft_docs = iter_documents(sft_files, text_field=args.text_field,
+                                              min_chars=args.min_chars, verbose=False)
+                    sft_flat = np.asarray(
+                        build_token_stream(sft_docs, tokenizer, bos_id=cfg.bos_token_id,
+                                           eos_id=cfg.eos_token_id, show_progress=False),
+                        dtype=np.int32)
+                    if sft_flat.size >= args.seq_len + 3:
+                        sft_sampler = CorpusSampler(sft_flat, args.seq_len, seed=args.seed + 700 + rank,
+                                                    device=device, gpu_sampler="off")
+                        sft_desc = {"files": [os.path.basename(f) for f in sft_files],
+                                    "tokens": int(sft_flat.size), "ratio": args.sft_ratio,
+                                    "frac": args.sft_frac}
+                        log(f"  sft-data      : {[os.path.basename(f) for f in sft_files]} "
+                            f"({sft_flat.size:,} tokens) ラスト {args.sft_frac:.0%} で "
+                            f"バッチの {args.sft_ratio:.0%}")
+                    else:
+                        log(f"  [sft-data] トークン不足 ({sft_flat.size:,}) のため無効化")
+                else:
+                    log("  [sft-data] SFT ファイルが見つからないため無効化")
+            except Exception as e:  # noqa: BLE001
+                log(f"  [sft-data] 準備に失敗したため無効化: {e}")
+                sft_sampler = None
+
         # ---- torch.compile (安全に使える条件のときだけ) ----
         forward_model = model
         compile_used = False
@@ -987,6 +1029,8 @@ def main(argv=None):
                 "ddp_static_graph": ddp_static_graph if is_dist else None,
                 "ddp_gradient_as_bucket_view": ddp_grad_bucket if is_dist else None,
                 "final_mix": args.final_mix, "final_mix_info": boost_desc,
+                "sft_data": args.sft_data, "sft_dir": args.sft_dir,
+                "sft_frac": args.sft_frac, "sft_ratio": args.sft_ratio, "sft_info": sft_desc,
             },
             "data": {"corpus_tokens": int(flat.size), "tokenizer_vocab_size": tokenizer_vocab,
                      "vocab_size_embedding": cfg.vocab_size},
@@ -1002,6 +1046,7 @@ def main(argv=None):
         tokens_seen = 0
         t_start = time.time()
         actual_steps = 0
+        sft_steps = 0
         stopped_early = False
         skipped_steps = 0
         nonfinite_loss_count = 0
@@ -1100,13 +1145,26 @@ def main(argv=None):
             elapsed_now = time.time() - t_start
             elapsed_frac = (elapsed_now / args.time_limit) if args.time_limit else None
             progress_now = max(step / max(1, args.steps - 1), elapsed_frac or 0.0)
-            final_phase = bool(boost_sampler is not None and progress_now >= (1.0 - args.final_mix_frac))
+            sft_phase = bool(sft_sampler is not None and progress_now >= (1.0 - args.sft_frac))
+            final_phase = bool(boost_sampler is not None and not sft_phase
+                               and progress_now >= (1.0 - args.final_mix_frac))
             # この step の loss が有限だったか (デバイス上の bool テンソル。ホスト同期なしで AND 集計)
             loss_finite_t = torch.ones((), dtype=torch.bool, device=device)
 
             for micro in range(args.grad_accum):
                 if mixer is not None:
                     ids, labels = mixer.sample(args.micro_batch, device)
+                elif sft_phase:
+                    nb = max(0, min(args.micro_batch, int(round(args.micro_batch * args.sft_ratio))))
+                    if nb >= args.micro_batch:
+                        ids, labels = sft_sampler.sample(args.micro_batch, device)
+                    elif nb > 0:
+                        ids_m, labels_m = sampler.sample(args.micro_batch - nb, device)
+                        ids_s, labels_s = sft_sampler.sample(nb, device)
+                        ids = torch.cat([ids_m, ids_s], dim=0)
+                        labels = torch.cat([labels_m, labels_s], dim=0)
+                    else:
+                        ids, labels = sampler.sample(args.micro_batch, device)
                 elif final_phase:
                     nb = max(0, min(args.micro_batch, int(round(args.micro_batch * args.final_mix_ratio))))
                     if nb >= args.micro_batch:
@@ -1241,6 +1299,8 @@ def main(argv=None):
                         ema_updates += 1
 
             actual_steps = step + 1
+            if sft_phase:
+                sft_steps += 1
             row = dict(step_metrics or {})
             row.update({
                 "step": step,
@@ -1252,6 +1312,7 @@ def main(argv=None):
                 "grad_norm": grad_norm,
                 "elapsed_sec": time.time() - t_start,
                 "final_boost": bool(final_phase),
+                "sft_phase": bool(sft_phase),
             })
             if is_main and logger is not None:
                 logger.log(row)
@@ -1338,6 +1399,8 @@ def main(argv=None):
                             "ce_mode": "chunked" if use_chunked else "full",
                             "adaptive_mix_weights": ({n: float(w) for n, w in zip(mixer.names, mixer.weights.tolist())}
                                                      if mixer is not None else None),
+                            "sft_used": bool(sft_sampler is not None and sft_steps > 0),
+                            "sft_steps": sft_steps,
                             "engram_stats": (base_model.engram.last_stats if getattr(base_model, "engram", None) is not None else None)})
         if is_dist:
             dist.barrier()

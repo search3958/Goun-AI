@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """多ソース学習データ取得パイプライン（Wikipedia 以外も積極的に・バランス良く）。
 
-Hugging Face `datasets` のストリーミングで、非 gated の 8 ソースからテキストを集め、
+Hugging Face `datasets` のストリーミングで、非 gated の 13 ソースからテキストを集め、
 `--out-dir`（既定: data/corpus）にソース別 JSONL と `manifest.json` を書き出します。
 
 収録ソース（すべて非 gated / ライセンスは下の SOURCES に明記）:
@@ -13,18 +13,32 @@ Hugging Face `datasets` のストリーミングで、非 gated の 8 ソース�
   stack_python ml6team/the-stack-smol-python                permissive     Python 実コード
   code_ja      ronantakizawa/python-code-instructions-japanese  MIT        日本語コード指示→回答
   oasst_ja     llm-jp/oasst2-33k-ja                         Apache-2.0     日本語対話 (SFT)
+  --- v4 で追加 (英語対話・指示の欠落を埋める。すべて HF 実在・非 gated 確認済み) ---
+  dolly_ja     kunishou/databricks-dolly-15k-ja              Apache-2.0     日本語指示→回答 (多カテゴリ)
+  oasst_en     OpenAssistant/oasst1 (lang=en)               Apache-2.0     英語対話 (木構造を会話に再構成)
+  dolly_en     databricks/databricks-dolly-15k                Apache-2.0     英語指示→回答 (多カテゴリ)
+  alpaca_en    yahma/alpaca-cleaned                         Apache-2.0     英語指示→回答
+  code_en      sahil2801/CodeAlpaca-20k                     Apache-2.0     英語コード指示→回答
+
+v4 フォーマット整合:
+  - 日本語の指示→回答は ``## 指示\n...\n## 回答\n...``、英語は ``## Instruction\n...\n## Response\n...``
+    (`kouun.data.format_qa` で統一。`chat.py` の qa_ja / qa_en / qa_code と完全に一致する)。
+  - v3 まで英語の指示→回答が実質ゼロ (oasst_ja は日本語だけ、code_ja は日本語指示、
+    英語は wiki/fineweb/tinystories/stack_python の生テキストのみ) だったため、
+    ``## Instruction ... ## Response`` を学習できず英語 QA がコードに崩れていた。
+    v4 で dolly_en / oasst_en / alpaca_en / code_en を追加し、英語テンプレートを学習可能にする。
 
 プロファイル（目標テキスト量の目安）:
   starter   ~150MB  (Mac / 短時間 T4×2 向け)
   standard  ~750MB  (本格 0.05B〜0.1B 向け, 目安 500MB〜1GB)
   large     ~2200MB (Kaggle 長時間向け, 2GB+)
 
-比率は「日本語会話・知識・Web 主役」にリバランス済み（v2: `## 指示` が全部 Python コードになる偏り対策）。
-starter (150 MiB) の内訳:
+比率は「日本語・英語の会話・指示・知識・Web 主役」にリバランス済み。
+starter (150 MiB) の内訳 (重み合計 190):
   fineweb_ja 48 / wiki_ja 40 / oasst_ja 32 / fineweb_edu 14 /
-  wiki_en 8 / tinystories 2 / code_ja 3 / stack_python 3
-（code_ja / stack_python は各 3 MiB 相当に抑え、oasst_ja / wiki_ja を厚くしている）
-standard / large も同じ比率でスケールします（`--weights` で上書き可）。
+  wiki_en 8 / tinystories 2 / code_ja 3 / stack_python 3 /
+  dolly_ja 10 / oasst_en 14 / dolly_en 6 / alpaca_en 8 / code_en 2
+（旧 8 ソースの重みは不変。`--weights` で上書き可、`--sources` で任意のサブセットを選べる）
 
 使い方（コピペ用）:
   # まず計画だけ確認（ネットワーク不要）
@@ -152,6 +166,62 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "description": "日本語の対話データ (OASST2-33k-ja, SFT 向け)",
         "weight": 32.0,
     },
+    # --- v4: 英語対話・指示データ (非 gated を HF datasets-server で実在確認済み) ---
+    "dolly_ja": {
+        "dataset": "kunishou/databricks-dolly-15k-ja",
+        "config": None,
+        "split": "train",
+        "text_field": None,
+        "extractor": "qa",
+        "license": "Apache-2.0",
+        "url": "https://huggingface.co/datasets/kunishou/databricks-dolly-15k-ja",
+        "description": "日本語の指示→回答 (databricks-dolly-15k の日本語版)",
+        "weight": 10.0,
+    },
+    "oasst_en": {
+        "dataset": "OpenAssistant/oasst1",
+        "config": None,
+        "split": "train",
+        "text_field": None,
+        "extractor": "oasst1_en",
+        "license": "Apache-2.0",
+        "url": "https://huggingface.co/datasets/OpenAssistant/oasst1",
+        "description": "英語の対話 (OASST1, lang=en の木構造を会話に再構成して ## Instruction/## Response)",
+        "weight": 14.0,
+    },
+    "dolly_en": {
+        "dataset": "databricks/databricks-dolly-15k",
+        "config": None,
+        "split": "train",
+        "text_field": None,
+        "extractor": "qa",
+        "license": "Apache-2.0",
+        "url": "https://huggingface.co/datasets/databricks/databricks-dolly-15k",
+        "description": "英語の指示→回答 (多カテゴリの指示データ)",
+        "weight": 6.0,
+    },
+    "alpaca_en": {
+        "dataset": "yahma/alpaca-cleaned",
+        "config": None,
+        "split": "train",
+        "text_field": None,
+        "extractor": "qa",
+        "license": "Apache-2.0",
+        "url": "https://huggingface.co/datasets/yahma/alpaca-cleaned",
+        "description": "英語の指示→回答 (Alpaca cleaned)",
+        "weight": 8.0,
+    },
+    "code_en": {
+        "dataset": "sahil2801/CodeAlpaca-20k",
+        "config": None,
+        "split": "train",
+        "text_field": None,
+        "extractor": "qa",
+        "license": "Apache-2.0",
+        "url": "https://huggingface.co/datasets/sahil2801/CodeAlpaca-20k",
+        "description": "英語のコード指示→回答 (CodeAlpaca-20k)",
+        "weight": 2.0,
+    },
 }
 
 # プロファイルごとの目標テキスト量（MiB 目安）
@@ -204,6 +274,89 @@ EXTRACTORS: Dict[str, Callable[[Any, Optional[str]], Optional[str]]] = {
     "qa": _extract_qa,
     "oasst_ja": _format_oasst_ja,
 }
+
+
+def build_oasst1_conversations(records: Any, lang: str = "en", max_turns: int = 6) -> List[str]:
+    """OpenAssistant/oasst1 のメッセージ列 (木構造) を会話テキストのリストに再構成する。
+
+    oasst1 は 1 行 1 メッセージ形式 (message_id / parent_id / role / text / lang) なので、
+    同じメッセージ木の prompter → assistant → ... をたどり、
+    ``## Instruction ... ## Response ...`` (英語) または ``## 指示 ... ## 回答 ...`` (日本語)
+    形式の会話にまとめる。assistant で終わる連鎖ごとに 1 会話を出力する。
+    """
+    from kouun.data import format_qa
+
+    msgs: Dict[str, tuple] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("deleted"):
+            continue
+        if str(rec.get("lang", "")).lower() != str(lang).lower():
+            continue
+        role = str(rec.get("role", "")).lower()
+        text = rec.get("text")
+        mid = rec.get("message_id")
+        if role not in ("prompter", "assistant") or not isinstance(text, str) or not mid:
+            continue
+        text = text.strip()
+        if not text:
+            continue
+        msgs[str(mid)] = (rec.get("parent_id"), role, text)
+
+    out: List[str] = []
+    seen_texts = set()
+    for mid, (_pid, role, _text) in msgs.items():
+        if role != "assistant":
+            continue
+        chain = []
+        cur = mid
+        visited = set()
+        ok = True
+        while cur is not None:
+            if cur in visited or cur not in msgs:
+                ok = False
+                break
+            visited.add(cur)
+            pid, r, t = msgs[cur]
+            chain.append((r, t))
+            cur = pid if pid is not None else None
+        if not ok:
+            continue
+        chain.reverse()
+        if len(chain) < 2 or chain[0][0] != "prompter":
+            continue
+        blocks: List[str] = []
+        i = 0
+        while i + 1 < len(chain) and len(blocks) < max_turns:
+            if chain[i][0] == "prompter" and chain[i + 1][0] == "assistant":
+                blocks.append(format_qa(chain[i][1], chain[i + 1][1]))
+                i += 2
+            else:
+                i += 1
+        if not blocks:
+            continue
+        text_out = "\n\n".join(blocks)
+        if text_out not in seen_texts:
+            seen_texts.add(text_out)
+            out.append(text_out)
+    return out
+
+
+def iter_source_texts(ds: Any, item: Dict[str, Any]) -> Iterator[str]:
+    """1 ソースのストリームから学習用テキストを順に返す。
+
+    通常は 1 レコード = 1 テキスト。oasst1_en だけは木構造を会話に再構成するため
+    全メッセージを読んでから会話単位で返す。
+    """
+    if item.get("extractor") == "oasst1_en":
+        for text in build_oasst1_conversations(ds, lang="en"):
+            yield text
+        return
+    for rec in ds:
+        text = extract_record_text(rec, item)
+        if text:
+            yield text
 
 
 def extract_record_text(record: Any, spec: Dict[str, Any]) -> Optional[str]:
@@ -372,8 +525,7 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
         try:
             with open(out_jsonl, "w", encoding="utf-8") as f:
                 last_log = time.time()
-                for rec in ds:
-                    text = extract_record_text(rec, item)
+                for text in iter_source_texts(ds, item):
                     if not text or len(text) < min_chars:
                         continue
                     line = json.dumps({"text": text, "source": name}, ensure_ascii=False)
@@ -484,13 +636,13 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
-        description="多ソース学習データ取得（HF datasets streaming, 非 gated 8 ソース）")
+        description="多ソース学習データ取得（HF datasets streaming, 非 gated 13 ソース）")
     p.add_argument("--profile", default="starter", choices=list(PROFILES.keys()),
                    help="starter (~150MB) | standard (~750MB) | large (~2200MB)")
     p.add_argument("--out-dir", default=os.path.join("data", "corpus"),
                    help="出力先ディレクトリ (既定: data/corpus)")
     p.add_argument("--sources", default=None,
-                   help="取得するソースをカンマ区切りで指定 (既定: 全 8 ソース)。例: wiki_ja,fineweb_ja,tinystories,code_ja,oasst_ja")
+                   help="取得するソースをカンマ区切りで指定 (既定: 全 13 ソース)。例: wiki_ja,fineweb_ja,tinystories,code_ja,oasst_ja,dolly_en,oasst_en")
     p.add_argument("--scale", type=float, default=1.0,
                    help="プロファイルの目標量に掛ける係数 (例: 0.5 で半分, 2.0 で倍)")
     p.add_argument("--max-docs", default=None,

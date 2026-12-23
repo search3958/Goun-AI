@@ -456,6 +456,46 @@ def token_stream_from_args(args, tokenizer, bos_id: int = 0, eos_id: int = 1,
 # ---------------------------------------------------------------------------
 # データ比率キャップ (--mix) とブロックサブサンプリング
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# SFT データ (--sft-data / --sft-dir) のパス展開
+# ---------------------------------------------------------------------------
+def resolve_sft_paths(specs: Sequence[str]) -> List[str]:
+    """``--sft-data`` / ``--sft-dir`` のファイル・ディレクトリ・glob を SFT ファイル一覧に展開する。
+
+    - ディレクトリは再帰的に読み、``*manifest*.json`` などの管理ファイルは除外する。
+    - 対応拡張子 (jsonl/json/txt/csv/tsv/parquet) のみを対象にする。
+    """
+    out: List[str] = []
+    for raw in specs:
+        p = os.path.expanduser(str(raw).strip())
+        if not p:
+            continue
+        if os.path.isdir(p):
+            for root, dirs, names in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                for name in sorted(names):
+                    if name.startswith(".") or "manifest" in name.lower():
+                        continue
+                    if os.path.splitext(name)[1].lower() in SUPPORTED_EXTENSIONS:
+                        out.append(os.path.join(root, name))
+        elif any(ch in p for ch in "*?["):
+            for f in sorted(glob.glob(p, recursive=True)):
+                if os.path.isfile(f) and "manifest" not in os.path.basename(f).lower():
+                    out.append(f)
+        elif os.path.isfile(p):
+            out.append(p)
+        else:
+            raise FileNotFoundError(f"SFT データが見つかりません: {raw}")
+    seen = set()
+    uniq: List[str] = []
+    for f in out:
+        af = os.path.abspath(f)
+        if af not in seen:
+            seen.add(af)
+            uniq.append(f)
+    return uniq
+
+
 def parse_mix_spec(mix: Optional[str]) -> List[Tuple[str, float]]:
     """``--mix "xuexi=0.12,pattern=0.2"`` → ``[("xuexi", 0.12), ...]``。
 

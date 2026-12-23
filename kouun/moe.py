@@ -17,6 +17,12 @@ v3 ボトルネック解体:
 - 生成 T=1 などの極少トークン (N*k <= 8): top_k 個の expert 重みだけ index_select して
   bmm で計算する超軽量パス (全 expert を回さない・ホスト同期なし)。
 - 負荷統計 (counts) はデバイス上で計算し、毎 forward の CPU 転送 / 同期を廃止。
+
+v4 Packed MoE:
+- routed SwiGLU experts を nn.ModuleList ではなく packed パラメータ
+  (gate_up [E, D, 2F] / down [E, F, D]) で直接保持 (PackedSwiGLUExperts)。
+  毎 forward の torch.cat + torch.stack による pack コピーがゼロになる。
+- state_dict は従来の experts.{i}.gate_proj.weight 形式と相互変換 (既存チェックポイント互換)。
 """
 from __future__ import annotations
 
@@ -85,6 +91,211 @@ def _group_sort(flat_e: torch.Tensor, flat_w: torch.Tensor, n_experts: int):
     starts = torch.cumsum(counts, 0) - counts
     pos = torch.arange(M, device=flat_e.device) - starts[e_sorted]
     return order, e_sorted, pos, counts
+
+
+class _PackedWeightView:
+    """packed パラメータの 1 expert 分を nn.Linear.weight 風に見せる軽量ビュー。
+
+    - ``.grad`` は packed パラメータ側の勾配スライスを返す (テスト・参照実装互換)。
+    - それ以外の属性・演算はスライスした Tensor に委譲する。
+    """
+
+    __slots__ = ("_packed", "_expert", "_kind")
+
+    def __init__(self, packed: "PackedSwiGLUExperts", expert: int, kind: str):
+        self._packed = packed
+        self._expert = int(expert)
+        self._kind = kind
+
+    def _slice(self) -> torch.Tensor:
+        p = self._packed
+        e = self._expert
+        if self._kind == "gate":
+            return p.gate_up[e, :, :p.ff_dim].t()
+        if self._kind == "up":
+            return p.gate_up[e, :, p.ff_dim:].t()
+        return p.down[e].t()
+
+    @property
+    def grad(self):
+        p = self._packed
+        g = p.down.grad if self._kind == "down" else p.gate_up.grad
+        if g is None:
+            return None
+        e = self._expert
+        if self._kind == "gate":
+            return g[e, :, :p.ff_dim].t()
+        if self._kind == "up":
+            return g[e, :, p.ff_dim:].t()
+        return g[e].t()
+
+    def __getattr__(self, name):
+        return getattr(self._slice(), name)
+
+    def __matmul__(self, other):
+        return self._slice() @ other
+
+    def __rmatmul__(self, other):
+        return other @ self._slice()
+
+    def __repr__(self):
+        return f"PackedWeightView({self._kind}, expert={self._expert})"
+
+
+class _PackedProjectionView:
+    """gate_proj / up_proj / down_proj を nn.Linear 風に見せるビュー (重みは共有スライス)。"""
+
+    __slots__ = ("_packed", "_expert", "_kind")
+
+    def __init__(self, packed: "PackedSwiGLUExperts", expert: int, kind: str):
+        self._packed = packed
+        self._expert = int(expert)
+        self._kind = kind
+
+    @property
+    def weight(self) -> _PackedWeightView:
+        return _PackedWeightView(self._packed, self._expert, self._kind)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight
+        return F.linear(x, w._slice())
+
+    def __repr__(self):
+        return f"PackedProjectionView({self._kind}, expert={self._expert})"
+
+
+class _ExpertView:
+    """1 個の expert を旧 SwiGLU 互換のインターフェース (``experts[e](x)`` 等) で見せるビュー。"""
+
+    __slots__ = ("_packed", "_index")
+
+    def __init__(self, packed: "PackedSwiGLUExperts", index: int):
+        self._packed = packed
+        self._index = int(index)
+
+    @property
+    def gate_proj(self) -> _PackedProjectionView:
+        return _PackedProjectionView(self._packed, self._index, "gate")
+
+    @property
+    def up_proj(self) -> _PackedProjectionView:
+        return _PackedProjectionView(self._packed, self._index, "up")
+
+    @property
+    def down_proj(self) -> _PackedProjectionView:
+        return _PackedProjectionView(self._packed, self._index, "down")
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return self._packed.expert_forward(self._index, x)
+
+    def parameters(self):
+        return iter((self.gate_proj.weight, self.up_proj.weight, self.down_proj.weight))
+
+    def named_parameters(self, prefix: str = ""):
+        yield prefix + "gate_proj.weight", self.gate_proj.weight
+        yield prefix + "up_proj.weight", self.up_proj.weight
+        yield prefix + "down_proj.weight", self.down_proj.weight
+
+    def state_dict(self):
+        return {n: p._slice() for n, p in self.named_parameters()}
+
+
+class PackedSwiGLUExperts(nn.Module):
+    """n_experts 個の routed SwiGLU expert を **packed パラメータ** で直接保持する (v4)。
+
+    形状:
+      - ``gate_up`` : [E, D, 2F]  (前半 F 列が gate_proj.weight.T、後半 F 列が up_proj.weight.T)
+      - ``down``    : [E, F, D]   (down_proj.weight.T)
+
+    旧実装は毎 forward に ``torch.cat`` + ``torch.stack`` で重みを pack し直していたが、
+    ここでは最初から packed なのでデータ並列の bmm 経路でコピーゼロ。
+
+    state_dict 互換:
+      - 保存時 (``_save_to_state_dict``) は従来の ``experts.{i}.gate_proj.weight`` /
+        ``up_proj.weight`` / ``down_proj.weight`` 形式で書き出す。
+      - 読み込み時はその旧形式を pre-hook で packed テンソルへ変換する
+        (v2/v3 の既存チェックポイントをそのまま読み込める)。
+    """
+
+    def __init__(self, n_experts: int, d_model: int, ff_dim: int):
+        super().__init__()
+        self.n_experts = int(n_experts)
+        self.d_model = int(d_model)
+        self.ff_dim = int(ff_dim)
+        self.gate_up = nn.Parameter(torch.empty(self.n_experts, self.d_model, 2 * self.ff_dim))
+        self.down = nn.Parameter(torch.empty(self.n_experts, self.ff_dim, self.d_model))
+        self.reset_parameters()
+        self._register_load_state_dict_pre_hook(self._load_legacy_pre_hook)
+
+    @torch.no_grad()
+    def reset_parameters(self) -> None:
+        # nn.Linear の既定初期化 (kaiming_uniform_, a=sqrt(5)) と同じ一様分布
+        b_gu = 1.0 / math.sqrt(max(1, self.d_model))
+        b_dn = 1.0 / math.sqrt(max(1, self.ff_dim))
+        self.gate_up.uniform_(-b_gu, b_gu)
+        self.down.uniform_(-b_dn, b_dn)
+
+    def __len__(self) -> int:
+        return self.n_experts
+
+    def __iter__(self):
+        for i in range(self.n_experts):
+            yield _ExpertView(self, i)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [_ExpertView(self, i) for i in range(*idx.indices(self.n_experts))]
+        i = int(idx)
+        if i < 0:
+            i += self.n_experts
+        if not 0 <= i < self.n_experts:
+            raise IndexError(f"expert index out of range: {idx} (n_experts={self.n_experts})")
+        return _ExpertView(self, i)
+
+    def expert_forward(self, e: int, x: torch.Tensor) -> torch.Tensor:
+        """1 expert 分の SwiGLU を packed 重みのスライス (ビュー・コピーなし) で計算する。"""
+        e = int(e)
+        h = x @ self.gate_up[e]                       # [n, D] @ [D, 2F] -> [n, 2F]
+        g, u = h.split(self.ff_dim, dim=-1)
+        return (F.silu(g) * u) @ self.down[e]         # [n, F] @ [F, D] -> [n, D]
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        gu = self.gate_up if keep_vars else self.gate_up.detach()
+        dn = self.down if keep_vars else self.down.detach()
+        F = self.ff_dim
+        for i in range(self.n_experts):
+            destination[prefix + f"{i}.gate_proj.weight"] = gu[i, :, :F].t()
+            destination[prefix + f"{i}.up_proj.weight"] = gu[i, :, F:].t()
+            destination[prefix + f"{i}.down_proj.weight"] = dn[i].t()
+
+    def _load_legacy_pre_hook(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        """旧形式 (experts.{i}.gate/up/down_proj.weight) を packed テンソルへ変換してから読む。"""
+        if (prefix + "0.gate_proj.weight") not in state_dict:
+            return  # packed 形式 (gate_up / down) はそのまま super に任せる
+        E, D, F = self.n_experts, self.d_model, self.ff_dim
+        gu_list, dn_list = [], []
+        try:
+            for i in range(E):
+                g = state_dict.pop(prefix + f"{i}.gate_proj.weight")
+                u = state_dict.pop(prefix + f"{i}.up_proj.weight")
+                d = state_dict.pop(prefix + f"{i}.down_proj.weight")
+                if tuple(g.shape) != (F, D) or tuple(u.shape) != (F, D) or tuple(d.shape) != (D, F):
+                    error_msgs.append(
+                        f"PackedSwiGLUExperts: 旧形式の expert {i} の形状が config と一致しません "
+                        f"(gate={tuple(g.shape)}, up={tuple(u.shape)}, down={tuple(d.shape)}, "
+                        f"expected gate/up=({F}, {D}), down=({D}, {F}))")
+                    return
+                gu_list.append(torch.cat([g.t(), u.t()], dim=1))
+                dn_list.append(d.t())
+        except KeyError as e:  # noqa: PERF203
+            error_msgs.append(f"PackedSwiGLUExperts: 旧形式の state_dict が不完全です ({e})")
+            return
+        state_dict[prefix + "gate_up"] = torch.stack(gu_list, dim=0).contiguous()
+        state_dict[prefix + "down"] = torch.stack(dn_list, dim=0).contiguous()
+
+    def extra_repr(self) -> str:
+        return f"n_experts={self.n_experts}, d_model={self.d_model}, ff={self.ff_dim} (packed)"
 
 
 def _padded_buffers(flat: torch.Tensor, topk_idx: torch.Tensor, topk_weight: torch.Tensor,
@@ -276,42 +487,32 @@ class DeepSeekMoE(nn.Module):
         self.capacity_factor = cfg.capacity_factor
         self.moe_mode = getattr(cfg, "moe_mode", "sparse")
         self.router = MoERouter(cfg)
-        self.experts = nn.ModuleList([SwiGLU(cfg.d_model, cfg.expert_ff) for _ in range(self.n_routed)])
+        # v4: routed experts は packed パラメータ (gate_up [E,D,2F] / down [E,F,D]) を直接保持。
+        # 毎 forward の torch.stack / torch.cat による pack コピーが無くなる。
+        self.experts = PackedSwiGLUExperts(self.n_routed, cfg.d_model, cfg.expert_ff)
         self.shared_experts = SwiGLU(cfg.d_model, cfg.expert_ff * cfg.n_shared_experts)
         self.controller = ComputeController(cfg) if getattr(cfg, "compute_controller", False) else None
         self.last_topk_idx: Optional[torch.Tensor] = None
         self.last_load_counts: Optional[torch.Tensor] = None
         self.last_synced_load_counts: Optional[torch.Tensor] = None
-        self._packed_cache = None
 
     def _capacity_for(self, n_tokens: int) -> int:
         cf = self.capacity_factor if self.capacity_factor is not None else 1.25
         return max(1, int(math.ceil(cf * n_tokens * self.top_k / self.n_routed)))
 
     # ------------------------------------------------------------ packed experts
-    def _build_packed_experts(self, dtype: torch.dtype):
-        """experts ModuleList の重みを bmm 用に [E, D, 2F] / [E, F, D] へ詰める (微分可能)。"""
-        gate_up = torch.stack(
-            [torch.cat([e.gate_proj.weight.t(), e.up_proj.weight.t()], dim=1) for e in self.experts], dim=0)
-        down = torch.stack([e.down_proj.weight.t() for e in self.experts], dim=0)
-        if gate_up.dtype != dtype:
-            gate_up = gate_up.to(dtype)
-        if down.dtype != dtype:
-            down = down.to(dtype)
-        return gate_up, down
+    def _packed_weights(self, dtype: torch.dtype):
+        """bmm 用の packed 重み (gate_up [E, D, 2F], down [E, F, D]) を返す。
 
-    def _packed_experts(self, dtype: torch.dtype):
-        """推論 (no_grad) では重みの version を見て pack 結果を再利用する。学習時は毎回作る。"""
-        if not torch.is_grad_enabled():
-            key = tuple((id(p), p._version) for e in self.experts
-                        for p in (e.gate_proj.weight, e.up_proj.weight, e.down_proj.weight))
-            cached = self._packed_cache
-            if cached is not None and cached[0] == key and cached[1] == dtype:
-                return cached[2], cached[3]
-            gate_up, down = self._build_packed_experts(dtype)
-            self._packed_cache = (key, dtype, gate_up, down)
-            return gate_up, down
-        return self._build_packed_experts(dtype)
+        v4: パラメータをそのまま使うのでコピーゼロ。autocast 中は bmm 側の自動キャストに任せ、
+        autocast 外で dtype がパラメータと違うとき (fp16 推論など) だけキャストする。
+        """
+        gu = self.experts.gate_up
+        dn = self.experts.down
+        if gu.dtype != dtype and _current_autocast_dtype(gu.device) == torch.float32:
+            gu = gu.to(dtype)
+            dn = dn.to(dtype)
+        return gu, dn
 
     def _padded_dense(self, flat: torch.Tensor, buf_tok: torch.Tensor, buf_w: torch.Tensor,
                       cap: int, dtype: torch.dtype) -> torch.Tensor:
@@ -319,7 +520,7 @@ class DeepSeekMoE(nn.Module):
         E = self.n_routed
         D = flat.shape[-1]
         gx = flat.index_select(0, buf_tok).view(E, cap, D)     # [E, cap, D]
-        gate_up, down = self._packed_experts(dtype)
+        gate_up, down = self._packed_weights(dtype)            # packed パラメータを直接使用 (コピーなし)
         h = torch.bmm(gx, gate_up)                             # [E, cap, 2F]
         g, u = h.chunk(2, dim=-1)
         y = torch.bmm(F.silu(g) * u, down)                     # [E, cap, D]
@@ -358,13 +559,13 @@ class DeepSeekMoE(nn.Module):
             tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k).tolist()
             for j, e in enumerate(idx_list):
                 tj = int(tok[j])
-                y = self.experts[int(e)](flat[tj:tj + 1])
+                y = self.experts.expert_forward(int(e), flat[tj:tj + 1])
                 out = out.index_add(0, torch.tensor([tj], dtype=torch.int64), (y * w_all[j].to(y.dtype)).to(dtype))
             return out
         idx = topk_idx.reshape(-1)                                  # [M]
         tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
         x_sel = flat.index_select(0, tok).unsqueeze(1)              # [M, 1, D]
-        gate_up, down = self._packed_experts(_expert_compute_dtype(flat))
+        gate_up, down = self._packed_weights(_expert_compute_dtype(flat))
         h = torch.bmm(x_sel, gate_up.index_select(0, idx))          # [M, 1, 2F]
         g, u = h.chunk(2, dim=-1)
         y = torch.bmm(F.silu(g) * u, down.index_select(0, idx)).squeeze(1)   # [M, D]
@@ -387,7 +588,7 @@ class DeepSeekMoE(nn.Module):
             if c == 0:
                 continue
             tok_e = order[off:off + c] // k
-            y = self.experts[e](flat.index_select(0, tok_e))
+            y = self.experts.expert_forward(e, flat.index_select(0, tok_e))
             w_e = w_s[off:off + c].unsqueeze(-1).to(y.dtype)
             acc = acc.index_add(0, tok_e, (y * w_e).to(acc.dtype))
             off += c
@@ -424,8 +625,7 @@ class DeepSeekMoE(nn.Module):
             # 分散学習 (DDP find_unused_parameters=False) では未使用 expert の param.grad を
             # None ではなく 0 テンソルにする必要がある。重み sum のゼロ倍なら backward は
             # expand ビューだけで済み安い (要素 1 個の slice は密な zero 勾配を作って重い)。
-            terms = [p.sum() for e in self.experts
-                     for p in (e.gate_proj.weight, e.up_proj.weight, e.down_proj.weight)]
+            terms = [p.sum() for p in self.experts.parameters()]
             out = out + torch.stack(terms).sum() * 0.0
         return out
 
@@ -463,7 +663,7 @@ class DeepSeekMoE(nn.Module):
             if token_idx.numel() == 0:
                 continue
             weights = col[token_idx].to(dtype)
-            y = self.experts[e](flat[token_idx])
+            y = self.experts.expert_forward(e, flat[token_idx])
             out = out.index_add(0, token_idx, (y * weights.unsqueeze(-1)).to(dtype))
         return out
 
@@ -494,7 +694,7 @@ class DeepSeekMoE(nn.Module):
             tok = st[off:off + c]
             w = sw[off:off + c].to(dtype)
             off += c
-            y = self.experts[e](flat[tok])
+            y = self.experts.expert_forward(e, flat[tok])
             out = out.index_add(0, tok, (y * w.unsqueeze(-1)).to(dtype))
         return out, sel_exp
 
@@ -650,17 +850,19 @@ class LoRAMoE(nn.Module):
         cf = self.capacity_factor if self.capacity_factor is not None else 1.25
         return max(1, int(math.ceil(cf * n_tokens * self.top_k / self.n_routed)))
 
+    def _lora_cast(self, w: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """autocast 中は bmm 側に任せて余分なキャストコピーを作らない。"""
+        if w.dtype != dtype and _current_autocast_dtype(w.device) == torch.float32:
+            return w.to(dtype)
+        return w
+
     def _lora_padded(self, flat: torch.Tensor, buf_tok: torch.Tensor, buf_w: torch.Tensor,
                      cap: int, dtype: torch.dtype) -> torch.Tensor:
         E = self.n_routed
         D = flat.shape[-1]
         gx = flat.index_select(0, buf_tok).view(E, cap, D)          # [E, cap, D]
-        a = self.lora_A
-        b = self.lora_B
-        if a.dtype != dtype:
-            a = a.to(dtype)
-        if b.dtype != dtype:
-            b = b.to(dtype)
+        a = self._lora_cast(self.lora_A, dtype)
+        b = self._lora_cast(self.lora_B, dtype)
         proj = torch.bmm(gx, a)                                      # [E, cap, r]
         y = torch.bmm(proj, b)                                       # [E, cap, D]
         y = y * buf_w.view(E, cap, 1).to(y.dtype)
@@ -676,8 +878,8 @@ class LoRAMoE(nn.Module):
         tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
         x_sel = flat.index_select(0, tok).unsqueeze(1)               # [M, 1, D]
         dt = _expert_compute_dtype(flat)
-        a_param = self.lora_A if self.lora_A.dtype == dt else self.lora_A.to(dt)
-        b_param = self.lora_B if self.lora_B.dtype == dt else self.lora_B.to(dt)
+        a_param = self._lora_cast(self.lora_A, dt)
+        b_param = self._lora_cast(self.lora_B, dt)
         a_sel = a_param.index_select(0, idx)                         # [M, D, r]
         b_sel = b_param.index_select(0, idx)                         # [M, r, D]
         h = torch.bmm(x_sel, a_sel)                                  # [M, 1, r]
@@ -724,8 +926,8 @@ class LoRAMoE(nn.Module):
                     continue
                 tok_e = ov_order[off:off + c] // k
                 xe = flat.index_select(0, tok_e)
-                ae = self.lora_A[e] if self.lora_A.dtype == dt else self.lora_A[e].to(dt)
-                be = self.lora_B[e] if self.lora_B.dtype == dt else self.lora_B[e].to(dt)
+                ae = self._lora_cast(self.lora_A, dt)[e]
+                be = self._lora_cast(self.lora_B, dt)[e]
                 ys.append((xe @ ae @ be) * ov_w[off:off + c].unsqueeze(-1).to(dt))
                 off += c
             if ys:

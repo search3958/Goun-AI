@@ -51,6 +51,7 @@ STOP_STRINGS = ["\n## 指示", "\n## Instruction", "\n## 回答", "\n## Response
 
 HELP_TEXT = """コマンド:
   /mode qa_ja|qa_en|raw   プロンプト形式を切替（qa_ja=「## 指示 … ## 回答」, qa_en=「## Instruction … ## Response」, raw=そのまま）
+                          (auto: 日本語を含む入力なら qa_ja、含まなければ qa_en を自動選択)
   /temp <値>              temperature (0 で greedy, 既定 0.6)
   /top_p <値>             top_p (既定 0.9)
   /topk <値>              top_k (0 で無効, 既定 40)
@@ -63,13 +64,28 @@ HELP_TEXT = """コマンド:
   /quit, /exit            終了"""
 
 
+def _has_cjk(text: str) -> bool:
+    for ch in text:
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF or 0x4E00 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF:
+            return True
+    return False
+
+
+def resolve_mode(mode: str, text: str) -> str:
+    """--mode auto: 入力に日本語 (かな/漢字)・韓国語が含まれれば "qa_ja"、それ以外は "qa_en"。"""
+    if mode == "auto":
+        return "qa_ja" if _has_cjk(text) else "qa_en"
+    return mode
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="孤雲LLM 対話 CLI")
     p.add_argument("--bundle", type=str, default=os.path.join("outputs", "kouun-0.05b"),
                    help="モデルの保存フォルダ (config.json / 重み / tokenizer.json がある場所)")
     p.add_argument("--tokenizer", type=str, default=None, help="tokenizer.json を別の場所から読む場合")
-    p.add_argument("--mode", default="qa_ja", choices=["qa_ja", "qa_en", "qa_code", "raw"],
-                   help="プロンプト形式 (既定 qa_ja)")
+    p.add_argument("--mode", default="qa_ja", choices=["qa_ja", "qa_en", "qa_code", "raw", "auto"],
+                   help="プロンプト形式 (既定 qa_ja。auto は日本語入力なら qa_ja / 英語入力なら qa_en)")
     p.add_argument("--temperature", type=float, default=0.6, help="0 で greedy (既定 0.6)")
     p.add_argument("--top-p", type=float, default=0.9, help="top_p (既定 0.9)")
     p.add_argument("--top-k", type=int, default=40, help="上位 k トークンだけからサンプル (0 で無効, 既定 40)")
@@ -148,8 +164,8 @@ def main(argv=None):
     }
 
     def ask(text: str, raw: bool = False):
-        mode = "raw" if raw else state["mode"]
-        prompt = text if raw else format_prompt(text, state["mode"])
+        mode = "raw" if raw else resolve_mode(state["mode"], text)
+        prompt = text if raw else format_prompt(text, mode)
         stops = STOP_STRINGS if (state["use_stop"] and mode in ("qa_ja", "qa_en", "qa_code")) else None
         kwargs = dict(
             max_new_tokens=state["max_new_tokens"],
@@ -226,11 +242,11 @@ def main(argv=None):
             if cmd == "/help":
                 print(HELP_TEXT)
             elif cmd == "/mode":
-                if rest in ("qa_ja", "qa_en", "qa_code", "raw"):
+                if rest in ("qa_ja", "qa_en", "qa_code", "raw", "auto"):
                     state["mode"] = rest
                     print(f"mode = {rest}")
                 else:
-                    print("mode は qa_ja | qa_en | qa_code | raw")
+                    print("mode は qa_ja | qa_en | qa_code | raw | auto")
             elif cmd in ("/temp", "/temperature"):
                 state["temperature"] = float(rest)
                 print(f"temperature = {state['temperature']}")

@@ -51,7 +51,14 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e
 
 
 def is_muon_parameter(name: str, p: torch.Tensor) -> bool:
-    """Muon を適用する 2D 隠れ層重みか（embedding / lm_head / router / norm / bias は除外）。"""
+    """Muon を適用する 2D 隠れ層重みか（embedding / lm_head / router / norm / bias は除外）。
+
+    v4: packed routed experts (``experts.gate_up`` / ``experts.down``) は [E, ...] の 3D だが、
+    末尾 2 次元を 1 行列としてバッチ Newton-Schulz で直交化するので Muon 対象に含める。
+    """
+    if p.ndim == 3:
+        lname = name.lower()
+        return lname.endswith("experts.gate_up") or lname.endswith("experts.down")
     if p.ndim != 2:
         return False
     lname = name.lower()
