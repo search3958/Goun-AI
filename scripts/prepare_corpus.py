@@ -19,6 +19,12 @@ Hugging Face `datasets` のストリーミングで、非 gated の 8 ソース�
   standard  ~750MB  (本格 0.05B〜0.1B 向け, 目安 500MB〜1GB)
   large     ~2200MB (Kaggle 長時間向け, 2GB+)
 
+比率は「日本語会話・Web 主役」にリバランス済み（`## 指示` が全部 Python コードになる偏り対策）。
+starter (150 MiB) の内訳:
+  fineweb_ja 45 / wiki_ja 35 / oasst_ja 20 / fineweb_edu 20 /
+  wiki_en 12 / tinystories 8 / code_ja 5 / stack_python 5
+standard / large も同じ比率でスケールします（`--weights` で上書き可）。
+
 使い方（コピペ用）:
   # まず計画だけ確認（ネットワーク不要）
   python scripts/prepare_corpus.py --profile starter --dry-run
@@ -66,7 +72,7 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "license": "CC-BY-SA-3.0",
         "url": "https://huggingface.co/datasets/wikimedia/wikipedia",
         "description": "日本語 Wikipedia 全文 (20231101.ja)",
-        "weight": 18.0,
+        "weight": 35.0,
     },
     "wiki_en": {
         "dataset": "wikimedia/wikipedia",
@@ -88,7 +94,7 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "license": "ODC-By 1.0",
         "url": "https://huggingface.co/datasets/HuggingFaceFW/fineweb-2",
         "description": "高品質な日本語 Web テキスト (fineweb-2 jpn_Jpan)",
-        "weight": 25.0,
+        "weight": 45.0,
     },
     "fineweb_edu": {
         "dataset": "HuggingFaceFW/fineweb-edu",
@@ -110,7 +116,7 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "license": "CDLA-Sharing-1.0",
         "url": "https://huggingface.co/datasets/roneneldan/TinyStories",
         "description": "英語の短い物語（基礎的な語彙・文法・会話力）",
-        "weight": 5.0,
+        "weight": 8.0,
     },
     "stack_python": {
         "dataset": "ml6team/the-stack-smol-python",
@@ -121,7 +127,7 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "license": "permissive (The Stack; リポジトリ毎のライセンスは licenses 列を参照)",
         "url": "https://huggingface.co/datasets/ml6team/the-stack-smol-python",
         "description": "Python の実コード (the-stack-smol-python)",
-        "weight": 8.0,
+        "weight": 5.0,
     },
     "code_ja": {
         "dataset": "ronantakizawa/python-code-instructions-japanese",
@@ -143,7 +149,7 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "license": "Apache-2.0",
         "url": "https://huggingface.co/datasets/llm-jp/oasst2-33k-ja",
         "description": "日本語の対話データ (OASST2-33k-ja, SFT 向け)",
-        "weight": 2.0,
+        "weight": 20.0,
     },
 }
 

@@ -10,6 +10,41 @@ Mamba-2 (SSD) + GQA Attention (RoPE / QK-Norm / attention sink) + DeepSeekMoE + 
 
 ---
 
+## 0. 理想ワークフロー: Kaggle で学習＆テスト → GitHub Release → Mac は一発起動
+
+変更を加えるたびの 1 周は、この 3 コマンドで完結します。
+
+```bash
+# ① Kaggle (GPU T4 x2) — コーパス取得 → トークナイザ → DDP 学習 → 推論スモークテスト → tar.gz 作成
+./scripts/kaggle_train_t4x2.sh
+
+# ② GitHub Release (Private: search3958/Goun-AI) — 完成品を軽量 tar.gz にしてアップロード／上書き
+./scripts/publish_release.sh latest outputs/kouun-0.05b
+
+# ③ Mac — ローカルに完成品があれば即 chat.py / 無ければ Release から取得＆展開して即 chat.py
+./scripts/run_mac_demo.sh
+```
+
+```
+Kaggle (T4×2)
+  ./scripts/kaggle_train_t4x2.sh   →  outputs/kouun-0.05b/ (config.json / tokenizer.json / model.safetensors / metadata.json / training_log.json)
+        │
+        ▼
+GitHub Release (Private: search3958/Goun-AI)
+  ./scripts/publish_release.sh     →  outputs/releases/kouun-latest.tar.gz を作成し gh release upload --clobber
+        │
+        ▼
+Mac
+  ./scripts/run_mac_demo.sh        →  完成品をそのまま chat.py で起動（--fetch / --local-demo / --tag <tag> 対応）
+```
+
+- **重み本体は絶対に git commit しません**（`.gitignore` の `outputs/` / `*.safetensors` / `*.bin` で除外）。完成品は GitHub Release のアセットとして配布します。
+- **FP16 保存（0.05B 約 69MB）と GitHub 100MB 制限回避**: 学習中は FP32 で計算し、保存時だけ `--final-save-dtype float16` に落とすと、語彙 32768 の 0.05B は約 69MB になります（FP32 だと約 138MB あり、git の 1 ファイル 100MB 制限に引っかかるサイズ）。git には一切入れず Release アセット（上限 2GB/ファイル）にするので、100MB 制限を気にせず配れます。
+- Kaggle の無料枠を節約するため、`kaggle_train_t4x2.sh` は既定で `PROFILE=starter` / `STEPS=6000` / `TIME_LIMIT=1200`（20 分で安全停止＆チェックポイント保存）/ `FINAL_SAVE_DTYPE=float16` / `VOCAB_SIZE=32768` / `MICRO_BATCH=8` / `GRAD_ACCUM=2` に区切ります。もう一度実行すると既存の重みから `--resume` で続きを学習します。
+- `publish_release.sh` は `gh` がサインイン済みなら Private リポジトリに Release を作成／上書きアップロードします（`gh` が無い・未サインインなら手で実行するコマンドを表示）。ファイルサイズを表示し、FP32 で大きいときは `--final-save-dtype float16` のヒントも出します。
+
+---
+
 ## 1. Mac での最短手順（コピペ用）
 
 ### 一発起動（`./start.sh`）— セットアップ〜本格学習〜対話 CLI まで 1 コマンド
@@ -45,7 +80,7 @@ git pull && chmod +x start.sh && ./start.sh
 git clone https://github.com/search3958/Goun-AI.git
 cd Goun-AI
 ./scripts/setup_mac.sh          # ツールのインストール（.venv 作成・pip install・MPS 確認）
-./scripts/run_mac_demo.sh       # ミニコーパス → トークナイザ → 極小学習 → chat.py まで 1 コマンド
+./scripts/run_mac_demo.sh       # 完成品があれば即 chat.py / 無ければ Release 取得 → ミニ demo フォールバック
 source .venv/bin/activate
 python scripts/chat.py --bundle outputs/demo   # 対話 CLI で話しかける
 ```
@@ -61,10 +96,25 @@ python scripts/chat.py --bundle outputs/demo   # 対話 CLI で話しかける
 > Intel Mac で最新 torch のインストールに失敗した場合は、スクリプトが自動で `torch==2.2.2` にフォールバックします。
 > 手動で入れる場合は同じコマンドを自分で実行しても OK です。
 
-### ミニ demo (`scripts/run_mac_demo.sh`) がやること
+### 即起動 (`scripts/run_mac_demo.sh`) がやること
 
-`outputs/demo/` に小さな日本語・英語・コードのコーパスを作り、
-トークナイザ学習 → 極小モデル (`d_model=64`) で 30 step 学習 → `chat.py` で答えを生成、まで一気に確認します（数十秒〜）。
+`./scripts/run_mac_demo.sh` は次の順に動きます。
+
+1. **ローカルに完成品があれば即起動** — `outputs/kouun-0.05b/`（または `outputs/latest/`）に `config.json` + `tokenizer.json` + 重み (`model.safetensors` / `pytorch_model.bin`) が揃っていれば、すぐ `scripts/chat.py --bundle <そのフォルダ>` を起動します。
+2. **無ければ Release から取得して即起動** — `gh` がサインイン済みで Private リポジトリ `search3958/Goun-AI` に Release（既定タグ `latest`）があれば、`kouun-latest.tar.gz`（無ければ `.tar.gz` / `.zip`）をダウンロード＆展開して `outputs/latest/` に置き、そのまま `chat.py` を起動します（`--tag <tag>` なら `outputs/release-<tag>/`）。
+3. **Release が未公開・オフライン・`gh` 未設定のときだけ**、従来のローカルミニデモ（`outputs/demo/` に極小モデル `d_model=64` を 30 step 学習 → `chat.py` で動作確認）にフォールバックします。
+
+```bash
+./scripts/run_mac_demo.sh                 # 完成品があれば即対話 / 無ければ Release → ミニデモ
+./scripts/run_mac_demo.sh --fetch         # ローカルにあっても Release から取り直す
+./scripts/run_mac_demo.sh --tag v0.1      # タグを指定して取得・起動
+./scripts/run_mac_demo.sh --local-demo    # 従来のローカルミニデモを強制
+./scripts/run_mac_demo.sh --help
+```
+
+### ローカルミニデモについて
+
+`--local-demo`（または Release 未公開時のフォールバック）では、`outputs/demo/` に小さな日本語・英語・コードのコーパスを作り、トークナイザ学習 → 極小モデル (`d_model=64`) で 30 step 学習 → `chat.py` で答えを生成、まで一気に確認します（数十秒〜）。
 
 ### Mac 実機 (Apple Silicon / MPS) での確認結果（2026-12-23）
 
@@ -132,7 +182,7 @@ Hugging Face `datasets` のストリーミングで、**非 gated の 8 ソー�
 # 0) まず計画だけ確認（ネットワーク不要・ライセンス/予算/manifest を確認）
 python scripts/prepare_corpus.py --profile starter --dry-run
 
-# 1) Mac / 短時間 T4×2 向け: ~150MB（日本語・英語・物語・Python・日本語コード指示・対話）
+# 1) Mac / 短時間 T4×2 向け: ~150MB（日本語会話・Web 主役の新比率: fineweb_ja 45 / wiki_ja 35 / oasst_ja 20 / fineweb_edu 20 / wiki_en 12 / tinystories 8 / code_ja 5 / stack_python 5 MiB）
 python scripts/prepare_corpus.py --profile starter --out-dir data/corpus
 
 # 2) 本格 0.05B〜0.1B 向け: ~750MB（目安 500MB〜1GB）
@@ -151,18 +201,21 @@ python scripts/prepare_corpus.py --profile starter --weights "wiki_ja=30,fineweb
   --max-docs "wiki_ja=5000,code_ja=1000" --out-dir data/corpus
 ```
 
-収録ソース（すべて非 gated / ライセンス明記）:
+収録ソース（すべて非 gated / ライセンス明記）。比率は「日本語会話・Web 主役」にリバランス済み（`## 指示` を入れると全部 Python コードになる偏り対策）:
 
-| ソース名 (`--sources`) | HF データセット (config) | ライセンス | 内容・役割 | starter 比率 |
+| ソース名 (`--sources`) | HF データセット (config) | ライセンス | 内容・役割 | starter 比率 (MiB) |
 |---|---|---|---|---|
-| `wiki_ja` | `wikimedia/wikipedia` (`20231101.ja`) | CC-BY-SA-3.0 | 日本語百科事典 | 18 |
-| `wiki_en` | `wikimedia/wikipedia` (`20231101.en`) | CC-BY-SA-3.0 | 英語百科事典 | 12 |
-| `fineweb_ja` | `HuggingFaceFW/fineweb-2` (`jpn_Jpan`) | ODC-By 1.0 | 高品質な日本語 Web | 25 |
-| `fineweb_edu` | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | ODC-By 1.0 | 教育品質の英語 Web | 20 |
-| `tinystories` | `roneneldan/TinyStories` | CDLA-Sharing-1.0 | 英語の短い物語・基礎会話 | 5 |
-| `stack_python` | `ml6team/the-stack-smol-python` | permissive (The Stack) | Python の実コード | 8 |
-| `code_ja` | `ronantakizawa/python-code-instructions-japanese` | MIT | 日本語のコード指示→回答（`## 指示 … ## 回答` に整形） | 5 |
-| `oasst_ja` | `llm-jp/oasst2-33k-ja` | Apache-2.0 | 日本語の対話（SFT・`## 指示 … ## 回答` に整形） | 2 |
+| `fineweb_ja` | `HuggingFaceFW/fineweb-2` (`jpn_Jpan`) | ODC-By 1.0 | 高品質な日本語 Web | **45** |
+| `wiki_ja` | `wikimedia/wikipedia` (`20231101.ja`) | CC-BY-SA-3.0 | 日本語百科事典 | **35** |
+| `oasst_ja` | `llm-jp/oasst2-33k-ja` | Apache-2.0 | 日本語の対話（SFT・`## 指示 … ## 回答` に整形） | **20** |
+| `fineweb_edu` | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | ODC-By 1.0 | 教育品質の英語 Web | **20** |
+| `wiki_en` | `wikimedia/wikipedia` (`20231101.en`) | CC-BY-SA-3.0 | 英語百科事典 | **12** |
+| `tinystories` | `roneneldan/TinyStories` | CDLA-Sharing-1.0 | 英語の短い物語・基礎会話 | **8** |
+| `code_ja` | `ronantakizawa/python-code-instructions-japanese` | MIT | 日本語のコード指示→回答（`## 指示 … ## 回答` に整形） | **5** |
+| `stack_python` | `ml6team/the-stack-smol-python` | permissive (The Stack) | Python の実コード | **5** |
+
+- 合計は starter でちょうど **150 MiB**（`standard` は同じ比率で 5 倍の 750 MiB、`large` は約 2.2 GiB に比例スケール）。比率は `--weights` で上書きできます。
+- `oasst_ja` は旧 2 → 20 MiB に大幅増量（日本語対話）、`code_ja` / `stack_python` は 5 MiB ずつに抑制しています。
 
 - 出力: `data/corpus/{source}.jsonl`（1 行 1 JSON `{"text": ..., "source": "<source>"}`）＋ `data/corpus/manifest.json`（各ソースの件数・バイト数・ライセンス・出典 URL・状態）
 - **1 ソースが回線や設定ミスで失敗しても、エラーを `manifest.json` の `errors` に記録して残りは続行**します（`status`: `target_reached` / `exhausted` / `max_docs` / `error` / `partial_error`）。読込失敗は `--retries`（既定 1 回）再試行。
@@ -223,7 +276,7 @@ python scripts/train_tokenizer.py --data data/ --out outputs/kouun-0.05b/tokeniz
 
 | 用途・データ量 | 推奨 `--vocab-size` |
 |---|---|
-| demo / 極小確認 | 600〜1024（`run_mac_demo.sh` のまま） |
+| demo / 極小確認 | 600〜1024（ローカルミニデモ `--local-demo` / `outputs/demo`） |
 | 多ソース starter (~150MB) × 0.05B | **16384〜32768** |
 | standard / large（500MB〜2GB+）× 0.05B〜1B | **32768〜65536** |
 
@@ -299,8 +352,20 @@ python scripts/chat.py --bundle outputs/demo --mode qa_ja --prompt "日本の首
 
 ## 3. Kaggle の GPU T4×2 で DDP 学習（2 枚とも使う）
 
-Kaggle Notebook の **Accelerator: GPU T4 x2** で、`Goun-AI` を clone（またはコードを配置）して次の 3 ステップ。
-`torchrun --nproc_per_node=2` で 2 枚の T4 を分散データ並列 (DDP / NCCL) で使います。
+### 3-a. 節約ワンコマンド（`scripts/kaggle_train_t4x2.sh`）
+
+Kaggle Notebook の **Accelerator: GPU T4 x2** で、リポジトリを clone して 1 コマンド実行するだけです。
+
+```bash
+git clone https://github.com/search3958/Goun-AI.git && cd Goun-AI
+./scripts/kaggle_train_t4x2.sh
+```
+
+- 既定値: `PROFILE=starter` / `STEPS=6000` / `TIME_LIMIT=1200`（20 分で安全停止＆チェックポイント保存）/ `FINAL_SAVE_DTYPE=float16`（0.05B で約 69MB）/ `VOCAB_SIZE=32768` / `MICRO_BATCH=8` / `GRAD_ACCUM=2`
+- 実行内容: ① `prepare_corpus.py`（未取得時のみ）→ ② `xuexi-data-1` 自動検出時は `clean_xuexi.py` → ③ `train_tokenizer.py`（未作成時のみ）→ ④ `torchrun --standalone --nproc_per_node=2 scripts/train.py ... --final-save-dtype "$FINAL_SAVE_DTYPE" --time-limit "$TIME_LIMIT"`（既存の重みがあれば `--resume` 自動判定）→ ⑤ `chat.py --prompt` で日本語・英語・コードの 3 問スモークテスト → ⑥ tar.gz 作成コマンド／ダウンロード案内
+- `--dry-run` で実行予定のコマンドだけ確認できます。`--profile standard --steps 3000 --time-limit 1800` のように上書きも可能です。
+
+### 3-b. 手動で 1 ステップずつ実行する場合
 
 ```bash
 # 0) 依存（Kaggle は torch / tokenizers 等はプリインストール。datasets など不足分だけ入れる）
@@ -371,7 +436,9 @@ Goun-AI/
 │   ├── chat.py             # ターミナル対話 CLI (--prompt で非対話も可, top_k/rep/stop 対応)
 │   ├── clean_xuexi.py      # xuexi-data-1 クリーニング (Gemini.txt 解析・PII マスク → data/xuexi_clean.jsonl)
 │   ├── prepare_corpus.py   # 多ソース学習データ取得 (HF 非 gated 8 ソース, manifest.json 付き)
-│   └── run_mac_demo.sh     # Mac ミニ demo
+│   ├── publish_release.sh  # 完成品を outputs/releases/kouun-<tag>.tar.gz にまとめ GitHub Release へ配布
+│   ├── kaggle_train_t4x2.sh # Kaggle T4×2 節約 DDP 学習 (20 分で安全停止・FP16 保存・スモークテスト付き)
+│   └── run_mac_demo.sh     # Mac 即起動 (ローカル完成品 → Release 取得 → ミニ demo フォールバック)
 ├── requirements.txt
 ├── .gitignore              # outputs/ data/ .venv/ *.safetensors *.bin __pycache__ などを除外（個人情報を含む生データはコミットしない）
 └── README.md
