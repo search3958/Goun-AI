@@ -6,6 +6,17 @@
   ※ DDP 学習時は各 rank の負荷統計 (expert ごとのトークン数) を all_reduce で合算してから
     全 rank で同じ bias 更新を行う (update_router_bias(sync_dist=True))
 - 学習時 capacity factor=1.25 / 推論時はトークンドロップなし
+
+v3 ボトルネック解体:
+- 学習 / capacity モード: expert を 1 個ずつ Python ループで回さず、expert 昇順・重み降順に
+  並べた割り当てを [E, cap, D] のパッド済みバッファへ scatter し、重みを [E, D, 2F] / [E, F, D] に
+  pack して **batched bmm 1 回** で全 expert を実行する。全 expert がグラフに乗るので DDP の
+  find_unused_parameters=False (未使用パラメータ無し) でも安全。
+- eval (トークン落としなし): 同じ padded バッチを cap=1.5×平均で回し、溢れた割り当てだけ
+  expert ループへフォールバック (通常は 0 件)。
+- 生成 T=1 などの極少トークン (N*k <= 8): top_k 個の expert 重みだけ index_select して
+  bmm で計算する超軽量パス (全 expert を回さない・ホスト同期なし)。
+- 負荷統計 (counts) はデバイス上で計算し、毎 forward の CPU 転送 / 同期を廃止。
 """
 from __future__ import annotations
 
@@ -27,6 +38,75 @@ def _world_size() -> int:
     if dist.is_available() and dist.is_initialized():
         return dist.get_world_size()
     return 1
+
+
+def _current_autocast_dtype(device: torch.device) -> torch.dtype:
+    """現在有効な autocast の計算 dtype (無効なら float32)。"""
+    try:
+        dev_type = device.type
+        if torch.is_autocast_enabled(dev_type):
+            return torch.get_autocast_dtype(dev_type)
+    except Exception:  # noqa: BLE001
+        pass
+    return torch.float32
+
+
+def _expert_compute_dtype(flat: torch.Tensor) -> torch.dtype:
+    """expert bmm の計算 dtype。autocast 中はその dtype、無効時は入力の半精度 dtype に従う。"""
+    ad = _current_autocast_dtype(flat.device)
+    if ad != torch.float32:
+        return ad
+    if flat.dtype in (torch.float16, torch.bfloat16):
+        return flat.dtype
+    return torch.float32
+
+
+def _device_bincount(idx: torch.Tensor, n: int) -> torch.Tensor:
+    """idx (int) の出現回数をデバイス上で数える (CPU 転送なし)。"""
+    idx = idx.reshape(-1).to(torch.int64)
+    if idx.device.type in ("cpu", "cuda"):
+        return torch.bincount(idx, minlength=n)[:n].to(torch.int64)
+    ones = torch.ones_like(idx, dtype=torch.int64)
+    return torch.zeros(n, dtype=torch.int64, device=idx.device).scatter_add_(0, idx, ones)
+
+
+def _group_sort(flat_e: torch.Tensor, flat_w: torch.Tensor, n_experts: int):
+    """割り当て (expert, weight) を expert 昇順・重み降順に並べる。
+
+    戻り値: (order, e_sorted, pos_in_group, counts)
+      order: 並べ替え後の assignment index (flat_idx = token*k + slot)
+      pos_in_group: 各 expert 内での 0 始まり順位 (重み降順)
+    """
+    M = flat_e.shape[0]
+    order_w = torch.argsort(flat_w, descending=True, stable=True)
+    order = order_w[torch.argsort(flat_e[order_w], stable=True)]
+    e_sorted = flat_e[order]
+    counts = _device_bincount(flat_e, n_experts)
+    starts = torch.cumsum(counts, 0) - counts
+    pos = torch.arange(M, device=flat_e.device) - starts[e_sorted]
+    return order, e_sorted, pos, counts
+
+
+def _padded_buffers(flat: torch.Tensor, topk_idx: torch.Tensor, topk_weight: torch.Tensor,
+                    n_experts: int, top_k: int, cap: int):
+    """割り当てを [E*cap] のパッド済みバッファ (token id / weight) に詰める。
+
+    各 expert は重み降順で上位 cap 件だけ残す (capacity 超過分はドロップ)。
+    """
+    N = flat.shape[0]
+    k = top_k
+    flat_e = topk_idx.reshape(-1)
+    flat_w = topk_weight.reshape(-1).float()
+    tok_ids = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
+    order, e_sorted, pos, counts = _group_sort(flat_e, flat_w, n_experts)
+    keep = pos < cap
+    sel = order[keep]
+    slot = e_sorted[keep] * cap + pos[keep]
+    buf_tok = torch.zeros(n_experts * cap, dtype=torch.int64, device=flat.device)
+    buf_tok.scatter_(0, slot, tok_ids[sel])
+    buf_w = torch.zeros(n_experts * cap, dtype=torch.float32, device=flat.device)
+    buf_w.scatter_(0, slot, flat_w[sel])
+    return buf_tok, buf_w, keep, order, e_sorted, pos, flat_w, counts
 
 
 class MoERouter(nn.Module):
@@ -69,10 +149,10 @@ class MoERouter(nn.Module):
             return self.forward_relu(x)
         top_k = self.top_k if k is None else int(k)
         with autocast_disabled(x.device):
-            xf = x.float()
+            xf = x if x.dtype == torch.float32 else x.float()
             logits = F.linear(xf, self.weight)                       # [N, E] FP32
             scores = torch.sigmoid(logits)                           # [N, E] FP32
-            scores_for_choice = scores + self.e_score_correction_bias.to(scores.dtype)
+            scores_for_choice = scores + self.e_score_correction_bias
 
             N = scores.shape[0]
             g = scores_for_choice.view(N, self.n_groups, self.group_size)
@@ -98,22 +178,20 @@ class MoERouter(nn.Module):
         0 個〜複数個の専門家が動的に選ばれる（top-k 固定なし）。
         """
         with autocast_disabled(x.device):
-            xf = x.float()
+            xf = x if x.dtype == torch.float32 else x.float()
             logits = F.linear(xf, self.weight)                       # [N, E]
             scores = torch.relu(logits)
-            scores_for_choice = scores + self.e_score_correction_bias.to(scores.dtype)
+            scores_for_choice = scores + self.e_score_correction_bias
             gate = torch.relu(scores_for_choice)
             if self.scaling != 1.0:
                 gate = gate * self.scaling
         return gate
 
     def _counts_from_topk(self, topk_idx: torch.Tensor) -> torch.Tensor:
-        # bincount は MPS で未実装のことがあるため CPU で数えてから device へ戻す
-        flat = topk_idx.reshape(-1).detach().to("cpu")
-        counts = torch.bincount(flat, minlength=self.n_routed).to(
+        # v3: CPU へ転送せずデバイス上で数える (毎 forward の同期を廃止)
+        return _device_bincount(topk_idx.detach(), self.n_routed).to(
             device=self.e_score_correction_bias.device, dtype=torch.float32
         )
-        return counts
 
     @torch.no_grad()
     def update_bias(self, topk_idx: torch.Tensor, update_rate: Optional[float] = None,
@@ -177,13 +255,18 @@ class DeepSeekMoE(nn.Module):
     - routed experts: n_routed_experts 個の fine-grained SwiGLU (expert_ff)
     - shared experts: n_shared_experts 個（常時有効、ff = expert_ff * n_shared_experts）
     - dispatch 方式は 2 つ（cfg.moe_mode / forward(moe_mode=...)):
-        * ``sparse``   : 従来の可変長 dispatch。学習時は capacity factor (1.25) で容量を制限
-                        （超過分はドロップ）、eval 時はトークンドロップなし。
+        * ``sparse``   : 学習時は capacity factor (1.25) で容量を制限（超過分はドロップ）、
+                         eval 時はトークンドロップなし。
         * ``capacity`` : 固定 shape padded dispatch。全 expert に一律 [capacity, D] を渡すので
                          TPU / torch.compile 向けに shape が静的。capacity は
                          ceil(capacity_factor * N * top_k / n_routed)（train / eval 共通）。
     - forward 中に最後の topk_idx を記録し、update_router_bias() でオンライン更新する。
     """
+
+    #: eval 時の padded バッチ容量 (平均割り当ての何倍か)。超過分だけ expert ループへ戻す。
+    EVAL_CAP_FACTOR = 1.25
+    #: この割り当て数 (N*k) 以下は decode 専用の top_k gather パスを使う
+    DECODE_MAX_ASSIGN = 8
 
     def __init__(self, cfg: "KouunConfig"):
         super().__init__()
@@ -199,70 +282,173 @@ class DeepSeekMoE(nn.Module):
         self.last_topk_idx: Optional[torch.Tensor] = None
         self.last_load_counts: Optional[torch.Tensor] = None
         self.last_synced_load_counts: Optional[torch.Tensor] = None
+        self._packed_cache = None
 
     def _capacity_for(self, n_tokens: int) -> int:
         cf = self.capacity_factor if self.capacity_factor is not None else 1.25
         return max(1, int(math.ceil(cf * n_tokens * self.top_k / self.n_routed)))
 
-    def _dispatch_sparse(self, flat: torch.Tensor, topk_idx: torch.Tensor,
-                         topk_weight: torch.Tensor, capacity: Optional[int]) -> torch.Tensor:
-        """可変長 dispatch。experts を 1 回 sort でまとめて振り分ける (旧: expert ごとに nonzero を E 回)。"""
+    # ------------------------------------------------------------ packed experts
+    def _build_packed_experts(self, dtype: torch.dtype):
+        """experts ModuleList の重みを bmm 用に [E, D, 2F] / [E, F, D] へ詰める (微分可能)。"""
+        gate_up = torch.stack(
+            [torch.cat([e.gate_proj.weight.t(), e.up_proj.weight.t()], dim=1) for e in self.experts], dim=0)
+        down = torch.stack([e.down_proj.weight.t() for e in self.experts], dim=0)
+        if gate_up.dtype != dtype:
+            gate_up = gate_up.to(dtype)
+        if down.dtype != dtype:
+            down = down.to(dtype)
+        return gate_up, down
+
+    def _packed_experts(self, dtype: torch.dtype):
+        """推論 (no_grad) では重みの version を見て pack 結果を再利用する。学習時は毎回作る。"""
+        if not torch.is_grad_enabled():
+            key = tuple((id(p), p._version) for e in self.experts
+                        for p in (e.gate_proj.weight, e.up_proj.weight, e.down_proj.weight))
+            cached = self._packed_cache
+            if cached is not None and cached[0] == key and cached[1] == dtype:
+                return cached[2], cached[3]
+            gate_up, down = self._build_packed_experts(dtype)
+            self._packed_cache = (key, dtype, gate_up, down)
+            return gate_up, down
+        return self._build_packed_experts(dtype)
+
+    def _padded_dense(self, flat: torch.Tensor, buf_tok: torch.Tensor, buf_w: torch.Tensor,
+                      cap: int, dtype: torch.dtype) -> torch.Tensor:
+        """[E*cap, D] を batched bmm で一括実行し、重み付き出力 [E*cap, D] を返す。"""
+        E = self.n_routed
+        D = flat.shape[-1]
+        gx = flat.index_select(0, buf_tok).view(E, cap, D)     # [E, cap, D]
+        gate_up, down = self._packed_experts(dtype)
+        h = torch.bmm(gx, gate_up)                             # [E, cap, 2F]
+        g, u = h.chunk(2, dim=-1)
+        y = torch.bmm(F.silu(g) * u, down)                     # [E, cap, D]
+        y = y * buf_w.view(E, cap, 1).to(y.dtype)
+        return y.reshape(E * cap, D)
+
+    # ------------------------------------------------------------------ dispatch
+    def _dispatch_padded(self, flat: torch.Tensor, out: torch.Tensor,
+                         topk_idx: torch.Tensor, topk_weight: torch.Tensor,
+                         capacity: int) -> torch.Tensor:
+        """batched padded dispatch (学習 / capacity モード)。capacity 超過分はドロップ。"""
         N, D = flat.shape
         E, k = self.n_routed, self.top_k
-        out = self.shared_experts(flat)                    # shared expert は常時有効
         dtype = out.dtype
-        flat_e = topk_idx.reshape(-1)                       # [N*k] expert id
-        flat_w = topk_weight.reshape(-1)                    # [N*k] weight fp32
-        flat_idx = torch.arange(N * k, device=flat.device, dtype=torch.int64)
-        # (expert, flat index) 順に並べる。以前の (topk_idx == e).nonzero() と同じ順序を保つ。
-        order = torch.argsort(flat_e * (N * k) + flat_idx)
-        counts = torch.bincount(flat_e.detach().to("cpu"), minlength=E).tolist()
-        offset = 0
-        for e in range(E):
-            c = int(counts[e])
+        cap = max(1, min(int(capacity), N * k))
+        buf_tok, buf_w, *_ = _padded_buffers(flat, topk_idx, topk_weight, E, k, cap)
+        y = self._padded_dense(flat, buf_tok, buf_w, cap, _expert_compute_dtype(flat))
+        return out.index_add(0, buf_tok, y.to(dtype))
+
+    def _dispatch_decode(self, flat: torch.Tensor, out: torch.Tensor,
+                         topk_idx: torch.Tensor, topk_weight: torch.Tensor,
+                         use_cpu_path: Optional[bool] = None) -> torch.Tensor:
+        """生成 (T=1 等) 専用: top_k 個の expert だけを実行する (全 expert は回さない)。
+
+        - CPU: 選ばれた expert を直接呼ぶ (重みコピーゼロ。tolist() はホスト値なので同期なし)
+        - アクセラレータ: top_k 個の expert 重みだけ index_select して bmm (デバイス同期ゼロ)
+        """
+        N, D = flat.shape
+        k = self.top_k
+        dtype = out.dtype
+        if use_cpu_path is None:
+            use_cpu_path = flat.device.type == "cpu"
+        if use_cpu_path:
+            idx_list = topk_idx.reshape(-1).tolist()
+            w_all = topk_weight.reshape(-1)
+            tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k).tolist()
+            for j, e in enumerate(idx_list):
+                tj = int(tok[j])
+                y = self.experts[int(e)](flat[tj:tj + 1])
+                out = out.index_add(0, torch.tensor([tj], dtype=torch.int64), (y * w_all[j].to(y.dtype)).to(dtype))
+            return out
+        idx = topk_idx.reshape(-1)                                  # [M]
+        tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
+        x_sel = flat.index_select(0, tok).unsqueeze(1)              # [M, 1, D]
+        gate_up, down = self._packed_experts(_expert_compute_dtype(flat))
+        h = torch.bmm(x_sel, gate_up.index_select(0, idx))          # [M, 1, 2F]
+        g, u = h.chunk(2, dim=-1)
+        y = torch.bmm(F.silu(g) * u, down.index_select(0, idx)).squeeze(1)   # [M, D]
+        w = topk_weight.reshape(-1, 1).to(y.dtype)
+        return out.index_add(0, tok, (y * w).to(dtype))
+
+    def _contrib_from_order(self, flat: torch.Tensor, order: torch.Tensor,
+                            counts_list, w_s: torch.Tensor,
+                            base: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """expert 昇順に並んだ assignment (order) を expert ごとに実行して加算する。
+
+        base を渡すとそこに index_add で積む (shared expert 出力に直接足す)。
+        """
+        N, D = flat.shape
+        k = self.top_k
+        acc = flat.new_zeros(N, D) if base is None else base
+        off = 0
+        for e, c in enumerate(counts_list):
+            c = int(c)
             if c == 0:
                 continue
-            sel = order[offset:offset + c]
-            offset += c
-            token_idx = flat_idx[sel] // k
-            weights = flat_w[sel].to(dtype)
-            if capacity is not None and c > capacity:
-                # 学習時のみ: 容量超過分をスコア上位から capacity 件だけ残す
-                keep = weights.float().topk(capacity, dim=0).indices
-                token_idx = token_idx[keep]
-                weights = weights[keep]
-            y = self.experts[e](flat[token_idx])
-            out = out.index_add(0, token_idx, (y * weights.unsqueeze(-1)).to(dtype))
-        return out
+            tok_e = order[off:off + c] // k
+            y = self.experts[e](flat.index_select(0, tok_e))
+            w_e = w_s[off:off + c].unsqueeze(-1).to(y.dtype)
+            acc = acc.index_add(0, tok_e, (y * w_e).to(acc.dtype))
+            off += c
+        return acc
 
-    def _dispatch_capacity(self, flat: torch.Tensor, topk_idx: torch.Tensor,
-                           topk_weight: torch.Tensor, capacity: int) -> torch.Tensor:
-        """固定 shape padded dispatch (TPU / torch.compile 向け)。
+    def _dispatch_exact(self, flat: torch.Tensor, out: torch.Tensor,
+                        topk_idx: torch.Tensor, topk_weight: torch.Tensor,
+                        capacity: Optional[int] = None) -> torch.Tensor:
+        """トークン落としなし / CPU 向けの正確な dispatch。
 
-        各 expert について、割り当てトークンを重み降順で上位 capacity 件選び (超過はドロップ)、
-        残りスロットは重み 0 のパディングとして一律 [capacity, D] で expert を実行する。
-        ルーティング結果 (topk_idx) は sparse と完全に同じなので bias 更新・load_ratio もそのまま。
+        capacity を渡すと expert ごとに重み降順で上位 capacity 件だけ残す (従来の容量ドロップと同義)。
+        余分なパッド行を作らないので CPU では padded バッチより速い。学習時 (grad 有効) は
+        全 expert パラメータをグラフに繋ぐためのゼロ寄与ダミーを足す (DDP find_unused=False 用)。
         """
         N, D = flat.shape
         E, k = self.n_routed, self.top_k
-        out = self.shared_experts(flat)
+        M = N * k
+        flat_e = topk_idx.reshape(-1)
+        flat_w = topk_weight.reshape(-1).float()
+        order, e_sorted, pos, counts = _group_sort(flat_e, flat_w, E)
+        if capacity is not None:
+            keep = pos < int(capacity)
+            order_k = order[keep]
+            w_k = flat_w[order_k]
+            counts_list = _device_bincount(e_sorted[keep], E).tolist()
+        else:
+            order_k = order
+            w_k = flat_w[order]
+            counts_list = counts.tolist()
+        delta = self._contrib_from_order(flat, order_k, counts_list, w_k, base=out)
+        out = delta
+        if (torch.is_grad_enabled() and self.training and dist.is_available()
+                and dist.is_initialized() and dist.get_world_size() > 1):
+            # 分散学習 (DDP find_unused_parameters=False) では未使用 expert の param.grad を
+            # None ではなく 0 テンソルにする必要がある。重み sum のゼロ倍なら backward は
+            # expand ビューだけで済み安い (要素 1 個の slice は密な zero 勾配を作って重い)。
+            terms = [p.sum() for e in self.experts
+                     for p in (e.gate_proj.weight, e.up_proj.weight, e.down_proj.weight)]
+            out = out + torch.stack(terms).sum() * 0.0
+        return out
+
+    def _dispatch_eval(self, flat: torch.Tensor, out: torch.Tensor,
+                       topk_idx: torch.Tensor, topk_weight: torch.Tensor) -> torch.Tensor:
+        """アクセラレータの eval dispatch: padded バッチ + 溢れた割り当てだけ expert ループ (落としなし)。"""
+        N = flat.shape[0]
+        E, k = self.n_routed, self.top_k
+        M = N * k
         dtype = out.dtype
-        flat_e = topk_idx.reshape(-1)                       # [N*k]
-        flat_w = topk_weight.reshape(-1).float()            # [N*k]
-        tok_ids = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
-        n_assign = N * k
-        cap = min(int(capacity), int(n_assign))
-        neg_inf = torch.tensor(float("-inf"), device=flat.device, dtype=torch.float32)
-        zero = torch.zeros((), device=flat.device, dtype=torch.float32)
-        for e in range(E):
-            mask = flat_e == e                            # [N*k] bool（固定 shape）
-            key = torch.where(mask, flat_w, neg_inf)
-            vals, pos = torch.topk(key, cap)               # 固定 shape [cap]
-            keep = mask[pos]
-            w_e = torch.where(keep, vals, zero).to(dtype)  # パディングは重み 0
-            t_e = tok_ids[pos]                             # [cap]
-            y = self.experts[e](flat[t_e])                 # [cap, D] 固定 shape
-            out = out.index_add(0, t_e, (y * w_e.unsqueeze(-1)).to(dtype))
+        if flat.device.type == "cpu":
+            return self._dispatch_exact(flat, out, topk_idx, topk_weight, capacity=None)
+        cap = max(1, int(math.ceil(self.EVAL_CAP_FACTOR * M / E)))
+        buf_tok, buf_w, keep, order, e_sorted, pos, flat_w, _ = _padded_buffers(
+            flat, topk_idx, topk_weight, E, k, cap)
+        y = self._padded_dense(flat, buf_tok, buf_w, cap, _expert_compute_dtype(flat))
+        out = out.index_add(0, buf_tok, y.to(dtype))
+        if not bool(keep.all().item()):
+            ov_mask = ~keep
+            ov_order = order[ov_mask]
+            ov_w = flat_w[ov_order]
+            ov_counts = _device_bincount(e_sorted[ov_mask], E).tolist()
+            out = out + self._contrib_from_order(flat, ov_order, ov_counts, ov_w)
         return out
 
     def _dispatch_relu(self, flat: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -282,7 +468,7 @@ class DeepSeekMoE(nn.Module):
         return out
 
     def _dispatch_budget(self, flat: torch.Tensor, topk_idx: torch.Tensor,
-                         topk_weight: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+                         topk_weight: torch.Tensor, keep: torch.Tensor):
         """Adaptive Compute Controller 用: トークンごとに keep された専門家だけを実行する。"""
         N, D = flat.shape
         E = self.n_routed
@@ -295,11 +481,11 @@ class DeepSeekMoE(nn.Module):
         sel_w = topk_weight[keep]
         if sel_tok.numel() == 0:
             return out, sel_exp
-        order = torch.argsort(sel_exp)
+        order = torch.argsort(sel_exp, stable=True)
         se = sel_exp[order]
         st = sel_tok[order]
         sw = sel_w[order]
-        counts = torch.bincount(se.detach().to("cpu"), minlength=E).tolist()
+        counts = _device_bincount(se, E).tolist()
         off = 0
         for e in range(E):
             c = int(counts[e])
@@ -323,7 +509,7 @@ class DeepSeekMoE(nn.Module):
             out = self._dispatch_relu(flat, gate)
             if self.training:
                 self.last_topk_idx = None
-                counts = gate.detach().gt(0).sum(dim=0).to("cpu", dtype=torch.float32)
+                counts = gate.detach().gt(0).sum(dim=0).to(dtype=torch.float32)
                 if counts.numel() < self.n_routed:
                     counts = F.pad(counts, (0, self.n_routed - counts.numel()))
                 self.last_load_counts = counts.detach()
@@ -349,33 +535,47 @@ class DeepSeekMoE(nn.Module):
             out, sel_exp = self._dispatch_budget(flat, topk_idx, topk_weight, keep)
             if self.training:
                 self.last_topk_idx = None
-                counts = torch.bincount(sel_exp.detach().to("cpu"), minlength=self.n_routed).to(torch.float32)
+                counts = _device_bincount(sel_exp.detach(), self.n_routed).to(torch.float32)
                 self.last_load_counts = counts.detach()
                 with torch.no_grad():
-                    b = budget.detach().cpu()
-                    hist = {int(v): int((b == v).sum().item()) for v in torch.unique(b).tolist()}
+                    # 統計はデバイス上のテンソルのまま (同期なし)。表示時に .item()/tolist()。
+                    b = budget.detach()
                     self.controller.last_stats = {
-                        "budget_mean": float(b.float().mean()),
-                        "budget_hist": hist,
-                        "score_mean": float(score.detach().mean().cpu()),
-                        "kept_ratio": float(keep.float().mean().cpu()),
+                        "budget_mean": b.float().mean(),
+                        "budget_hist": _device_bincount(b, k_max + 1).to(torch.float32),
+                        "score_mean": score.detach().float().mean(),
+                        "kept_ratio": keep.float().mean(),
                     }
             return out.reshape(B, T, D).to(x.dtype)
 
         topk_idx, topk_weight = self.router(flat)          # [N,k] int64, [N,k] fp32
+        out = self.shared_experts(flat)                    # shared expert は常時有効
         mode = moe_mode or self.moe_mode
+        if mode not in ("sparse", "capacity"):
+            raise ValueError(f"unknown moe_mode: {mode!r} (sparse | capacity)")
+        if use_capacity is None:
+            use_capacity = self.training
         if mode == "capacity":
             capacity = self._capacity_for(N)
-            out = self._dispatch_capacity(flat, topk_idx, topk_weight, capacity)
-        elif mode == "sparse":
-            if use_capacity is None:
-                use_capacity = self.training
-            capacity = None
-            if use_capacity and self.capacity_factor is not None:
-                capacity = self._capacity_for(N)
-            out = self._dispatch_sparse(flat, topk_idx, topk_weight, capacity)
+        else:   # sparse
+            capacity = (self._capacity_for(N)
+                        if (use_capacity and self.capacity_factor is not None) else None)
+        on_cpu = flat.device.type == "cpu"
+        if (not self.training) and capacity is None and N * self.top_k <= self.DECODE_MAX_ASSIGN:
+            # 生成 (T=1 等): 選ばれた top_k 個の expert だけ実行
+            out = self._dispatch_decode(flat, out, topk_idx, topk_weight)
+        elif capacity is not None:
+            # 学習 / capacity モード: capacity 超過分はドロップ
+            if on_cpu:
+                out = self._dispatch_exact(flat, out, topk_idx, topk_weight, capacity=capacity)
+            else:
+                out = self._dispatch_padded(flat, out, topk_idx, topk_weight, capacity)
         else:
-            raise ValueError(f"unknown moe_mode: {mode!r} (sparse | capacity)")
+            # トークン落としなしの eval
+            if on_cpu:
+                out = self._dispatch_exact(flat, out, topk_idx, topk_weight, capacity=None)
+            else:
+                out = self._dispatch_eval(flat, out, topk_idx, topk_weight)
 
         if self.training:
             self.last_topk_idx = topk_idx.detach()
@@ -419,7 +619,12 @@ class LoRAMoE(nn.Module):
       - A_e: [D, r], B_e: [r, D]。専門家は行列 1 本ずつではなく低ランク差分だけなので
         64 個持っても sparse 12 個の SwiGLU よりパラメータ・VRAM が小さい。
       - ルーター・負荷統計・aux-loss-free bias は DeepSeekMoE と同じ仕組みを共有する。
+
+    v3: Python ループを廃止し、学習時は [E, cap, D] の padded バッチを bmm 1 回で処理。
+        eval / 生成時は割り当てごとに A/B を gather する bmm パス (ループゼロ・同期ゼロ)。
     """
+
+    EVAL_CAP_FACTOR = 1.5
 
     def __init__(self, cfg: "KouunConfig"):
         super().__init__()
@@ -441,6 +646,94 @@ class LoRAMoE(nn.Module):
         self.last_load_counts: Optional[torch.Tensor] = None
         self.last_synced_load_counts: Optional[torch.Tensor] = None
 
+    def _capacity_for(self, n_tokens: int) -> int:
+        cf = self.capacity_factor if self.capacity_factor is not None else 1.25
+        return max(1, int(math.ceil(cf * n_tokens * self.top_k / self.n_routed)))
+
+    def _lora_padded(self, flat: torch.Tensor, buf_tok: torch.Tensor, buf_w: torch.Tensor,
+                     cap: int, dtype: torch.dtype) -> torch.Tensor:
+        E = self.n_routed
+        D = flat.shape[-1]
+        gx = flat.index_select(0, buf_tok).view(E, cap, D)          # [E, cap, D]
+        a = self.lora_A
+        b = self.lora_B
+        if a.dtype != dtype:
+            a = a.to(dtype)
+        if b.dtype != dtype:
+            b = b.to(dtype)
+        proj = torch.bmm(gx, a)                                      # [E, cap, r]
+        y = torch.bmm(proj, b)                                       # [E, cap, D]
+        y = y * buf_w.view(E, cap, 1).to(y.dtype)
+        return y.reshape(E * cap, D)
+
+    def _lora_assignment(self, flat: torch.Tensor, out: torch.Tensor,
+                         topk_idx: torch.Tensor, topk_weight: torch.Tensor) -> torch.Tensor:
+        """割り当て (N*k) ごとに A/B を gather して bmm。Python ループ・同期なし。"""
+        N, D = flat.shape
+        k = self.top_k
+        dtype = out.dtype
+        idx = topk_idx.reshape(-1)                                   # [M]
+        tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
+        x_sel = flat.index_select(0, tok).unsqueeze(1)               # [M, 1, D]
+        dt = _expert_compute_dtype(flat)
+        a_param = self.lora_A if self.lora_A.dtype == dt else self.lora_A.to(dt)
+        b_param = self.lora_B if self.lora_B.dtype == dt else self.lora_B.to(dt)
+        a_sel = a_param.index_select(0, idx)                         # [M, D, r]
+        b_sel = b_param.index_select(0, idx)                         # [M, r, D]
+        h = torch.bmm(x_sel, a_sel)                                  # [M, 1, r]
+        y = torch.bmm(h, b_sel).squeeze(1)                           # [M, D]
+        w = topk_weight.reshape(-1, 1).to(y.dtype)
+        return out.index_add(0, tok, (y * w).to(dtype))
+
+    def _lora_padded_dispatch(self, flat: torch.Tensor, out: torch.Tensor,
+                              topk_idx: torch.Tensor, topk_weight: torch.Tensor,
+                              capacity: int) -> torch.Tensor:
+        N = flat.shape[0]
+        E, k = self.n_routed, self.top_k
+        dtype = out.dtype
+        cap = max(1, min(int(capacity), N * k))
+        buf_tok, buf_w, *_ = _padded_buffers(flat, topk_idx, topk_weight, E, k, cap)
+        y = self._lora_padded(flat, buf_tok, buf_w, cap, _expert_compute_dtype(flat))
+        return out.index_add(0, buf_tok, y.to(dtype))
+
+    def _lora_eval(self, flat: torch.Tensor, out: torch.Tensor,
+                   topk_idx: torch.Tensor, topk_weight: torch.Tensor) -> torch.Tensor:
+        """eval dispatch: 少トークンは assignment gather、それ以上は padded バッチ + 溢れフォールバック。"""
+        N, D = flat.shape
+        E, k = self.n_routed, self.top_k
+        M = N * k
+        dtype = out.dtype
+        if M <= 8:
+            return self._lora_assignment(flat, out, topk_idx, topk_weight)
+        cap = max(1, int(math.ceil(self.EVAL_CAP_FACTOR * M / E)))
+        buf_tok, buf_w, keep, order, e_sorted, pos, flat_w, _ = _padded_buffers(
+            flat, topk_idx, topk_weight, E, k, cap)
+        y = self._lora_padded(flat, buf_tok, buf_w, cap, _expert_compute_dtype(flat))
+        out = out.index_add(0, buf_tok, y.to(dtype))
+        if not bool(keep.all().item()):
+            ov_mask = ~keep
+            ov_order = order[ov_mask]
+            ov_w = flat_w[ov_order]
+            ov_counts = _device_bincount(e_sorted[ov_mask], E).tolist()
+            dt = _expert_compute_dtype(flat)
+            ys = []
+            off = 0
+            for e, c in enumerate(ov_counts):
+                c = int(c)
+                if c == 0:
+                    continue
+                tok_e = ov_order[off:off + c] // k
+                xe = flat.index_select(0, tok_e)
+                ae = self.lora_A[e] if self.lora_A.dtype == dt else self.lora_A[e].to(dt)
+                be = self.lora_B[e] if self.lora_B.dtype == dt else self.lora_B[e].to(dt)
+                ys.append((xe @ ae @ be) * ov_w[off:off + c].unsqueeze(-1).to(dt))
+                off += c
+            if ys:
+                y_all = torch.cat(ys, dim=0)
+                buf = y_all.new_zeros(N * k, D).index_copy(0, ov_order, y_all)
+                out = out + buf.view(N, k, D).sum(dim=1)
+        return out
+
     def forward(self, x: torch.Tensor, use_capacity: Optional[bool] = None,
                 moe_mode: Optional[str] = None) -> torch.Tensor:
         B, T, D = x.shape
@@ -448,28 +741,14 @@ class LoRAMoE(nn.Module):
         flat = x.reshape(N, D)
         topk_idx, topk_weight = self.router(flat)          # [N,k]
         out = self.shared_experts(flat) + self.base_ffn(flat)
-        dtype = out.dtype
-        E, k = self.n_routed, self.top_k
-        flat_e = topk_idx.reshape(-1)
-        flat_w = topk_weight.reshape(-1)
-        flat_idx = torch.arange(N * k, device=flat.device, dtype=torch.int64)
-        order = torch.argsort(flat_e * (N * k) + flat_idx)
-        counts = torch.bincount(flat_e.detach().to("cpu"), minlength=E).tolist()
-        offset = 0
-        delta = torch.zeros_like(flat)
-        for e in range(E):
-            c = int(counts[e])
-            if c == 0:
-                continue
-            sel = order[offset:offset + c]
-            offset += c
-            token_idx = flat_idx[sel] // k
-            weights = flat_w[sel].to(dtype)
-            x_e = flat[token_idx]
-            proj = x_e @ self.lora_A[e]                     # [c, r]
-            d_e = proj @ self.lora_B[e]                     # [c, D]
-            delta = delta.index_add(0, token_idx, (d_e * weights.unsqueeze(-1)).to(dtype))
-        out = out + delta
+        if self.training:
+            # 学習時は padded batched (capacity 超過分はドロップ)。capacity_factor=None なら落としなし
+            if self.capacity_factor is None:
+                out = self._lora_assignment(flat, out, topk_idx, topk_weight)
+            else:
+                out = self._lora_padded_dispatch(flat, out, topk_idx, topk_weight, self._capacity_for(N))
+        else:
+            out = self._lora_eval(flat, out, topk_idx, topk_weight)
         if self.training:
             self.last_topk_idx = topk_idx.detach()
             with torch.no_grad():

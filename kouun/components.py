@@ -7,6 +7,7 @@ KouunMamba2 (Mamba-2 SSD: mamba_ssm official 優先、未導入時は純粋 PyTo
 from __future__ import annotations
 
 import contextlib
+import inspect
 import math
 import warnings
 from typing import TYPE_CHECKING, Tuple
@@ -84,6 +85,12 @@ except Exception:  # noqa: BLE001
     _flash_attn_v3_func = None
     FLASH_ATTN_V3_AVAILABLE = False
 
+# SDPA の enable_gqa 対応 (PyTorch >= 2.5)。対応していれば K/V を head 数ぶん repeat しない。
+try:
+    _SDPA_SUPPORTS_GQA = "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
+except (TypeError, ValueError):  # pragma: no cover
+    _SDPA_SUPPORTS_GQA = False
+
 try:
     import safetensors  # noqa: F401
     SAFETENSORS_AVAILABLE = True
@@ -94,6 +101,12 @@ except Exception:  # noqa: BLE001
 # ---------------------------------------------------------------------------
 # RMSNorm (Pre-Norm, FP32 統計 & FP32 重み)
 # ---------------------------------------------------------------------------
+def _sdpa_call(q, k, v, mask, scale, gqa: bool):
+    if gqa and _SDPA_SUPPORTS_GQA:
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale, enable_gqa=True)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale)
+
+
 class RMSNorm(nn.Module):
     """RMSNorm: 統計と重みを FP32 で計算し、出力を入力 dtype に戻す。"""
 
@@ -104,11 +117,11 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        in_dtype = x.dtype
-        xf = x.float()
+        xf = x if x.dtype == torch.float32 else x.float()
         rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        y = xf * rms * self.weight  # FP32
-        return y.to(in_dtype)
+        # 小さい weight [D] 側を先に掛けて、大きい中間テンソルを 1 枚減らす
+        y = xf * (rms * self.weight)  # FP32
+        return y if y.dtype == x.dtype else y.to(x.dtype)
 
     def extra_repr(self) -> str:
         return f"dim={self.dim}, eps={self.eps}, weight_dtype=float32"
@@ -123,7 +136,7 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 class RotaryEmbedding(nn.Module):
-    """RoPE (half-split 回転)。cos/sin は FP32 で計算する。"""
+    """RoPE (half-split 回転)。cos/sin は FP32 で計算し、(device, dtype) ごとに表をキャッシュする。"""
 
     def __init__(self, head_dim: int, theta: float = 10000.0):
         super().__init__()
@@ -131,14 +144,35 @@ class RotaryEmbedding(nn.Module):
         self.theta = theta
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        # (device_str, dtype) -> (cos [L, D], sin [L, D])。上限は 2 の冪に切り上げて作り直しを減らす。
+        self._tables = {}
+
+    def _build_table(self, length: int, device: torch.device, dtype: torch.dtype):
+        t = torch.arange(length, device=device, dtype=torch.float32)
+        freqs = torch.outer(t, self.inv_freq.to(device))          # [L, head_dim/2]
+        cos = torch.cat([freqs.cos(), freqs.cos()], dim=-1)        # [L, head_dim]
+        sin = torch.cat([freqs.sin(), freqs.sin()], dim=-1)
+        if dtype != torch.float32:
+            cos = cos.to(dtype)
+            sin = sin.to(dtype)
+        return cos, sin
 
     def cos_sin(self, seq_len: int, device: torch.device, offset: int = 0, dtype: torch.dtype = torch.float32
                 ) -> Tuple[torch.Tensor, torch.Tensor]:
-        t = torch.arange(offset, offset + seq_len, device=device, dtype=torch.float32)
-        freqs = torch.outer(t, self.inv_freq.to(device))          # [T, head_dim/2]
-        cos = torch.cat([freqs.cos(), freqs.cos()], dim=-1)        # [T, head_dim]
-        sin = torch.cat([freqs.sin(), freqs.sin()], dim=-1)
-        return cos.to(dtype), sin.to(dtype)
+        need = int(offset) + int(seq_len)
+        key = (str(device), dtype)
+        entry = self._tables.get(key)
+        if entry is None or entry[2] < need:
+            length = 256
+            while length < need:
+                length *= 2
+            cos, sin = self._build_table(length, device, dtype)
+            entry = (cos, sin, length)
+            if len(self._tables) > 8:
+                self._tables.clear()
+            self._tables[key] = entry
+        cos, sin = entry[0], entry[1]
+        return cos[offset:offset + seq_len], sin[offset:offset + seq_len]
 
     @staticmethod
     def apply(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -213,11 +247,12 @@ class KouunAttention(nn.Module):
         self._sink_mask_cache = {}
 
     # ------------------------------------------------------------------ mask
-    def _sink_base_mask(self, T: int, device: torch.device) -> torch.Tensor:
+    def _sink_base_mask(self, T: int, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """[1, 1, T, T+1]: キー 0..T-1 は causal、最後の列 T は sink 用に常に 0。"""
-        key = (T, str(device))
-        if key in self._sink_mask_cache:
-            return self._sink_mask_cache[key]
+        key = (T, str(device), dtype)
+        cached = self._sink_mask_cache.get(key)
+        if cached is not None:
+            return cached
         neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
         bias = torch.full((T, T + 1), float("-inf"), dtype=torch.float32, device=device)
         rows = torch.arange(T, device=device).unsqueeze(1)
@@ -226,38 +261,60 @@ class KouunAttention(nn.Module):
         bias[:, :T] = torch.where(causal_ok, torch.zeros((), dtype=torch.float32, device=device), neg_inf)
         bias[:, T] = 0.0
         mask = bias.view(1, 1, T, T + 1)
+        if dtype != torch.float32:
+            mask = mask.to(dtype)
         if len(self._sink_mask_cache) > 4:
             self._sink_mask_cache.clear()
         self._sink_mask_cache[key] = mask
         return mask
 
+    def _gqa_kv(self, k: torch.Tensor, v: torch.Tensor):
+        """enable_gqa が使えるなら K/V を repeat しない (flag, k, v)。"""
+        if self.n_rep > 1 and _SDPA_SUPPORTS_GQA:
+            return True, k, v
+        if self.n_rep > 1:
+            return False, k.repeat_interleave(self.n_rep, dim=1), v.repeat_interleave(self.n_rep, dim=1)
+        return False, k, v
+
     # ------------------------------------------------------------ attention
     def _attend_sdpa_sink(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """PyTorch SDPA fallback。sink を zero-value key として分母に厳密に含める。"""
+        """PyTorch SDPA fallback。sink を zero-value key として分母に厳密に含める。
+
+        - FP32 入力 (CPU/MPS 既定) は従来どおり FP32 で厳密計算する
+        - autocast で FP16/BF16 になった入力は、その dtype のまま SDPA に渡す
+          (GPU で flash / mem-efficient カーネルに乗せるため)
+        - enable_gqa 対応なら GQA の K/V を repeat_interleave しない
+        """
         B, H, T, D = q.shape
-        kf = k.repeat_interleave(self.n_rep, dim=1).float()
-        vf = v.repeat_interleave(self.n_rep, dim=1).float()
-        qf = q.float()
-        # sink: value 0 の仮想キー (head ごとに n_sink 本)
+        a_dtype = q.dtype
+        # transpose 由来の非連続 stride のまま渡すと SDPA が内部コピー/遅いカーネルに落ちる
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        gqa, kf, vf = self._gqa_kv(k, v)
         s = self.n_sink
-        zeros_k = torch.zeros(B, H, s, D, device=q.device, dtype=torch.float32)
-        zeros_v = torch.zeros(B, H, s, D, device=q.device, dtype=torch.float32)
-        k_aug = torch.cat([kf, zeros_k], dim=2)   # [B,H,T+s,D]
+        zeros_k = q.new_zeros(B, kf.shape[1], s, D)
+        zeros_v = q.new_zeros(B, kf.shape[1], s, D)
+        k_aug = torch.cat([kf, zeros_k], dim=2)   # [B,Hkv,T+s,D]
         v_aug = torch.cat([vf, zeros_v], dim=2)
-        # causal + sink 列バイアス
-        base = self._sink_base_mask(T, q.device)  # [1,1,T,T+1]
+        # causal + sink 列バイアス (mask は [1,H,T,T+1] をブロードキャスト)
+        base = self._sink_base_mask(T, q.device, a_dtype)  # [1,1,T,T+1]
         if s == 1:
-            sink_col = torch.zeros(1, H, 1, T + 1, device=q.device, dtype=torch.float32)
-            sink_col[..., -1] = self.sink_logits.float().view(1, H, 1)
-            mask = (base + sink_col).expand(B, H, T, T + 1)
+            sink_col = torch.zeros(1, H, 1, T + 1, device=q.device, dtype=a_dtype)
+            sink_col[..., -1] = self.sink_logits.to(a_dtype).view(1, H, 1)
+            mask = base + sink_col
         else:  # 将来 sink を複数にした場合（先頭 n_sink 列を使う）
             base = base[..., :T]
-            extra = self.sink_logits.float().view(1, H, 1, 1).expand(B, H, T, s)
-            mask = torch.cat([base.expand(B, H, T, T), extra], dim=-1)
-        # sink を含む softmax 分母は FP32 のまま計算する (autocast の fp16/bf16 化を避ける)
+            extra = self.sink_logits.to(a_dtype).view(1, H, 1, 1).expand(1, H, T, s)
+            mask = torch.cat([base.expand(1, H, T, T), extra], dim=-1)
+        scale = 1.0 / math.sqrt(D)
+        if a_dtype != torch.float32:
+            # autocast 下では既に FP16/BF16。GPU カーネルにそのまま乗せる
+            out = _sdpa_call(q, k_aug, v_aug, mask, scale, gqa)
+            return out
         with autocast_disabled(q.device):
-            out = F.scaled_dot_product_attention(qf, k_aug, v_aug, attn_mask=mask, scale=1.0 / math.sqrt(D))
-        return out.to(q.dtype)
+            out = _sdpa_call(q, k_aug, v_aug, mask, scale, gqa)
+        return out
 
     def _attend_flash_attn(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """FlashAttention v3 (sinks= 対応)。q:[B,Hq,T,D], k/v:[B,Hkv,T,D]。"""
@@ -279,9 +336,11 @@ class KouunAttention(nn.Module):
             q = self.q_norm(q)
             k = self.k_norm(k)
 
-        cos, sin = self.rotary.cos_sin(T, x.device, dtype=torch.float32)
-        q = self.rotary.apply(q.float(), cos, sin).to(v.dtype)
-        k = self.rotary.apply(k.float(), cos, sin).to(v.dtype)
+        # RoPE は cos/sin キャッシュを引くだけ。CPU/MPS の FP32 では従来と同一の FP32 計算、
+        # autocast の FP16/BF16 ではその dtype のまま回転して FP32 への往復コピーを省く。
+        cos, sin = self.rotary.cos_sin(T, x.device, dtype=v.dtype)
+        q = self.rotary.apply(q, cos, sin)
+        k = self.rotary.apply(k, cos, sin)
 
         if self.impl == "flash_attn":
             try:
@@ -292,7 +351,7 @@ class KouunAttention(nn.Module):
         else:
             out = self._attend_sdpa_sink(q, k, v)
 
-        out = out.transpose(1, 2).contiguous().view(B, T, self.n_q_heads * self.head_dim)
+        out = out.transpose(1, 2).reshape(B, T, self.n_q_heads * self.head_dim)
         return self.o_proj(out)
 
     # ------------------------------------------------------- cached decode
@@ -300,32 +359,45 @@ class KouunAttention(nn.Module):
                                  past_len: int) -> torch.Tensor:
         """キャッシュ済み K/V 全体に対する SDPA。q:[B,Hq,Tq,D], k_all/v_all:[B,Hkv,L,D]。
 
-        L = past_len + Tq。causal (past オフセット付き) + attention sink 列を FP32 で厳密に適用する。
+        L = past_len + Tq。causal (past オフセット付き) + attention sink 列を厳密に適用する。
+        autocast の FP16/BF16 はそのまま SDPA に渡し、GQA は enable_gqa で repeat しない。
         """
         B, H, Tq, D = q.shape
         L = k_all.shape[2]
         s = self.n_sink
-        kf = k_all.repeat_interleave(self.n_rep, dim=1).float()
-        vf = v_all.repeat_interleave(self.n_rep, dim=1).float()
-        qf = q.float()
-        zeros_k = torch.zeros(B, H, s, D, device=q.device, dtype=torch.float32)
-        zeros_v = torch.zeros(B, H, s, D, device=q.device, dtype=torch.float32)
-        k_aug = torch.cat([kf, zeros_k], dim=2)   # [B,H,L+s,D]
+        a_dtype = q.dtype
+        q = q.contiguous()
+        k_all = k_all.contiguous()
+        v_all = v_all.contiguous()
+        gqa, kf, vf = self._gqa_kv(k_all, v_all)
+        zeros_k = q.new_zeros(B, kf.shape[1], s, D)
+        zeros_v = q.new_zeros(B, kf.shape[1], s, D)
+        k_aug = torch.cat([kf, zeros_k], dim=2)   # [B,Hkv,L+s,D]
         v_aug = torch.cat([vf, zeros_v], dim=2)
         K = L + s
-        neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=q.device)
-        zero = torch.zeros((), dtype=torch.float32, device=q.device)
-        base = torch.zeros(Tq, K, device=q.device, dtype=torch.float32)
-        cols = torch.arange(L, device=q.device).unsqueeze(0)                        # [1, L]
-        rows = torch.arange(past_len, past_len + Tq, device=q.device).unsqueeze(1)  # [Tq, 1]
-        base[:, :L] = torch.where(cols <= rows, zero, neg_inf)
-        sink_add = torch.zeros(1, H, 1, K, device=q.device, dtype=torch.float32)
-        sink_add[..., L:] = self.sink_logits.float().view(1, H, 1, s)
-        mask = (base.view(1, 1, Tq, K) + sink_add).expand(B, H, Tq, K)
+        if past_len == 0:
+            # prefill: forward() と同じ causal マスク (キャッシュ) の実キー部分を使う
+            base = self._sink_base_mask(Tq, q.device, a_dtype)[..., :L]
+        else:
+            cols = torch.arange(L, device=q.device).unsqueeze(0)                        # [1, L]
+            rows = torch.arange(past_len, past_len + Tq, device=q.device).unsqueeze(1)  # [Tq, 1]
+            base = torch.where(cols <= rows, torch.zeros((), dtype=a_dtype, device=q.device),
+                               torch.full((), float("-inf"), dtype=a_dtype, device=q.device))
+            base = base.view(1, 1, Tq, L)
+        if s == 1:
+            sink_col = torch.zeros(1, H, 1, 1, device=q.device, dtype=a_dtype)
+            sink_col[..., 0] = self.sink_logits.to(a_dtype).view(1, H, 1)
+            mask = torch.cat([base.expand(1, H, Tq, L), sink_col.expand(1, H, Tq, 1)], dim=-1)
+        else:
+            extra = torch.zeros(1, H, Tq, s, device=q.device, dtype=a_dtype) + self.sink_logits.to(a_dtype).view(1, H, 1, 1)
+            mask = torch.cat([base.expand(1, H, Tq, L), extra], dim=-1)
+        scale = 1.0 / math.sqrt(D)
+        if a_dtype != torch.float32:
+            out = _sdpa_call(q, k_aug, v_aug, mask, scale, gqa)
+            return out
         with autocast_disabled(q.device):
-            out = F.scaled_dot_product_attention(qf, k_aug, v_aug, attn_mask=mask,
-                                                 scale=1.0 / math.sqrt(D))
-        return out.to(q.dtype)
+            out = _sdpa_call(q, k_aug, v_aug, mask, scale, gqa)
+        return out
 
     def forward_with_cache(self, x: torch.Tensor, cache: AttentionCache,
                            past_len: int) -> torch.Tensor:
@@ -337,9 +409,9 @@ class KouunAttention(nn.Module):
         if self.q_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
-        cos, sin = self.rotary.cos_sin(T, x.device, offset=past_len, dtype=torch.float32)
-        q = self.rotary.apply(q.float(), cos, sin).to(v.dtype)
-        k = self.rotary.apply(k.float(), cos, sin).to(v.dtype)
+        cos, sin = self.rotary.cos_sin(T, x.device, offset=past_len, dtype=v.dtype)
+        q = self.rotary.apply(q, cos, sin)
+        k = self.rotary.apply(k, cos, sin)
         if cache.k is None:
             cache.k = k
             cache.v = v
@@ -347,7 +419,7 @@ class KouunAttention(nn.Module):
             cache.k = torch.cat([cache.k, k], dim=2)
             cache.v = torch.cat([cache.v, v], dim=2)
         out = self._attend_sdpa_sink_cached(q, cache.k, cache.v, past_len)
-        out = out.transpose(1, 2).contiguous().view(B, T, self.n_q_heads * self.head_dim)
+        out = out.transpose(1, 2).reshape(B, T, self.n_q_heads * self.head_dim)
         return self.o_proj(out)
 
     def extra_repr(self) -> str:
@@ -369,10 +441,11 @@ class RMSNormGated(nn.Module):
 
     def forward(self, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         in_dtype = y.dtype
-        yf = y.float()
-        yf = yf * torch.rsqrt(yf.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.weight
-        yf = yf * F.silu(z.float())
-        return yf.to(in_dtype)
+        yf = y if y.dtype == torch.float32 else y.float()
+        zf = z if z.dtype == torch.float32 else z.float()
+        yf = yf * (torch.rsqrt(yf.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.weight)
+        yf = yf * F.silu(zf)
+        return yf if yf.dtype == in_dtype else yf.to(in_dtype)
 
 
 def ssd_sequential_reference(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.Tensor,
@@ -401,21 +474,48 @@ def ssd_sequential_reference(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor
     return torch.stack(ys, dim=1)
 
 
+_SSD_MASK_CACHE = {}
+
+
+def _ssd_masks(Q: int, nc: int, device: torch.device):
+    """intra-chunk の下三角マスクと chunk 間の下三角マスク (デバイスごとに再利用)。"""
+    key = (Q, nc, str(device))
+    cached = _SSD_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tril = torch.tril(torch.ones(Q, Q, dtype=torch.bool, device=device))
+    cmask = torch.tril(torch.ones(nc, nc, dtype=torch.bool, device=device), diagonal=-1)
+    if len(_SSD_MASK_CACHE) > 16:
+        _SSD_MASK_CACHE.clear()
+    _SSD_MASK_CACHE[key] = (tril, cmask)
+    return tril, cmask
+
+
 def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.Tensor,
-                A: torch.Tensor, D: torch.Tensor, chunk_size: int = 64, ngroups: int = 1) -> torch.Tensor:
+                A: torch.Tensor, D: torch.Tensor, chunk_size: int = 64, ngroups: int = 1,
+                return_state: bool = False):
     """純粋 PyTorch の Mamba-2 SSD (chunked scan)。上の逐次再帰と数値的に等価。
 
     x: [B,T,H,P]  dt: [B,T,H] (FP32, >0)  Bm/Cm: [B,T,G,N]  A: [H] (<0)  D: [H]
+
+    v3 最適化:
+      - ngroups の B/C を head 数へ repeat_interleave せず、グループ次元のまま matmul して
+        rep 次元を broadcast する (G=1 なら B/C の重複コピーと G 倍の無駄な CB 計算を削減)
+      - einsum を batched matmul に置換、マスク・下三角行列をキャッシュ
+      - return_state=True で最終 SSM 状態 [B,H,P,N] も返す (cached prefill の再計算を廃止)
     """
     B, T, H, P = x.shape
     N = Bm.shape[-1]
     G = ngroups
     rep = H // G
     orig_dtype = x.dtype
-    xx_all = x.float()
-    dt_all = dt.float()
-    Bm_f = Bm.reshape(B, T, G, N).float()
-    Cm_f = Cm.reshape(B, T, G, N).float()
+    xx_all = x if x.dtype == torch.float32 else x.float()
+    dt_all = dt if dt.dtype == torch.float32 else dt.float()
+    Bm_f = Bm.reshape(B, T, G, N)
+    Cm_f = Cm.reshape(B, T, G, N)
+    if Bm_f.dtype != torch.float32:
+        Bm_f = Bm_f.float()
+        Cm_f = Cm_f.float()
 
     pad = (-T) % chunk_size
     if pad:
@@ -427,26 +527,36 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
     Q = chunk_size
     nc = L // Q
 
-    xx = xx_all.permute(0, 2, 1, 3).contiguous().view(B, H, nc, Q, P)        # [B,H,C,Q,P]
-    dd = dt_all.permute(0, 2, 1).contiguous().view(B, H, nc, Q)              # [B,H,C,Q]
-    BB = Bm_f.reshape(B, nc, Q, G, N).permute(0, 3, 1, 2, 4).repeat_interleave(rep, dim=1)  # [B,H,C,Q,N]
-    CC = Cm_f.reshape(B, nc, Q, G, N).permute(0, 3, 1, 2, 4).repeat_interleave(rep, dim=1)
+    xx = xx_all.permute(0, 2, 1, 3).reshape(B, H, nc, Q, P)        # [B,H,C,Q,P]
+    dd = dt_all.permute(0, 2, 1).reshape(B, H, nc, Q)              # [B,H,C,Q]
+    Bg = Bm_f.reshape(B, nc, Q, G, N).permute(0, 3, 1, 2, 4).contiguous()   # [B,G,C,Q,N]
+    Cg = Cm_f.reshape(B, nc, Q, G, N).permute(0, 3, 1, 2, 4).contiguous()   # [B,G,C,Q,N]
 
     dA = dd * A.view(1, H, 1, 1)                 # [B,H,C,Q]  (<= 0)
     dA_cs = dA.cumsum(dim=-1)                    # [B,H,C,Q]
+    tril, cmask = _ssd_masks(Q, nc, x.device)
 
     # --- intra-chunk ---
-    tril = torch.tril(torch.ones(Q, Q, dtype=torch.bool, device=x.device))
     diff = dA_cs.unsqueeze(-1) - dA_cs.unsqueeze(-2)      # [B,H,C,Q,Q]  diff[i,j]
     decay = torch.exp(diff.clamp(max=0.0)) * tril
-    CB = torch.einsum("b h c i n, b h c j n -> b h c i j", CC, BB)  # C_i · B_j
-    w = CB * decay * dd.unsqueeze(-2)                     # × Δ_j
-    y_diag = torch.einsum("b h c i j, b h c j p -> b h c i p", w, xx)
+    # C_i · B_j はグループ単位で 1 回だけ計算する (G=1 なら従来の head ごと計算より H 倍速い)
+    CB = torch.matmul(Cg, Bg.transpose(-1, -2))            # [B,G,C,Q,Q]
+    if rep > 1:
+        # head への展開は broadcast 乗算 (matmul への broadcast は内部で巨大コピーになるため使わない)
+        w = CB.unsqueeze(2) * decay.view(B, G, rep, nc, Q, Q)   # [B,G,rep,C,Q,Q]
+        w.mul_(dd.view(B, G, rep, nc, Q).unsqueeze(-2))         # × Δ_j
+        Bx = Bg.repeat_interleave(rep, dim=1)                   # [B,H,C,Q,N]
+        Cx = Cg.repeat_interleave(rep, dim=1)
+    else:
+        w = CB * decay
+        w.mul_(dd.unsqueeze(-2))
+        Bx, Cx = Bg, Cg
+    y_diag = torch.matmul(w.reshape(B, H, nc, Q, Q), xx)   # [B,H,C,Q,P]
 
     # --- chunk state ---
     decay_end = torch.exp(dA_cs[..., -1:] - dA_cs)        # [B,H,C,Q]
     x_scaled = xx * (dd * decay_end).unsqueeze(-1)        # [B,H,C,Q,P]
-    S = torch.einsum("b h c j p, b h c j n -> b h c p n", x_scaled, BB)  # [B,H,C,P,N]
+    S = torch.einsum("b h c j p, b h c j n -> b h c p n", x_scaled, Bx)   # [B,H,C,P,N]
 
     # --- states entering each chunk (chunk 間の prefix scan) ---
     chunk_log = dA_cs[..., -1]                            # [B,H,C]
@@ -454,16 +564,22 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
     # h_prev[c] = chunk c-1 終了時点の状態なので、累積は c-1 まで (cum_prev[c] = cum[c-1])
     cum_prev = torch.cat([torch.zeros_like(cum[..., :1]), cum[..., :-1]], dim=-1)
     cdiff = cum_prev.unsqueeze(-1) - cum.unsqueeze(-2)    # [B,H,C,C] (c, c') = Σ_{k=c'+1..c-1} chunk_log[k]
-    cmask = torch.tril(torch.ones(nc, nc, dtype=torch.bool, device=x.device), diagonal=-1)
     cmat = torch.exp(cdiff.clamp(max=0.0)) * cmask
-    S_prev = torch.einsum("b h c d, b h d p n -> b h c p n", cmat, S)     # [B,H,C,P,N]
+    S_flat = S.reshape(B, H, nc, P * N)
+    S_prev = torch.matmul(cmat, S_flat).reshape(B, H, nc, P, N)   # [B,H,C,P,N]
 
     # --- off-chunk output ---
-    y_off = torch.einsum("b h c i n, b h c p n -> b h c i p", CC, S_prev) * torch.exp(dA_cs).unsqueeze(-1)
+    y_off = torch.einsum("b h c i n, b h c p n -> b h c i p", Cx, S_prev) * torch.exp(dA_cs).unsqueeze(-1)
     y = y_diag + y_off + xx * D.view(1, H, 1, 1, 1)
 
-    y = y.permute(0, 2, 3, 1, 4).contiguous().view(B, L, H, P)[:, :T]
-    return y.to(orig_dtype)
+    y = y.permute(0, 2, 3, 1, 4).reshape(B, L, H, P)[:, :T]
+    y = y if y.dtype == orig_dtype else y.to(orig_dtype)
+    if return_state:
+        # 最終チャンク終了時点の状態: Σ_d exp(cum[last] - cum[d]) S[d]
+        decay_all = torch.exp((cum[..., -1:] - cum).clamp(max=0.0))     # [B,H,C]
+        h_last = torch.matmul(decay_all.unsqueeze(-2), S_flat).reshape(B, H, P, N)
+        return y, h_last
+    return y
 
 
 class KouunMamba2(nn.Module):
@@ -555,7 +671,9 @@ class KouunMamba2(nn.Module):
         dtf = F.softplus(dt.float() + self.dt_bias)                # [B,T,H] FP32
         A = -torch.exp(self.A_log.float())                         # [H] negative
         xh = xs.view(B, T, self.nheads, self.headdim).float()      # [B,T,H,P]
-        y = ssd_chunked(xh, dtf, Bm, Cm, A, self.D.float(),
+        Bm_g = Bm.reshape(B, T, self.ngroups, self.d_state)
+        Cm_g = Cm.reshape(B, T, self.ngroups, self.d_state)
+        y = ssd_chunked(xh, dtf, Bm_g, Cm_g, A, self.D.float(),
                         chunk_size=self.chunk_size, ngroups=self.ngroups)  # [B,T,H,P] fp32
         y = y.to(x.dtype).reshape(B, T, self.d_inner)
         y = self.norm(y, z)
@@ -588,32 +706,30 @@ class KouunMamba2(nn.Module):
         dtf = F.softplus(dt.float() + self.dt_bias)                # [B,T,H] FP32
         A = -torch.exp(self.A_log.float())                         # [H] negative
         xh = xs.view(B, T, self.nheads, self.headdim).float()      # [B,T,H,P]
-        y = ssd_chunked(xh, dtf, Bm, Cm, A, self.D.float(),
-                        chunk_size=self.chunk_size, ngroups=self.ngroups)  # [B,T,H,P] fp32 (局所)
+        # v3: ssd_chunked が最終状態も返すので、従来の cum/decay/einsum 再計算を廃止
+        y, h_new = ssd_chunked(xh, dtf, Bm.reshape(B, T, self.ngroups, self.d_state),
+                               Cm.reshape(B, T, self.ngroups, self.d_state), A, self.D.float(),
+                               chunk_size=self.chunk_size, ngroups=self.ngroups, return_state=True)
 
         H = self.nheads
         G = self.ngroups
         rep = H // G
+        P = self.headdim
         Ns = self.d_state
-        Bx = Bm.reshape(B, T, G, Ns).float().repeat_interleave(rep, dim=2)  # [B,T,H,N]
-        Cx = Cm.reshape(B, T, G, Ns).float().repeat_interleave(rep, dim=2)
-        dA = dtf * A.view(1, 1, H)
-        cum = torch.cumsum(dA, dim=1)                              # [B,T,H]
         h_prev = cache.ssm_state
         if h_prev is not None:
-            # 既存状態 h_prev からの寄与: y_t += C_t · (exp(cum_t) h_prev)
-            decay = torch.exp(cum.clamp(max=0.0))
-            y = y + torch.einsum("bthn,bhpn->bthp", Cx, h_prev) * decay.unsqueeze(-1)
-        # ---- 新しい SSM 状態: h_T-1 = exp(cum_last) h_prev + Σ_t exp(cum_last - cum_t) dt_t x_t⊗B_t ----
-        decay_last = torch.exp(cum[:, -1:, :].clamp(max=0.0))         # [B,1,H]
-        decay_to_end = torch.exp((cum[:, -1:, :] - cum).clamp(max=0.0))
-        w = decay_to_end * dtf                                         # [B,T,H]
-        h_local = torch.einsum("bth,bthp,bthn->bhpn", w, xh, Bx)      # [B,H,P,N]
-        if h_prev is not None:
-            h = h_local + decay_last.transpose(1, 2).view(B, H, 1, 1) * h_prev
-        else:
-            h = h_local
-        cache.ssm_state = h.contiguous()
+            # 既存状態 h_prev からの寄与: y_t += (C_t · (exp(cum_t) h_prev))
+            cum = torch.cumsum(dtf * A.view(1, 1, H), dim=1)                 # [B,T,H]
+            decay = torch.exp(cum.clamp(max=0.0))                             # [B,T,H]
+            hpg = h_prev.view(B, G, rep, P, Ns)
+            # Cg: [B,G,1,T,N] (バッチ dim B,G,1) × hpg^T: [B,G,rep,N,P] → [B,G,rep,T,P]
+            Cg = Cm.reshape(B, T, G, Ns).float().permute(0, 2, 1, 3).unsqueeze(2)
+            contrib = torch.matmul(Cg, hpg.transpose(-1, -2))                 # [B,G,rep,T,P]
+            contrib = contrib.reshape(B, H, T, P).permute(0, 2, 1, 3)         # [B,T,H,P]
+            y = y + contrib * decay.unsqueeze(-1)
+            decay_last = torch.exp(cum[:, -1:, :].clamp(max=0.0)).transpose(1, 2).reshape(B, H, 1, 1)
+            h_new = h_new + decay_last * h_prev
+        cache.ssm_state = h_new.contiguous()
 
         y = y.to(x.dtype).reshape(B, T, self.d_inner)
         y = self.norm(y, z)
@@ -649,14 +765,20 @@ class KouunMamba2(nn.Module):
         Ns = self.d_state
         rep = H // G
         xh = xs.view(B, 1, H, P).float()                           # [B,1,H,P]
-        Bx = Bm.float().view(B, 1, G, Ns).repeat_interleave(rep, dim=2)  # [B,1,H,N]
-        Cx = Cm.float().view(B, 1, G, Ns).repeat_interleave(rep, dim=2)
+        # repeat_interleave を使わず G グループのまま (B,rep,P,N) で計算する
         dt1 = dtf[:, 0]                                            # [B,H]
-        a = torch.exp(dt1 * A.view(1, H)).view(B, H, 1, 1)
         xt = xh[:, 0]                                              # [B,H,P]
-        h = a * cache.ssm_state + (dt1.view(B, H, 1, 1) * xt.unsqueeze(-1) * Bx[:, 0].unsqueeze(2))
-        cache.ssm_state = h.contiguous()
-        y = torch.einsum("bhpn,bhn->bhp", h, Cx[:, 0]) + self.D.float().view(1, H, 1) * xt
+        xt_g = xt.reshape(B, G, rep, P)
+        dt_g = dt1.reshape(B, G, rep)
+        a = torch.exp(dt1 * A.view(1, H)).view(B, G, rep, 1, 1)
+        B_g = Bm.float().reshape(B, G, 1, 1, Ns)                  # [B,G,1,1,Ns] (バッチ dim は rep へ broadcast)
+        C_g = Cm.float().reshape(B, G, 1, 1, Ns).transpose(-1, -2)  # [B,G,1,Ns,1]
+        # xt ⊗ B: [B,G,rep,P,Ns] (matmul の外積)
+        xb = torch.matmul(xt_g.unsqueeze(-1), B_g)                # [B,G,rep,P,Ns]
+        h_prev_g = cache.ssm_state.view(B, G, rep, P, Ns)
+        h = a * h_prev_g + dt_g.view(B, G, rep, 1, 1) * xb
+        cache.ssm_state = h.reshape(B, H, P, Ns).contiguous()
+        y = torch.matmul(h, C_g).reshape(B, H, P) + self.D.float().view(1, H, 1) * xt
         y = y.to(x.dtype).reshape(B, 1, self.d_inner)
         y = self.norm(y, z)
         return self.out_proj(y)

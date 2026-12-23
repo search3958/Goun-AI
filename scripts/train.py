@@ -57,7 +57,7 @@ from kouun.io_utils import (  # noqa: E402
     save_bundle,
     scaler_enabled,
 )
-from kouun.losses import linear_ce_mean, z_loss_term  # noqa: E402
+from kouun.losses import linear_ce_mean, linear_ce_tensor, z_loss_term  # noqa: E402
 from kouun.model import KouunLLM, print_parameter_summary, summarize_parameters  # noqa: E402
 from kouun.optim import MuonAdamW, is_muon_parameter  # noqa: E402
 
@@ -74,16 +74,18 @@ def mtp_loss_weight(step: int, total_steps: int, initial: float = 0.3, final: fl
 
 
 def causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor, ignore_index: int = -100) -> torch.Tensor:
-    return F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), labels.reshape(-1),
+    lf = logits if logits.dtype == torch.float32 else logits.float()
+    return F.cross_entropy(lf.reshape(-1, logits.size(-1)), labels.reshape(-1),
                            ignore_index=ignore_index)
 
 
-def compute_kouun_loss(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor], labels: torch.Tensor,
-                       mtp_weight: float, ignore_index: int = -100, z_loss: float = 0.0):
-    """main: 位置 t が token t+1 を予測 / MTP 1 段: 位置 t が token t+2 を予測。
+def compute_kouun_loss_tensors(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor],
+                               labels: torch.Tensor, mtp_weight: float,
+                               ignore_index: int = -100, z_loss: float = 0.0):
+    """v3: メトリクスをデバイス上のテンソルのまま返す (ホスト同期なし)。
 
-    z_loss > 0 のとき、z-loss = z_loss * mean(logsumexp(logits)^2) を lm / mtp に同様に加算する
-    （logits の暴走と loss スパイクを抑制）。
+    学習ループはこちらを使い、ログを書く step でだけ .item() する。
+    ``compute_kouun_loss`` は互換用に float を返すラッパー。
     """
     lm_slice = logits[:, :-1]
     lm_labels = labels[:, 1:]
@@ -100,11 +102,54 @@ def compute_kouun_loss(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor],
     z_term = z_loss * (z_lm + (mtp_weight * z_mtp if mtp_logits is not None else 0.0)) if z_loss else logits.new_zeros(())
     loss = lm_loss + mtp_weight * mtp_loss + z_term
     metrics = {
-        "loss": float(loss.detach().cpu()),
-        "lm_loss": float(lm_loss.detach().cpu()),
-        "mtp_loss": float(mtp_loss.detach().cpu()),
+        "loss": loss.detach(),
+        "lm_loss": lm_loss.detach(),
+        "mtp_loss": mtp_loss.detach(),
         "mtp_weight": float(mtp_weight),
-        "z_loss": float(z_term.detach().cpu()),
+        "z_loss": z_term.detach(),
+    }
+    return loss, metrics
+
+
+def compute_kouun_loss(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor], labels: torch.Tensor,
+                       mtp_weight: float, ignore_index: int = -100, z_loss: float = 0.0):
+    """main: 位置 t が token t+1 を予測 / MTP 1 段: 位置 t が token t+2 を予測。
+
+    z_loss > 0 のとき、z-loss = z_loss * mean(logsumexp(logits)^2) を lm / mtp に同様に加算する
+    （logits の暴走と loss スパイクを抑制）。
+    戻り値の metrics は Python の float (互換 API)。学習ループは tensors 版を使う。
+    """
+    loss, met = compute_kouun_loss_tensors(logits, mtp_logits, labels, mtp_weight,
+                                           ignore_index=ignore_index, z_loss=z_loss)
+    metrics = {k: (float(v) if torch.is_tensor(v) else v) for k, v in met.items()}
+    return loss, metrics
+
+
+def compute_kouun_loss_hidden_tensors(h: torch.Tensor, mtp_h: Optional[torch.Tensor], lm_head,
+                                      labels: torch.Tensor, mtp_weight: float,
+                                      ignore_index: int = -100, chunk_size: Optional[int] = None,
+                                      z_loss: float = 0.0):
+    """v3: 隠れ状態から直接 chunked linear CE。メトリクスはデバイステンソル (同期なし)。"""
+    lm_loss, z_lm, _n_valid = linear_ce_tensor(
+        h[:, :-1], lm_head, labels[:, 1:], ignore_index=ignore_index,
+        chunk_size=chunk_size, z_loss=z_loss,
+    )
+    if mtp_h is not None and labels.size(1) > 2:
+        mtp_loss, z_mtp, _ = linear_ce_tensor(
+            mtp_h[:, :-2], lm_head, labels[:, 2:], ignore_index=ignore_index,
+            chunk_size=chunk_size, z_loss=z_loss,
+        )
+    else:
+        mtp_loss = lm_loss.new_zeros(())
+        z_mtp = lm_loss.new_zeros(())
+    loss = lm_loss + mtp_weight * mtp_loss
+    z_term = z_loss * (z_lm + mtp_weight * z_mtp) if z_loss else lm_loss.new_zeros(())
+    metrics = {
+        "loss": loss.detach(),
+        "lm_loss": lm_loss.detach(),
+        "mtp_loss": mtp_loss.detach(),
+        "mtp_weight": float(mtp_weight),
+        "z_loss": z_term.detach(),
     }
     return loss, metrics
 
@@ -116,33 +161,34 @@ def compute_kouun_loss_hidden(h: torch.Tensor, mtp_h: Optional[torch.Tensor], lm
     """隠れ状態から直接 chunked linear CE（巨大 logits を作らない）。
 
     ``compute_kouun_loss`` と loss・勾配が一致する（full と chunked は数値誤差以内）。
+    戻り値の metrics は Python の float (互換 API)。
     """
-    lm_loss, lm_info = linear_ce_mean(
-        h[:, :-1], lm_head, labels[:, 1:], ignore_index=ignore_index,
-        chunk_size=chunk_size, z_loss=z_loss,
-    )
-    if mtp_h is not None and labels.size(1) > 2:
-        mtp_loss, mtp_info = linear_ce_mean(
-            mtp_h[:, :-2], lm_head, labels[:, 2:], ignore_index=ignore_index,
-            chunk_size=chunk_size, z_loss=z_loss,
-        )
-    else:
-        mtp_loss = lm_loss.new_zeros(())
-        mtp_info = {"z_loss": 0.0}
-    loss = lm_loss + mtp_weight * mtp_loss
-    metrics = {
-        "loss": float(loss.detach().cpu()),
-        "lm_loss": float(lm_loss.detach().cpu()),
-        "mtp_loss": float(mtp_loss.detach().cpu()),
-        "mtp_weight": float(mtp_weight),
-        "z_loss": float((lm_info.get("z_loss", 0.0) + mtp_weight * mtp_info.get("z_loss", 0.0)) * z_loss),
-    }
+    loss, met = compute_kouun_loss_hidden_tensors(h, mtp_h, lm_head, labels, mtp_weight,
+                                                  ignore_index=ignore_index, chunk_size=chunk_size,
+                                                  z_loss=z_loss)
+    metrics = {k: (float(v) if torch.is_tensor(v) else v) for k, v in met.items()}
     return loss, metrics
 
 
 # ---------------------------------------------------------------------------
 # Optimizer / LR schedule / data sampler / logger
 # ---------------------------------------------------------------------------
+def _pick_foreach(params) -> bool:
+    """foreach AdamW が使えるか (XLA/TPU では使わない)。"""
+    if not params:
+        return False
+    return not any(getattr(p, "device", None) is not None and p.device.type == "xla" for p in params)
+
+
+def _clip_grad_norm(model_params, max_norm: float, device: torch.device) -> torch.Tensor:
+    """clip_grad_norm_ (可能なら foreach=True で 1 本のカーネル群にまとめる)。"""
+    if device.type in ("cuda", "cpu"):
+        try:
+            return torch.nn.utils.clip_grad_norm_(model_params, max_norm, foreach=True)
+        except TypeError:
+            pass
+    return torch.nn.utils.clip_grad_norm_(model_params, max_norm)
+
 def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: float = 0.1,
                     use_fused: Optional[bool] = None, beta1: float = 0.9, beta2: float = 0.95,
                     optimizer: str = "adamw", muon_lr: Optional[float] = None,
@@ -210,9 +256,11 @@ def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: floa
             fused_used = True
         except (TypeError, RuntimeError) as e:  # noqa: PERF203
             warnings.warn(f"fused AdamW を利用できないため通常 AdamW にフォールバックします: {e}")
-            opt = torch.optim.AdamW(adam_groups, lr=lr, betas=(beta1, beta2), eps=1e-8)
+            opt = torch.optim.AdamW(adam_groups, lr=lr, betas=(beta1, beta2), eps=1e-8, foreach=_pick_foreach(decay + no_decay))
     else:
-        opt = torch.optim.AdamW(adam_groups, lr=lr, betas=(beta1, beta2), eps=1e-8)
+        # v3: foreach=True でパラメータごとの step_t.item() 同期 (1 step に数百回) を無くす
+        opt = torch.optim.AdamW(adam_groups, lr=lr, betas=(beta1, beta2), eps=1e-8,
+                                foreach=_pick_foreach(decay + no_decay))
     setattr(opt, "_kouun_fused", fused_used)
     return opt
 
@@ -245,7 +293,11 @@ def lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int,
 
 
 class TrainingLogger:
-    """training_log.json に 1 step 1 行ずつ追記する。"""
+    """training_log.json に 1 step 1 行ずつ追記する。
+
+    v3: row にはデバイス上のテンソル値をそのまま入れておき、flush() / materialize() の
+        ときだけ .item() で Python 値にする (毎 step のホスト同期を避ける)。
+    """
 
     def __init__(self, path: str, defaults: Optional[dict] = None):
         self.path = path
@@ -253,13 +305,22 @@ class TrainingLogger:
         self.defaults = defaults or {}
         self.data = dict(self.defaults)
         self.data.setdefault("rows", [])
+        self._flushed = 0
 
     def log(self, row: dict) -> None:
         row = dict(row)
         row.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
         self.data["rows"].append(row)
 
+    def materialize(self) -> None:
+        for row in self.data["rows"][self._flushed:]:
+            for k, v in list(row.items()):
+                if torch.is_tensor(v):
+                    row[k] = float(v.item()) if v.numel() == 1 else [float(x) for x in v.reshape(-1).tolist()]
+        self._flushed = len(self.data["rows"])
+
     def flush(self) -> None:
+        self.materialize()
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(self.data, f, ensure_ascii=False, indent=2)
             f.write("\n")
@@ -474,6 +535,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "(トークン化後にブロック単位でサブサンプリング)")
     p.add_argument("--gpu-sampler", default="auto", choices=["auto", "on", "off"],
                    help="GPU 常駐トークンサンプラー。auto は VRAM に余裕があるときだけ GPU に常駐 (既定 auto)")
+    p.add_argument("--ddp-find-unused", default="auto", choices=["auto", "on", "off"],
+                   help="DDP の find_unused_parameters。auto は batched padded MoE (softmax router, controller off) のとき"
+                        "未使用パラメータが発生しないので off (False) を選ぶ。旧挙動に戻すなら on")
+    p.add_argument("--ddp-static-graph", default="auto", choices=["auto", "on", "off"],
+                   help="DDP の static_graph。auto は find_unused_parameters=False かつ gradient checkpoint 無効のとき on")
+    p.add_argument("--ddp-bucket-cap-mb", type=float, default=25.0,
+                   help="DDP の gradient bucket サイズ (MB, 既定 25)")
+    p.add_argument("--no-ddp-gradient-as-bucket-view", action="store_true",
+                   help="DDP の gradient_as_bucket_view を無効化 (既定 有効 = メモリコピー削減)")
     p.add_argument("--checkpoint", action="store_true", help="層ごとの gradient checkpointing (メモリ節約・遅い)")
     p.add_argument("--no-bf16", action="store_true", help="BF16 対応 GPU でも BF16 を使わない (FP16)")
     p.add_argument("--resume", default=None, help="既存バンドルの重みから学習を再開")
@@ -625,17 +695,40 @@ def main(argv=None):
 
         model.to(device)
         ddp = None
+        ddp_find_unused = False
+        ddp_static_graph = False
+        ddp_grad_bucket = bool(not args.no_ddp_gradient_as_bucket_view)
         if is_dist:
+            # v3: batched padded MoE (sparse/capacity/lora + softmax router + controller off) は
+            # どの expert もグラフに乗る (ダミーのパッド行で勾配が 0 テンソルとして返る) ので、
+            # find_unused_parameters=False で安全に DDP できる。
+            static_eligible = (
+                getattr(cfg, "moe_router", "softmax") == "softmax"
+                and cfg.moe_mode in ("sparse", "capacity", "lora")
+                and not getattr(cfg, "compute_controller", False)
+            )
+            if args.ddp_find_unused == "auto":
+                ddp_find_unused = not static_eligible
+            else:
+                ddp_find_unused = (args.ddp_find_unused == "on")
+            if args.ddp_static_graph == "auto":
+                ddp_static_graph = bool(static_eligible and not ddp_find_unused and not args.checkpoint)
+            else:
+                ddp_static_graph = (args.ddp_static_graph == "on")
+            ddp_kwargs = dict(
+                find_unused_parameters=ddp_find_unused,
+                static_graph=ddp_static_graph,
+                gradient_as_bucket_view=ddp_grad_bucket,
+                bucket_cap_mb=float(args.ddp_bucket_cap_mb),
+            )
             if device.type == "cuda":
                 ddp = torch.nn.parallel.DistributedDataParallel(
-                    model, device_ids=[device.index], output_device=device.index,
-                    find_unused_parameters=True,   # MoE は expert によってはトークン 0 件 → 未使用パラメータを許容
-                )
+                    model, device_ids=[device.index], output_device=device.index, **ddp_kwargs)
             else:
-                ddp = torch.nn.parallel.DistributedDataParallel(
-                    model, find_unused_parameters=True,
-                )
+                ddp = torch.nn.parallel.DistributedDataParallel(model, **ddp_kwargs)
             model = ddp
+            log(f"  ddp           : find_unused_parameters={ddp_find_unused} static_graph={ddp_static_graph} "
+                f"gradient_as_bucket_view={ddp_grad_bucket} bucket_cap_mb={args.ddp_bucket_cap_mb}")
 
         compute_dtype = resolve_compute_dtype(device, prefer_bf16=not args.no_bf16)
         use_amp = compute_dtype in (torch.bfloat16, torch.float16)
@@ -890,6 +983,9 @@ def main(argv=None):
                 "use_titans_lite": bool(getattr(cfg, "use_titans_lite", False)),
                 "compute_controller": bool(getattr(cfg, "compute_controller", False)),
                 "adaptive_mix": bool(mixer is not None),
+                "ddp_find_unused_parameters": ddp_find_unused if is_dist else None,
+                "ddp_static_graph": ddp_static_graph if is_dist else None,
+                "ddp_gradient_as_bucket_view": ddp_grad_bucket if is_dist else None,
                 "final_mix": args.final_mix, "final_mix_info": boost_desc,
             },
             "data": {"corpus_tokens": int(flat.size), "tokenizer_vocab_size": tokenizer_vocab,
@@ -934,6 +1030,8 @@ def main(argv=None):
                 dist.barrier()
 
         def _summary(status: str, extra: Optional[dict] = None) -> dict:
+            if logger is not None:
+                logger.materialize()
             s = {
                 "status": status,
                 "steps_planned": args.steps, "steps_completed": actual_steps,
@@ -998,12 +1096,13 @@ def main(argv=None):
             optimizer.zero_grad(set_to_none=True)
             w = mtp_loss_weight(step, args.steps, cfg.mtp_loss_weight_initial, cfg.mtp_loss_weight_final)
             step_metrics = None
-            aborted = False
             step_tokens = 0
             elapsed_now = time.time() - t_start
             elapsed_frac = (elapsed_now / args.time_limit) if args.time_limit else None
             progress_now = max(step / max(1, args.steps - 1), elapsed_frac or 0.0)
             final_phase = bool(boost_sampler is not None and progress_now >= (1.0 - args.final_mix_frac))
+            # この step の loss が有限だったか (デバイス上の bool テンソル。ホスト同期なしで AND 集計)
+            loss_finite_t = torch.ones((), dtype=torch.bool, device=device)
 
             for micro in range(args.grad_accum):
                 if mixer is not None:
@@ -1030,81 +1129,79 @@ def main(argv=None):
                         with autocast_ctx(device, compute_dtype):
                             h, mtp_h = forward_model(ids, grad_checkpoint=bool(args.checkpoint),
                                                      output_hidden_states=True)
-                            loss, metrics = compute_kouun_loss_hidden(
+                            loss, metrics = compute_kouun_loss_hidden_tensors(
                                 h, mtp_h, base_model.lm_head, labels, w,
                                 chunk_size=args.ce_chunk_size, z_loss=args.z_loss)
                         logits = mtp_logits = None
                     else:
                         with autocast_ctx(device, compute_dtype):
                             logits, mtp_logits = forward_model(ids, grad_checkpoint=bool(args.checkpoint))
-                        loss, metrics = compute_kouun_loss(logits, mtp_logits, labels, w,
-                                                           z_loss=args.z_loss)
+                        loss, metrics = compute_kouun_loss_tensors(logits, mtp_logits, labels, w,
+                                                                   z_loss=args.z_loss)
                         h = mtp_h = None
-                    nonfinite = not bool(torch.isfinite(loss).all().item())
-                    if is_dist:
-                        flag = torch.tensor(1 if nonfinite else 0, device=device)
-                        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-                        nonfinite = bool(flag.item())
-                    if nonfinite:
-                        nonfinite_loss_count += 1
-                        if use_sync:
-                            # DDP はこの backward で全 rank の同期を期待するため、ゼロ勾配のダミー backward で完了させる
-                            if use_hidden_path:
-                                dummy = h.float().sum() * 0.0
-                                if mtp_h is not None:
-                                    dummy = dummy + mtp_h.float().sum() * 0.0
-                            else:
-                                dummy = logits.float().sum() * 0.0
-                                if mtp_logits is not None:
-                                    dummy = dummy + mtp_logits.float().sum() * 0.0
-                            scaler.scale(dummy).backward()
-                        aborted = True
-                        break
+                    # v3: ここで .item() しない。有限性はデバイス上で集計し、backward は常に実行する
+                    # (NaN が出ても DDP の allreduce は完了し、下の grad_norm チェックで step を捨てる)。
+                    loss_finite_t = loss_finite_t & torch.isfinite(loss.detach())
                     scaler.scale(loss / args.grad_accum).backward()
                     step_metrics = metrics
 
-            if aborted:
-                optimizer.zero_grad(set_to_none=True)
+            # --- clip + 唯一のホスト読み出し: [grad_norm, loss_finite] ---
+            if scaler.is_enabled():
+                scaler.unscale_(optimizer)
+            grad_norm_t = _clip_grad_norm(model.parameters(), args.max_grad_norm, device)
+            check = torch.stack([grad_norm_t.detach().float(), loss_finite_t.to(torch.float32)]).tolist()
+            grad_norm = float(check[0])
+            loss_ok = bool(check[1] > 0.5)
+            # DDP では all_reduce 済みの同一勾配から全 rank が同じ grad_norm を計算するので判断は一致する
+            if not loss_ok or not math.isfinite(grad_norm):
                 skipped_steps += 1
+                if loss_ok:
+                    nonfinite_grad_count += 1
+                else:
+                    nonfinite_loss_count += 1
+                optimizer.zero_grad(set_to_none=True)
+                # スキップした step のルーティング結果を bias 更新に使わない
+                for m_moe in base_model.moe_modules():
+                    m_moe.last_topk_idx = None
+                    m_moe.last_load_counts = None
                 if is_main and logger is not None:
+                    reason = "nonfinite_grad" if loss_ok else "nonfinite_loss"
                     logger.log({
                         "step": step, "tokens_seen": tokens_seen, "lr": 0.0, "loss": float("nan"),
                         "lm_loss": float("nan"), "mtp_loss": float("nan"), "mtp_weight": w,
                         "router_bias_min": 0.0, "router_bias_max": 0.0, "router_load_max_ratio": 0.0,
                         "grad_norm": 0.0, "elapsed_sec": time.time() - t_start, "skipped": True,
-                        "reason": "nonfinite_loss",
+                        "reason": reason,
                     })
                     if step % args.log_every == 0:
-                        print(f"step {step:5d} | 非有限 loss を検知したためこの step をスキップしました "
-                              f"(count={nonfinite_loss_count})", flush=True)
+                        logger.flush()
+                        print(f"step {step:5d} | 非有限 loss/grad を検知したためこの step をスキップしました "
+                              f"(loss_count={nonfinite_loss_count}, grad_count={nonfinite_grad_count})", flush=True)
                 if is_tpu:
                     xm.mark_step()
                 continue
 
-            # --- aux-loss-free router bias 更新 (全 rank の負荷統計を all_reduce で合算して同じ更新) ---
-            bias_stats = []
-            for moe in base_model.moe_modules():
-                b = moe.update_router_bias(cfg.router_bias_update_rate, sync_dist=is_dist)
-                if b is not None:
-                    bias_stats.append(b)
-            if bias_stats:
-                all_bias = torch.cat(bias_stats)
-                bias_min, bias_max = float(all_bias.min()), float(all_bias.max())
+            # --- aux-loss-free router bias 更新 (全層の負荷統計を 1 回の all_reduce にまとめる) ---
+            base_model.update_router_bias(cfg.router_bias_update_rate, sync_dist=is_dist)
+            moe_mods = base_model.moe_modules()
+            if moe_mods:
+                all_bias = torch.cat([m.router.e_score_correction_bias.detach() for m in moe_mods])
+                bias_min_t = all_bias.min()
+                bias_max_t = all_bias.max()
             else:
-                bias_min = bias_max = 0.0
-            load_ratio = 0.0
+                bias_min_t = torch.zeros((), device=device)
+                bias_max_t = torch.zeros((), device=device)
             loads = [m.last_synced_load_counts if m.last_synced_load_counts is not None else m.last_load_counts
-                     for m in base_model.moe_modules()]
+                     for m in moe_mods]
             loads = [l for l in loads if l is not None]
             if loads:
                 ld = torch.stack([l.float() for l in loads])
-                load_ratio = float((ld.max(dim=-1).values / (ld.mean(dim=-1) + 1e-9)).max())
+                # v3: 文字列変換せずデバイステンソルのまま (ログ出力 step でだけ .item())
+                load_ratio_t = (ld.max(dim=-1).values / (ld.mean(dim=-1) + 1e-9)).max()
+            else:
+                load_ratio_t = torch.zeros((), device=device)
 
-            # --- clip + step ---
-            if scaler.is_enabled():
-                scaler.unscale_(optimizer)
-            grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
-            grad_norm = float(grad_norm_t)
+            # --- step ---
             elapsed_frac = ((time.time() - t_start) / args.time_limit) if args.time_limit else None
             lr = lr_at(step, args.steps, args.lr, args.warmup_steps, args.min_lr_ratio,
                        schedule=args.lr_schedule, decay_frac=args.wsd_decay_frac,
@@ -1115,25 +1212,17 @@ def main(argv=None):
             if scaler.is_enabled():
                 scaler.step(optimizer)      # 勾配に inf/nan があれば GradScaler が自動でスキップ
                 scaler.update()
-                if not math.isfinite(grad_norm):
-                    nonfinite_grad_count += 1
-                else:
-                    stepped = True
+                stepped = True
             else:
-                if math.isfinite(grad_norm):
-                    if is_tpu:
-                        try:
-                            xm.optimizer_step(optimizer)
-                        except Exception:  # noqa: BLE001
-                            optimizer.step()
-                            xm.mark_step()
-                    else:
+                if is_tpu:
+                    try:
+                        xm.optimizer_step(optimizer)
+                    except Exception:  # noqa: BLE001
                         optimizer.step()
-                    stepped = True
+                        xm.mark_step()
                 else:
-                    nonfinite_grad_count += 1
-                    skipped_steps += 1
-                    optimizer.zero_grad(set_to_none=True)
+                    optimizer.step()
+                stepped = True
 
             # --- EMA / SWA (--ema): 終盤だけ重み平均を保持 ---
             if args.ema and stepped:
@@ -1157,9 +1246,9 @@ def main(argv=None):
                 "step": step,
                 "tokens_seen": tokens_seen,
                 "lr": lr,
-                "router_bias_min": bias_min,
-                "router_bias_max": bias_max,
-                "router_load_max_ratio": load_ratio,
+                "router_bias_min": bias_min_t,
+                "router_bias_max": bias_max_t,
+                "router_load_max_ratio": load_ratio_t,
                 "grad_norm": grad_norm,
                 "elapsed_sec": time.time() - t_start,
                 "final_boost": bool(final_phase),
@@ -1167,10 +1256,11 @@ def main(argv=None):
             if is_main and logger is not None:
                 logger.log(row)
                 if step % args.log_every == 0 or step == args.steps - 1:
-                    logger.flush()
-                    print(f"step {step:5d} | loss {row['loss']:.4f} (lm {row['lm_loss']:.4f}, "
-                          f"mtp {row['mtp_loss']:.4f} x {row['mtp_weight']:.3f}) | lr {lr:.2e} | "
-                          f"gnorm {grad_norm:.2f} | load_ratio {load_ratio:.2f} | "
+                    logger.flush()       # ここでだけテンソルを .item() する (ログ出力 step のみ同期)
+                    r = logger.data["rows"][-1]
+                    print(f"step {step:5d} | loss {r['loss']:.4f} (lm {r['lm_loss']:.4f}, "
+                          f"mtp {r['mtp_loss']:.4f} x {r['mtp_weight']:.3f}) | lr {lr:.2e} | "
+                          f"gnorm {grad_norm:.2f} | load_ratio {r['router_load_max_ratio']:.2f} | "
                           f"tokens {tokens_seen:,} | {row['elapsed_sec']:.1f}s", flush=True)
 
             # --- 定期 eval (rank 0 のみ) ---
@@ -1213,18 +1303,17 @@ def main(argv=None):
                 _save_checkpoint(_summary("checkpoint", {"checkpoint_step": step + 1}),
                                  stage=f"checkpoint_step_{step + 1}")
 
-            # --- 時間上限 (全 rank で同じ判断になるよう all_reduce) ---
-            if args.time_limit and (time.time() - t_start) > args.time_limit and step >= min(20, args.steps - 1):
-                stop = torch.tensor(1, device=device)
-            else:
-                stop = torch.tensor(0, device=device)
-            if is_dist:
-                dist.all_reduce(stop, op=dist.ReduceOp.MAX)
-            if stop.item() > 0:
-                stopped_early = True
-                log(f"[時間上限] {args.time_limit:.0f}s に達したため step {step} で打ち切り "
-                    f"(planned {args.steps}, 完了 {actual_steps} steps)")
-                break
+            # --- 時間上限 (全 rank で同じ判断になるよう all_reduce。10 step ごとに確認) ---
+            if args.time_limit and ((step % 10 == 0) or (step == args.steps - 1)):
+                over = (time.time() - t_start) > args.time_limit and step >= min(20, args.steps - 1)
+                stop = torch.tensor(1 if over else 0, device=device)
+                if is_dist:
+                    dist.all_reduce(stop, op=dist.ReduceOp.MAX)
+                if stop.item() > 0:
+                    stopped_early = True
+                    log(f"[時間上限] {args.time_limit:.0f}s に達したため step {step} で打ち切り "
+                        f"(planned {args.steps}, 完了 {actual_steps} steps)")
+                    break
 
         # ---------------- 最終 eval + 保存 (EMA があれば EMA 重みを採用) ----------------
         if ema_state is not None:

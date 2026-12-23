@@ -493,6 +493,26 @@ python scripts/train.py --data data/corpus,data/xuexi_clean.jsonl \
 
 **CPU 実測（`python scripts/bench_v2.py`）**: Muon lm 1.063 vs AdamW 1.643（tiny 50 step）/ `logits_to_keep=1` 1.50x / vocab 32768→16384 でパラメータ 34.6M→26.2M・forward 1.75x / LoRA-MoE 層 2.56M→0.95M パラメータ / 4bit 量子化重み 0.258x / 投機: trained tiny 24 トークンで backbone forward 25→13・受理 12・greedy 一致。
 
+### 3-f. v3 大型ボトルネック解体パック（既定で有効・後方互換）
+
+学習・生成のホットパスを作り直した高速化パックです（重み・state_dict のキーは従来と同一なので既存チェックポイントをそのまま読めます）。
+
+| 項目 | 変更内容 | 主な効果（CPU 実測 / 構造指標） |
+|---|---|---|
+| MoE dispatch（学習・生成） | 学習 / capacity: expert 昇順・重み降順に並べた割り当てを `[E, cap, D]` のパッド済みバッファへ scatter し、重みを `[E, D, 2F]` / `[E, F, D]` に pack して **batched bmm 1 回**で全 expert を実行（GPU パス）。CPU は重みコピー不要な正確 grouped ループ（容量ドロップ同義）。eval は padded＋溢れ分だけフォールバック（落としなし）。生成 `N*k<=8` は top_k 個の重みだけ gather する専用パス（CPU は expert 直呼び） | アクセラレータパスの aten op 数: 学習 fwd+bwd 744→327 / eval dispatch 230→72（カーネル起動・同期を削減）。decode N=1: 0.51→0.45ms（1.1x）。CPU の 12-expert sparse は同等（±数%） |
+| LoRA-MoE | Python の expert ループを廃止。学習は `[E, cap, D]` padded bmm、eval は padded＋溢れだけ expert ループ（少数トークンは assignment gather） | eval N512 7.96→4.01ms（**1.98x**）/ 学習 fwd+bwd 23.8→10.5ms（**2.1〜2.6x**）/ op 数 819→136・2446→198 |
+| MoE 負荷統計・bias | `bincount` の CPU 転送を廃止しデバイス上で集計。`KouunLLM.update_router_bias` は全層の負荷を 1 本の `[L, E]` にまとめ all_reduce を **1 回**に（旧: 層ごと） | 学習ループのホスト読み出し（同期の代理）は 13〜15 回/step → **1 回/step**（grad_norm と loss 有限性の確認のみ）。MoE fwd+bwd のホスト読み出しは GPU パスで 0 |
+| 同期削減・演算統合 | `compute_kouun_loss_tensors` / `linear_ce_tensor` / `z_loss_term` はデバイステンソルのみ返す（ログ出力 step でだけ `.item()`）。`TrainingLogger` は row にテンソルを溜め flush 時に数値化。AdamW は `foreach=True`（CUDA は fused）、`clip_grad_norm_(foreach=True)`。Muon の Newton–Schulz は `addmm`/`baddbmm` 化＋3D バッチ対応 | AdamW step 63.9 vs 68.7ms（CPU, foreach）。RMSNorm/SwiGLU 周辺の中間テンソル削減 |
+| DDP（T4×2） | batched padded MoE は未使用 expert も 0 勾配テンソルを受け取るので `find_unused_parameters=False` が安全。`--ddp-find-unused auto\|on\|off`（既定 auto: softmax router の sparse/capacity/lora で off）、`--ddp-static-graph auto\|on\|off`（既定 auto: 条件を満たせば on）、`gradient_as_bucket_view=True`、`--ddp-bucket-cap-mb 25` | CPU 2 プロセス gloo テストで `find_unused=False + static_graph=True` がクラッシュなし・単一プロセス平均勾配参照と更新後重み一致（max|Δ|<1e-5） |
+| Mamba-2 SSD | `ssd_chunked` に `return_state=True` を追加し cached prefill の cum/decay/状態再計算を廃止。C·B はグループ単位で 1 回計算（G=1 で旧の H 倍計算を削減）、マスクはキャッシュ、broadcast matmul の巨大コピーを回避、`ngroups>1` の reshape も修正 | cached prefill T256: 18.6→16.0ms（**1.15〜1.35x**）/ eval 1.0〜1.2x / 数値は逐次参照と max|Δ|≤1e-4 |
+| Attention（GQA+RoPE+QK-Norm+sink） | RoPE の cos/sin を (device, dtype) ごとに表キャッシュ（毎 forward 再計算ゼロ）。SDPA 入力は contiguous 化し、autocast の FP16/BF16 はそのまま渡す（FP32 への往復コピー廃止、GPU の flash/mem-efficient 向け）。`enable_gqa=True` 対応時は GQA の K/V を repeat_interleave しない。sink マスクは FP32 CPU で従来と同一値 | cached step 0.56→0.52ms（1.08x）。CPU eval は同等、GPU はカーネル dtype / K・V コピー削減が本体（CUDA 実測は未計測） |
+| LM head / 生成 | top_k サンプリングは top_k 個の logits だけで softmax/top_p（語彙全体 V の CPU 転送・ソート廃止）。greedy は top_k 先頭を直接返す。`repetition_penalty=1.0` のとき seen_ids を作らない。投機デコードの `KouunCache.snapshot()` は参照コピー O(1)（旧: KV/SSM 状態を毎 draft で clone） | generate_cached 16 tokens: 98→104 tok/s（1.05〜1.10x, CPU は lm_head 重み 33MB/token の読み出し律速）。decode のホスト読み出しは GPU パスで item 1/token のみ（旧: 層ごと tolist + `.to("cpu")`） |
+| Adaptive head | `mean_nll` の `.item()`/`nonzero`/クラスタ別 Python ループを廃止し、tail 重み gather＋小ブロック bmm に。decode `forward` のループ内 arange 再生成なども整理 | 数値は愚直参照と一致（max|Δ|<1e-4）、ホスト同期ゼロ |
+
+- ベンチ再現: `python scripts/bench_v3.py`（モジュール別 ms / generate tok/s / 学習 step / aten op 数 / ホスト読み出し回数）、`python3 -m unittest discover -s tests -t .`（90 テスト: 既存 70 + v3 パック 20、DDP gloo 2 プロセス検証を含む）
+- 注意: ホスト読み出し回数は CPU 計測では実同期ではありません（GPU では同期になります）。CPU の小さな演算はこの共有環境で ±10〜20% ぶれるため、上表は同一プロセス内で旧/新を交互計測した paired 値の代表を載せています。
+
+
 ## 4. 構成
 
 ```
@@ -528,8 +548,9 @@ Goun-AI/
 │   ├── kaggle_train_tpu.sh # Kaggle TPU (torch_xla) 学習 (--backend tpu --moe-mode capacity, --dry-run 対応)
 │   ├── bench_optimizations.py # 最適化ベンチ (cached vs full 生成 / MoE sparse vs capacity)
 │   ├── bench_v2.py         # v2/v3 ベンチ (Muon vs AdamW / logits_to_keep / vocab / LoRA-MoE / 4bit / 投機 / 各モジュール)
+│   ├── bench_v3.py         # v3 ボトルネック解体ベンチ (モジュール別 ms / 生成 tok/s / 学習 step / aten op 数 / ホスト読み出し回数)
 │   ├── quantize_4bit.py    # グループ単位 INT4 PTQ (pure PyTorch)
-├── tests/                  # ユニットテスト (python3 -m unittest discover -s tests -v)
+├── tests/                  # ユニットテスト (python3 -m unittest discover -s tests -v; test_v3_perf_pack.py を含む)
 └── ...
 │   └── run_mac_demo.sh     # Mac 即起動 (ローカル完成品 → Release 取得 → ミニ demo フォールバック)
 ├── requirements.txt
@@ -579,3 +600,7 @@ Goun-AI/
 - **`safetensors` が無い** → 自動で `pytorch_model.bin` に保存・読込します（`pip install safetensors` 推奨）。
 - **`prepare_corpus.py` で 1 ソースがエラーになる / 取得が遅い** → そのソースだけ `manifest.json` に `error` / `partial_error` として記録し、残りは続行します。`--retries 3` で読込再試行を増やす、`--sources` でそのソースを外して再実行する、のどちらかで続けられます（Kanji ではなく `wiki_ja` などのソース名を確認）。
 - **`chat.py` で `�` や同じ文の繰り返しが出る** → `--repetition-penalty 1.15`（既定）・`--top-k 40`（既定）・`--temperature 0.6`（既定）が効いているか起動バナーを確認。demo の `vocab=600` では限界があるので、語彙 16384〜65536 で再学習（2-2 節）してください。
+- **DDP で `find_unused_parameters=False` にしたい** → 既定 `--ddp-find-unused auto` が softmax router の sparse/capacity/lora で自動的に off（batched padded MoE は全 expert に 0 勾配が返る）にします。ReMoE（`--moe-router relu`）や `--compute-controller` では従来どおり on に戻ります。`--ddp-static-graph auto` は find_unused=False かつ `--checkpoint` なして on。
+- **LoRA-MoE 学習時の capacity ドロップ** → v3 から `LoRAMoE` も学習時は capacity factor（既定 1.25）で expert ごとに上位 capacity 件だけを処理します（sparse expert と同じ容量意味論。aux-loss-free bias の負荷分散で通常はほぼドロップしません）。
+
+**CPU 実測（`python scripts/bench_v3.py`、0.05B / vocab 16384 / 4 threads）**: 詳細は 3-f 節。LoRA-MoE eval 1.98x・学習 fwd+bwd 2.1〜2.6x、Mamba-2 cached prefill 1.15〜1.35x、generate_cached 16 tokens 105〜109 tok/s（1.05〜1.10x）、MoE の aten op 数は GPU パスで学習 744→327 / eval 230→72、学習ループのホスト読み出しは 13〜15→1 回/step。

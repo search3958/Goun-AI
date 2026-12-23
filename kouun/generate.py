@@ -102,14 +102,16 @@ def _decode_clean(tok: Tokenizer, ids: List[int]) -> Tuple[str, List[int], int]:
     return text, trimmed, dropped
 
 
-def _select_next_token(step_logits: torch.Tensor, seen_ids: torch.Tensor, rep_pen: float,
+def _select_next_token(step_logits: torch.Tensor, seen_ids: Optional[torch.Tensor], rep_pen: float,
                        allowed_mask: Optional[torch.Tensor], top_k: int, temperature: float,
                        top_p: float, gen: Optional[torch.Generator]) -> int:
     """1 ステップ分の logit 補正 (repetition_penalty / allowed_mask / top_k) とサンプリング。
 
     generate() と generate_cached() で完全に共有する (両経路のサンプリング挙動を一致させる)。
+    v3: top_k > 0 のときは top_k 個の logits だけで softmax / top_p / multinomial を行う
+        (語彙全体 V の CPU 転送・ソートを廃止)。greedy は top_k の先頭をそのまま返す。
     """
-    if rep_pen != 1.0:
+    if rep_pen != 1.0 and seen_ids is not None:
         uniq = torch.unique(seen_ids)
         selected = step_logits.index_select(0, uniq)
         selected = torch.where(selected > 0, selected / rep_pen, selected * rep_pen)
@@ -117,22 +119,34 @@ def _select_next_token(step_logits: torch.Tensor, seen_ids: torch.Tensor, rep_pe
         step_logits.index_copy_(0, uniq, selected)
     if allowed_mask is not None:
         step_logits = step_logits.masked_fill(~allowed_mask, float("-inf"))
-    if top_k > 0 and top_k < step_logits.numel():
-        kth = torch.topk(step_logits, top_k).values[-1]
-        step_logits = step_logits.masked_fill(step_logits < kth, float("-inf"))
-    if temperature is None or temperature <= 0:
+    greedy = temperature is None or temperature <= 0
+    n = step_logits.numel()
+    base_idx: Optional[torch.Tensor] = None
+    logits_k = step_logits
+    if 0 < top_k < n:
+        vals, idx = torch.topk(step_logits, top_k)
+        if greedy:
+            return int(idx[0].item())
+        logits_k = vals
+        base_idx = idx
+    if greedy:
         return int(torch.argmax(step_logits).item())
-    probs = torch.softmax(step_logits / float(temperature), dim=-1)
+    probs = torch.softmax(logits_k / float(temperature), dim=-1)
     if top_p is not None and 0.0 < top_p < 1.0:
-        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        sorted_probs, order = torch.sort(probs, descending=True)
         cum = torch.cumsum(sorted_probs, dim=-1)
         keep = (cum - sorted_probs) < float(top_p)
         keep[0] = True
         sorted_probs = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
         sorted_probs = sorted_probs / sorted_probs.sum()
         choice = torch.multinomial(sorted_probs.cpu(), num_samples=1, generator=gen).item()
-        return int(sorted_idx.cpu()[choice].item())
-    return int(torch.multinomial(probs.cpu(), num_samples=1, generator=gen).item())
+        picked = int(order.cpu()[choice].item())
+    else:
+        choice = torch.multinomial(probs.cpu(), num_samples=1, generator=gen).item()
+        picked = int(choice)
+    if base_idx is not None:
+        return int(base_idx[picked].item())
+    return picked
 
 
 @torch.no_grad()
@@ -274,7 +288,8 @@ def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int =
             logits = model.forward_with_cache(step_in, cache, logits_to_keep=1)
             pending_id = None
         step_logits = logits[0, -1].float()
-        seen_ids = torch.tensor(ids + out_ids, dtype=torch.long, device=device)
+        # repetition_penalty=1.0 のときは seen_ids を作らない (毎 token の O(T) コピーを廃止)
+        seen_ids = torch.tensor(ids + out_ids, dtype=torch.long, device=device) if rep_pen != 1.0 else None
         next_id = _select_next_token(step_logits, seen_ids, rep_pen, allowed_mask, top_k,
                                      temperature, top_p, gen)
         if next_id == eos_id:
@@ -392,7 +407,7 @@ def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: 
             if max_len is not None and len(ids) + len(out_ids) >= max_len:
                 stop_reason = "max_seq_len"
                 break
-            seen_ids = torch.tensor(ids + out_ids, dtype=torch.long, device=device)
+            seen_ids = torch.tensor(ids + out_ids, dtype=torch.long, device=device) if rep_pen != 1.0 else None
             p1 = _select_next_token(cur_logits, seen_ids, rep_pen, allowed_mask, top_k,
                                     temperature, top_p, gen)
             if p1 == eos_id:
@@ -416,7 +431,8 @@ def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: 
             mtp_hidden = model.mtp(h_cur, next_emb)
             mtp_forwards += 1
             draft_logits = model._project(mtp_hidden)[0, -1].float()
-            seen_after_p1 = torch.tensor(ids + out_ids, dtype=torch.long, device=device)
+            seen_after_p1 = (torch.tensor(ids + out_ids, dtype=torch.long, device=device)
+                             if rep_pen != 1.0 else None)
             p2 = _select_next_token(draft_logits, seen_after_p1, rep_pen, allowed_mask, top_k,
                                     temperature, top_p, gen)
             snap = cache.snapshot()

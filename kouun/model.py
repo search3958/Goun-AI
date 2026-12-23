@@ -11,6 +11,7 @@ import math
 from typing import Dict, List, Optional, Set
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
@@ -61,21 +62,18 @@ class KouunCache:
 
     # ---- 投機デコード用のスナップショット / 復元 (キャッシュ状態を丸ごとコピー) ----
     def snapshot(self):
+        # v3: キャッシュは更新時に再代入で差し替えるだけで in-place 変更しないため、
+        # クローン不要の参照スナップショット (O(1)) でよい。titans の S も同様に新テンソル。
         snaps = []
         for lc in self.layers:
             c = lc.cache
             if lc.layer_type == "attn":
-                core = (None if c.k is None else c.k.detach().clone(),
-                        None if c.v is None else c.v.detach().clone())
+                core = (c.k, c.v)
             else:
-                core = (None if c.conv_state is None else c.conv_state.detach().clone(),
-                        None if c.ssm_state is None else c.ssm_state.detach().clone())
-            ts = None
-            if lc.titans_state is not None and lc.titans_state.get("S") is not None:
-                ts = {"S": lc.titans_state["S"].detach().clone()}
+                core = (c.conv_state, c.ssm_state)
+            ts = lc.titans_state
             snaps.append((core[0], core[1], ts))
-        tail = None if self.token_tail is None else self.token_tail.detach().clone()
-        return (self.seen, snaps, tail)
+        return (self.seen, snaps, self.token_tail)
 
     def restore(self, snapshot) -> None:
         seen, snaps, tail = snapshot
@@ -379,12 +377,41 @@ class KouunLLM(nn.Module):
         return [m for m in self.modules() if isinstance(m, (DeepSeekMoE, LoRAMoE))]
 
     def update_router_bias(self, update_rate: Optional[float] = None, sync_dist: bool = False) -> int:
-        """全層 MoE の aux-loss-free bias を更新 (backward 後に呼ぶ)。"""
-        n = 0
+        """全層 MoE の aux-loss-free bias を更新 (backward 後に呼ぶ)。
+
+        v3: 全層の負荷統計を 1 本の [n_layers, E] にまとめ、分散学習時も all_reduce を
+        1 回だけで済ませる (旧: 層ごとに all_reduce = n_layers 回の通信)。
+        """
+        pending = []
         for m in self.moe_modules():
-            if m.update_router_bias(update_rate, sync_dist=sync_dist) is not None:
-                n += 1
-        return n
+            if m.last_topk_idx is None and m.last_load_counts is None:
+                continue
+            if m.last_load_counts is not None:
+                counts = m.last_load_counts
+            else:
+                counts = m.router._counts_from_topk(m.last_topk_idx)
+            pending.append((m, counts.to(dtype=torch.float32)))
+        if not pending:
+            return 0
+        do_sync = sync_dist and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        if do_sync:
+            if len({c.numel() for _, c in pending}) == 1:
+                stacked = torch.stack([c for _, c in pending])
+                dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
+                vecs = list(stacked.unbind(0))
+            else:
+                vecs = []
+                for _, c in pending:
+                    cc = c.clone()
+                    dist.all_reduce(cc, op=dist.ReduceOp.SUM)
+                    vecs.append(cc)
+        else:
+            vecs = [c for _, c in pending]
+        for (m, _), c in zip(pending, vecs):
+            m.last_synced_load_counts = c.detach()
+            m.router.update_bias_from_counts(c, update_rate)
+            m.last_topk_idx = None
+        return len(pending)
 
 
 # 旧名の別名 (notebook / 既存コードとの互換)

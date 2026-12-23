@@ -16,21 +16,37 @@ import torch.nn as nn
 
 
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
-    """G [m, n] の極分解 U V^T（直交化）を Newton-Schulz 反復で近似する。"""
-    assert G.ndim == 2, "Newton-Schulz は 2D 行列用です"
-    a, b, c = 3.4445, -4.7750, 2.0315
-    X = G.bfloat16() if G.is_cuda else G.float()
-    transposed = False
-    if X.size(0) > X.size(1):
-        X = X.T
-        transposed = True
-    X = X / (X.norm() + eps)
-    for _ in range(int(steps)):
-        A = X @ X.T
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
+    """G [m, n] (またはバッチ [..., m, n]) の極分解 U V^T（直交化）を Newton-Schulz 反復で近似する。
+
+    v3: 先頭次元をバッチとしてまとめて反復する (bmm / baddbmm)。
+        2D 入力は従来と完全に同じ計算で、3D 以上のパラメータは行列ごとに直交化する。
+        a*X + B@X は addmm / baddbmm で 1 回のカーネルにまとめ、中間テンソルの生成を減らす。
+    """
+    if G.ndim < 2:
+        raise AssertionError("Newton-Schulz は 2D 以上の行列用です")
+    work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
+    X = G.to(work_dtype)
+    transposed = X.size(-2) > X.size(-1)
     if transposed:
-        X = X.T
+        X = X.transpose(-1, -2).contiguous()
+    if X.ndim == 2:
+        X = X / (X.norm() + eps)
+    else:
+        norms = X.flatten(-2).norm(dim=-1)
+        X = X / (norms.unsqueeze(-1).unsqueeze(-1) + eps)
+    a, b, c = 3.4445, -4.7750, 2.0315
+    if X.ndim == 2:
+        for _ in range(int(steps)):
+            A = X @ X.T
+            B = torch.addmm(A * b, A, A, alpha=c)
+            X = torch.addmm(X * a, B, X, alpha=1.0)
+    else:
+        for _ in range(int(steps)):
+            A = torch.bmm(X, X.transpose(-1, -2))
+            B = torch.baddbmm(A * b, A, A, alpha=c)
+            X = torch.baddbmm(X * a, B, X, alpha=1.0)
+    if transposed:
+        X = X.transpose(-1, -2)
     return X
 
 
@@ -93,7 +109,11 @@ class MuonAdamW(torch.optim.Optimizer):
                 except (TypeError, RuntimeError, ValueError):
                     self._adamw = torch.optim.AdamW(adam_groups, lr=lr, betas=tuple(betas), eps=eps)
             else:
-                self._adamw = torch.optim.AdamW(adam_groups, lr=lr, betas=tuple(betas), eps=eps)
+                # foreach=True: 1 パラメータずつ step_t.item() を呼ぶ単体実装 (1 step に数百回の同期) を避ける
+                try:
+                    self._adamw = torch.optim.AdamW(adam_groups, lr=lr, betas=tuple(betas), eps=eps, foreach=True)
+                except (TypeError, RuntimeError, ValueError):
+                    self._adamw = torch.optim.AdamW(adam_groups, lr=lr, betas=tuple(betas), eps=eps)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -124,8 +144,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 buf.mul_(mu).add_(g)
                 upd = g.add(buf, alpha=mu) if nesterov else buf
                 X = zeropower_via_newtonschulz5(upd.float(), steps=ns_steps)
-                # 行列の縦横比に応じたスケール（fan-out / fan-in）
-                scale = math.sqrt(max(1.0, float(p.size(0)) / float(p.size(1))))
+                # 行列の縦横比に応じたスケール（fan-out / fan-in。バッチ付き 3D は末尾 2 次元）
+                scale = math.sqrt(max(1.0, float(p.size(-2)) / float(p.size(-1))))
                 if wd != 0.0:
                     p.mul_(1.0 - lr * wd)
                 p.add_(X.to(p.dtype), alpha=-lr * scale)
