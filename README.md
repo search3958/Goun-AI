@@ -12,6 +12,35 @@ Mamba-2 (SSD) + GQA Attention (RoPE / QK-Norm / attention sink) + DeepSeekMoE + 
 
 ## 1. Mac での最短手順（コピペ用）
 
+### 一発起動（`./start.sh`）— セットアップ〜本格学習〜対話 CLI まで 1 コマンド
+
+```bash
+git pull && chmod +x start.sh && ./start.sh
+```
+
+`./start.sh` は下の 5 ステップを順に自動実行し、学習が終わったらそのまま対話 CLI（`scripts/chat.py`）を開きます。
+
+1. **環境セットアップ** — `.venv/` が無ければ `./scripts/setup_mac.sh` を実行 → `.venv` を有効化 → MPS 検出を表示
+2. **学習データ準備** — `data/corpus/manifest.json` が無ければ `prepare_corpus.py --profile starter`（約150MB・8ソース）で取得。`~/Downloads/xuexi-data-1`（または `./xuexi-data-1`・`./data/xuexi-data-1`）があり `data/xuexi_clean.jsonl` が無ければ `clean_xuexi.py` で掃除して学習データに追加（無ければスキップして正常続行）
+3. **トークナイザ学習** — `outputs/kouun-0.05b/tokenizer.json` が無ければ `train_tokenizer.py --vocab-size 32768`
+4. **本格学習** — `train.py ... --preset 0.05b --vocab-size auto --steps 1000 --seq-len 256 --micro-batch 4 --save-every 200`（Mac の 8〜16GB メモリ向け既定値）
+   - 完了済み（`status=completed`）ならスキップして対話 CLI へ / 途中チェックポイントだけなら `--resume` で残りの step 数を再開 / `--retrain` で最初から / `--chat-only` で即チャット
+5. **対話 CLI** — `exec python scripts/chat.py --bundle outputs/kouun-0.05b`
+
+よく使うオプション:
+
+```bash
+./start.sh --profile standard --steps 2000   # データ多め (~750MB)・学習長め
+./start.sh --chat-only                       # 学習済みモデルで対話だけ開く
+./start.sh --retrain                         # 学習を最初からやり直す
+./start.sh --dry-run                         # 実行予定のコマンドを確認するだけ（何も変更しない）
+./start.sh --help                            # 全オプション・環境変数の一覧
+```
+
+環境変数でも指定可（コマンドライン引数が優先）: `PROFILE`, `PRESET`（既定 `0.05b`）, `STEPS`, `VOCAB_SIZE`, `SEQ_LEN`, `MICRO_BATCH`, `SAVE_EVERY`, `OUT_DIR`（既定 `outputs/kouun-<preset>`）。
+
+### 手動で 1 ステップずつ実行する場合
+
 ```bash
 git clone https://github.com/search3958/Goun-AI.git
 cd Goun-AI
@@ -325,6 +354,7 @@ DDP のポイント:
 
 ```
 Goun-AI/
+├── start.sh                # Mac 一発起動 (setup → データ → トークナイザ → 本格学習 → 対話 CLI)
 ├── kouun/                  # Python パッケージ
 │   ├── __init__.py
 │   ├── config.py           # KouunConfig と 0.05b〜7b のプリセット
