@@ -7,7 +7,7 @@
 #
 #     Step 1  環境セットアップ (.venv が無ければ setup_mac.sh → 有効化 → MPS 確認)
 #     Step 2  学習データ準備     (多ソースコーパス starter ~150MB / xuexi-data-1 があれば掃除して追加)
-#     Step 3  トークナイザ学習   (Byte-level BPE, vocab 上限 32768)
+#     Step 3  トークナイザ学習   (Byte-level BPE, vocab 上限 16384)
 #     Step 4  本格学習           (preset 0.05b / steps 1000 / seq_len 256 / micro_batch 4)
 #     Step 5  対話 CLI           (python scripts/chat.py --bundle outputs/kouun-0.05b)
 #
@@ -25,7 +25,7 @@ cd "$SCRIPT_DIR"
 PROFILE="${PROFILE:-starter}"
 PRESET="${PRESET:-0.05b}"
 STEPS="${STEPS:-1000}"
-VOCAB_SIZE="${VOCAB_SIZE:-32768}"
+VOCAB_SIZE="${VOCAB_SIZE:-16384}"
 SEQ_LEN="${SEQ_LEN:-256}"
 MICRO_BATCH="${MICRO_BATCH:-4}"
 SAVE_EVERY="${SAVE_EVERY:-200}"
@@ -57,7 +57,7 @@ usage() {
                              ~/Downloads/xuexi-data-1 (または ./xuexi-data-1, ./data/xuexi-data-1) があり
                              data/xuexi_clean.jsonl が無ければ clean_xuexi.py で掃除して学習データに追加
                              (xuexi-data-1 が無ければスキップしてそのまま続行)
-  Step 3  トークナイザ学習   outputs/kouun-<preset>/tokenizer.json が無ければ学習 (既定 vocab 上限 32768)
+  Step 3  トークナイザ学習   outputs/kouun-<preset>/tokenizer.json が無ければ学習 (既定 vocab 上限 16384)
   Step 4  本格学習           scripts/train.py (既定 preset=0.05b, steps=1000, seq_len=256, micro_batch=4, save_every=200)
                              ・完了済み        → 学習をスキップして対話 CLI へ
                              ・途中チェックポイントだけ → --resume で残りの step 数だけ再開
@@ -68,7 +68,7 @@ usage() {
   --profile <名前>    多ソースコーパスの量: starter (既定, ~150MB) | standard (~750MB) | large (~2.2GB)
   --preset <名前>     モデル規模プリセット (既定: 0.05b)
   --steps <N>         学習 step 数の目標 (既定: 1000)。途中再開時は残りの step 数を自動計算して渡す
-  --vocab-size <N>    トークナイザの語彙サイズ上限 (既定: 32768)
+  --vocab-size <N>    トークナイザの語彙サイズ上限 (既定: 16384)
   --seq-len <N>       系列長 (既定: 256)
   --micro-batch <N>   1 回の forward のバッチ (既定: 4)
   --save-every <N>    N step ごとにチェックポイント保存 (既定: 200)
@@ -79,7 +79,7 @@ usage() {
   -h, --help          このヘルプ
 
 環境変数 (同じ意味。コマンドライン引数が優先):
-  PROFILE=starter    PRESET=0.05b    STEPS=1000    VOCAB_SIZE=32768
+  PROFILE=starter    PRESET=0.05b    STEPS=1000    VOCAB_SIZE=16384
   SEQ_LEN=256        MICRO_BATCH=4   SAVE_EVERY=200
   OUT_DIR=outputs/kouun-<preset>
 
@@ -541,7 +541,7 @@ else
   elif [[ -n "$XUEXI_INPUT" ]]; then
     xdisp="${XUEXI_INPUT/#$HOME/~}"
     echo "[情報] $xdisp が見つかったので掃除して $XUEXI_CLEAN を作ります (clean_xuexi.py)"
-    run_cmd python scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN" --drop-apology
+    run_cmd python scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN" --drop-apology --drop-code-heavy
     XUEXI_READY=1
     if [[ $DRY_RUN -eq 0 && ! -f "$XUEXI_CLEAN" ]]; then
       echo "[エラー] $XUEXI_CLEAN が作られませんでした (clean_xuexi.py の出力を確認してください)" >&2
@@ -569,8 +569,8 @@ else
   echo "[情報] 学習データ (--data): $DATA_PARTS"
   MIX_ARGS=()
   if [[ $XUEXI_READY -eq 1 && $CORPUS_READY -eq 1 ]]; then
-    MIX_ARGS=(--mix "xuexi=0.12")
-    echo "[情報] --mix xuexi=0.12 (xuexi_clean.jsonl はコーパス全体の 12% 以下に間引き)"
+    MIX_ARGS=(--mix "xuexi=0.05")
+    echo "[情報] --mix xuexi=0.05 (xuexi_clean.jsonl はコーパス全体の 5% 以下に間引き)"
   fi
 
   # -------------------------------------------------------------------------
@@ -633,6 +633,8 @@ else
     --seq-len "$SEQ_LEN"
     --micro-batch "$MICRO_BATCH"
     --save-every "$SAVE_EVERY"
+    --lr-schedule wsd
+    --z-loss 1e-4
     ${MIX_ARGS[@]+"${MIX_ARGS[@]}"})
   if [[ "$STATE" == "resume" ]]; then
     TRAIN_ARGS+=(--resume "$OUT_DIR")

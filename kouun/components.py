@@ -476,6 +476,8 @@ class KouunMamba2(nn.Module):
       dt_bias/A_log/D (各 nheads, FP32) + gated RMSNorm (d_inner, FP32) + out_proj [d_inner, d_model]
     """
 
+    supports_cache = True
+
     def __init__(self, cfg: "KouunConfig"):
         super().__init__()
         self.cfg = cfg

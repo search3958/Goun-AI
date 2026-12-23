@@ -172,7 +172,7 @@ def generate(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
         if max_len is not None and x.shape[1] >= max_len:
             stop_reason = "max_seq_len"
             break
-        logits, _mtp = model(x)
+        logits, _mtp = model(x, logits_to_keep=1)
         step_logits = logits[0, -1].float()
         next_id = _select_next_token(step_logits, x[0], rep_pen, allowed_mask, top_k,
                                      temperature, top_p, gen)
@@ -271,7 +271,7 @@ def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int =
                 step_in = prompt_tensor
             else:
                 step_in = torch.tensor([[pending_id]], dtype=torch.long, device=device)
-            logits = model.forward_with_cache(step_in, cache)
+            logits = model.forward_with_cache(step_in, cache, logits_to_keep=1)
             pending_id = None
         step_logits = logits[0, -1].float()
         seen_ids = torch.tensor(ids + out_ids, dtype=torch.long, device=device)
@@ -314,3 +314,180 @@ def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int =
         "matched_stop": matched_stop,
         "dropped_incomplete_tail": dropped_tail,
     }
+
+
+@torch.no_grad()
+def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
+                         temperature: float = 0.0, top_p: float = 0.9, top_k: int = 0,
+                         repetition_penalty: float = 1.0,
+                         stop_strings: Optional[Sequence[str]] = None,
+                         seed: Optional[int] = None,
+                         allowed_mask: Optional[torch.Tensor] = None,
+                         device: Optional[torch.device] = None,
+                         bos_id: int = BOS_ID, eos_id: int = EOS_ID,
+                         verify_greedy: bool = False) -> dict:
+    """MTP ヘッド（t+2 予測）による自己投機（speculative）デコード。
+
+    1 回の forward で候補 2 トークン（本体が選んだ p1 と、MTP が提案する p2）を進め、
+    本体の出力で p2 を検証する。受理されれば 1 forward で 2 トークン進む。
+    - greedy (temperature<=0) では ``generate_cached`` と**完全に同じトークン列**を返す。
+    - 棄却時はキャッシュをスナップショットに戻して p1 だけを fed し直す（Mamba 状態も復元）。
+    - temperature>0 / MTP なし / キャッシュ非対応のときは通常の ``generate_cached`` /
+      ``generate`` にフォールバックする。
+    """
+    from .model import KouunCache, supports_cached_decode
+
+    if not supports_cached_decode(model):
+        raise NotImplementedError("このモデルは cached decode に対応していません")
+    has_mtp = getattr(model, "mtp", None) is not None and hasattr(model, "_project")
+    if (temperature is not None and temperature > 0) or not has_mtp:
+        import time as _time
+        _f0 = _time.perf_counter()
+        res = generate_cached(model, tok, prompt, max_new_tokens=max_new_tokens,
+                              temperature=temperature, top_p=top_p, top_k=top_k,
+                              repetition_penalty=repetition_penalty, stop_strings=stop_strings,
+                              seed=seed, allowed_mask=allowed_mask, device=device,
+                              bos_id=bos_id, eos_id=eos_id)
+        _el = _time.perf_counter() - _f0
+        res.update({"spec_accepted": 0, "spec_rejected": 0, "accepted_tokens": 0,
+                    "backbone_forwards": res.get("generated_token_count", 0) + 1,
+                    "mtp_forwards": 0, "elapsed_s": _el,
+                    "effective_tok_per_s": (res.get("generated_token_count", 0) / _el) if _el > 0 else 0.0,
+                    "greedy_match": True if verify_greedy else None, "fallback": True})
+        return res
+
+    device = device or next(model.parameters()).device
+    import time as _time
+    _t0 = _time.perf_counter()
+    prompt_ids: List[int] = tok.encode(prompt, add_special_tokens=False).ids
+    ids = [bos_id] + prompt_ids
+    gen = torch.Generator(device="cpu").manual_seed(int(seed)) if seed is not None else None
+    out_ids: List[int] = []
+    stop_reason = "max_new_tokens"
+    max_len = getattr(getattr(model, "cfg", None), "max_seq_len", None)
+    rep_pen = float(repetition_penalty) if repetition_penalty is not None else 1.0
+    if rep_pen <= 0.0:
+        rep_pen = 1.0
+    top_k = int(top_k) if top_k is not None else 0
+    stops = _normalize_stop_strings(stop_strings)
+    matched_stop: Optional[str] = None
+    accepted = 0
+    rejected = 0
+    backbone_forwards = 0
+    mtp_forwards = 0
+
+    was_training = model.training
+    model.eval()
+    cache = KouunCache(model)
+    if max_len is not None and len(ids) >= max_len:
+        stop_reason = "max_seq_len"
+    else:
+        prompt_tensor = torch.tensor([ids], dtype=torch.long, device=device)
+        logits, hidden = model.forward_with_cache(prompt_tensor, cache, logits_to_keep=1,
+                                                  return_hidden=True)
+        backbone_forwards += 1
+        cur_logits = logits[0, -1].float()
+        h_cur = hidden[:, -1:]
+        while len(out_ids) < max_new_tokens:
+            if max_len is not None and len(ids) + len(out_ids) >= max_len:
+                stop_reason = "max_seq_len"
+                break
+            seen_ids = torch.tensor(ids + out_ids, dtype=torch.long, device=device)
+            p1 = _select_next_token(cur_logits, seen_ids, rep_pen, allowed_mask, top_k,
+                                    temperature, top_p, gen)
+            if p1 == eos_id:
+                stop_reason = "eos"
+                break
+            out_ids.append(p1)
+            if stops:
+                hit = _find_stop(tok.decode(out_ids, skip_special_tokens=False), stops)
+                if hit is not None:
+                    stop_reason = "stop_string"
+                    matched_stop = hit[1]
+                    break
+            if len(out_ids) >= max_new_tokens:
+                break
+            if max_len is not None and len(ids) + len(out_ids) >= max_len:
+                stop_reason = "max_seq_len"
+                break
+            # ---- MTP 下書き: h_t と emb(p1) → token_{t+2} の候補 p2 ----
+            p1_t = torch.tensor([[p1]], dtype=torch.long, device=device)
+            next_emb = model.embed_tokens(p1_t)
+            mtp_hidden = model.mtp(h_cur, next_emb)
+            mtp_forwards += 1
+            draft_logits = model._project(mtp_hidden)[0, -1].float()
+            seen_after_p1 = torch.tensor(ids + out_ids, dtype=torch.long, device=device)
+            p2 = _select_next_token(draft_logits, seen_after_p1, rep_pen, allowed_mask, top_k,
+                                    temperature, top_p, gen)
+            snap = cache.snapshot()
+            two = torch.tensor([[p1, p2]], dtype=torch.long, device=device)
+            out_logits, out_hidden = model.forward_with_cache(two, cache, logits_to_keep=None,
+                                                              return_hidden=True)
+            backbone_forwards += 1
+            p2_true = _select_next_token(out_logits[0, 0].float(), seen_after_p1, rep_pen,
+                                         allowed_mask, top_k, temperature, top_p, gen)
+            if p2_true == p2:
+                accepted += 1
+                if p2 == eos_id:
+                    stop_reason = "eos"
+                    break
+                out_ids.append(p2)
+                if stops:
+                    hit = _find_stop(tok.decode(out_ids, skip_special_tokens=False), stops)
+                    if hit is not None:
+                        stop_reason = "stop_string"
+                        matched_stop = hit[1]
+                        break
+                cur_logits = out_logits[0, 1].float()
+                h_cur = out_hidden[:, 1:2]
+            else:
+                rejected += 1
+                cache.restore(snap)
+                logits1, h1 = model.forward_with_cache(
+                    torch.tensor([[p1]], dtype=torch.long, device=device), cache,
+                    logits_to_keep=1, return_hidden=True)
+                backbone_forwards += 1
+                cur_logits = logits1[0, -1].float()
+                h_cur = h1[:, -1:]
+    if was_training:
+        model.train()
+    elapsed_s = _time.perf_counter() - _t0
+
+    text = tok.decode(out_ids, skip_special_tokens=False)
+    if stops:
+        hit = _find_stop(text, stops)
+        if hit is not None:
+            text, matched_stop = hit
+            stop_reason = "stop_string"
+            out_ids = tok.encode(text, add_special_tokens=False).ids
+    text, out_ids, dropped_tail = _decode_clean(tok, out_ids)
+    if stops:
+        hit = _find_stop(text, stops)
+        if hit is not None:
+            text = hit[0]
+            matched_stop = hit[1]
+    result = {
+        "generated_ids": out_ids,
+        "generated_text": text,
+        "generated_token_count": len(out_ids),
+        "prompt_token_count": len(prompt_ids),
+        "stop_reason": stop_reason,
+        "matched_stop": matched_stop,
+        "dropped_incomplete_tail": dropped_tail,
+        "spec_accepted": accepted,
+        "spec_rejected": rejected,
+        "accepted_tokens": accepted,
+        "backbone_forwards": backbone_forwards,
+        "mtp_forwards": mtp_forwards,
+        "elapsed_s": elapsed_s,
+        "effective_tok_per_s": (len(out_ids) / elapsed_s) if elapsed_s > 0 else 0.0,
+        "greedy_match": None,
+    }
+    if verify_greedy:
+        ref = generate_cached(model, tok, prompt, max_new_tokens=max_new_tokens,
+                              temperature=temperature, top_p=top_p, top_k=top_k,
+                              repetition_penalty=repetition_penalty, stop_strings=stop_strings,
+                              seed=seed, allowed_mask=allowed_mask, device=device,
+                              bos_id=bos_id, eos_id=eos_id)
+        result["greedy_match"] = (ref["generated_ids"] == out_ids)
+    return result

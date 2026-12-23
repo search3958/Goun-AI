@@ -25,13 +25,18 @@ from .components import (
     SwiGLU,
 )
 from .config import KouunConfig
-from .moe import DeepSeekMoE, MoERouter
+from .engram import EngramLite
+from .head import AdaptiveLMHead
+from .mhc import MHC2
+from .moe import DeepSeekMoE, LoRAMoE, MoERouter
+from .ssm_variants import KouunKDA, KouunMamba3SISO
+from .titans import TitansLite
 
 
 class KouunLayerCache:
     """1 層分のデコードキャッシュ入れ物。"""
 
-    __slots__ = ("layer_type", "cache")
+    __slots__ = ("layer_type", "cache", "titans_state")
 
     def __init__(self, layer_type: str):
         self.layer_type = layer_type
@@ -39,6 +44,7 @@ class KouunLayerCache:
             self.cache = AttentionCache()
         else:
             self.cache = Mamba2Cache()
+        self.titans_state = None
 
 
 class KouunCache:
@@ -51,6 +57,37 @@ class KouunCache:
     def __init__(self, model: "KouunLLM"):
         self.layers = [KouunLayerCache(layer.layer_type) for layer in model.layers]
         self.seen = 0
+        self.token_tail: Optional[torch.Tensor] = None   # Engram の n-gram 文脈用の直近トークン
+
+    # ---- 投機デコード用のスナップショット / 復元 (キャッシュ状態を丸ごとコピー) ----
+    def snapshot(self):
+        snaps = []
+        for lc in self.layers:
+            c = lc.cache
+            if lc.layer_type == "attn":
+                core = (None if c.k is None else c.k.detach().clone(),
+                        None if c.v is None else c.v.detach().clone())
+            else:
+                core = (None if c.conv_state is None else c.conv_state.detach().clone(),
+                        None if c.ssm_state is None else c.ssm_state.detach().clone())
+            ts = None
+            if lc.titans_state is not None and lc.titans_state.get("S") is not None:
+                ts = {"S": lc.titans_state["S"].detach().clone()}
+            snaps.append((core[0], core[1], ts))
+        tail = None if self.token_tail is None else self.token_tail.detach().clone()
+        return (self.seen, snaps, tail)
+
+    def restore(self, snapshot) -> None:
+        seen, snaps, tail = snapshot
+        self.seen = seen
+        self.token_tail = tail
+        for lc, (a, b, ts) in zip(self.layers, snaps):
+            c = lc.cache
+            if lc.layer_type == "attn":
+                c.k, c.v = a, b
+            else:
+                c.conv_state, c.ssm_state = a, b
+            lc.titans_state = ts
 
 
 def supports_cached_decode(model) -> bool:
@@ -62,6 +99,8 @@ def supports_cached_decode(model) -> bool:
         for layer in base.layers:
             if layer.layer_type == "ssm":
                 if getattr(layer.mixer, "impl", None) != "torch":
+                    return False
+                if not getattr(layer.mixer, "supports_cache", True):
                     return False
             elif layer.layer_type == "attn":
                 if not hasattr(layer.mixer, "forward_with_cache"):
@@ -82,27 +121,66 @@ class KouunBlock(nn.Module):
         self.layer_type = cfg.layer_types[layer_idx]     # "ssm" or "attn"
         self.norm1 = RMSNorm(cfg.d_model, cfg.eps)
         if self.layer_type == "ssm":
-            self.mixer = KouunMamba2(cfg)
+            ssm_mode = getattr(cfg, "ssm_mode", "mamba2")
+            if ssm_mode == "mamba3":
+                self.mixer = KouunMamba3SISO(cfg)
+            elif ssm_mode == "kda":
+                self.mixer = KouunKDA(cfg)
+            else:
+                self.mixer = KouunMamba2(cfg)
         elif self.layer_type == "attn":
             self.mixer = KouunAttention(cfg)
         else:
             raise ValueError(f"unknown layer type: {self.layer_type}")
         self.norm2 = RMSNorm(cfg.d_model, cfg.eps)
-        self.moe = DeepSeekMoE(cfg)
+        if cfg.moe_mode == "lora":
+            self.moe = LoRAMoE(cfg)
+        else:
+            self.moe = DeepSeekMoE(cfg)
+        self.mhc = MHC2() if getattr(cfg, "residual_mode", "std") == "mhc2" else None
+        self.titans = TitansLite(cfg) if getattr(cfg, "use_titans_lite", False) else None
+        self.norm_titans = RMSNorm(cfg.d_model, cfg.eps) if self.titans is not None else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.mixer(self.norm1(x))
-        x = x + self.moe(self.norm2(x))
+        if self.mhc is not None:
+            s0, s1 = x, x
+            h_in = self.mhc.read(s0, s1)
+            s0, s1 = self.mhc.write(s0, s1, self.mixer(self.norm1(h_in)))
+            h_in = self.mhc.read(s0, s1)
+            s0, s1 = self.mhc.write(s0, s1, self.moe(self.norm2(h_in)))
+            x = self.mhc.combine(s0, s1)
+        else:
+            x = x + self.mixer(self.norm1(x))
+            x = x + self.moe(self.norm2(x))
+        if self.titans is not None:
+            y, _ = self.titans(self.norm_titans(x))
+            x = x + y
         return x
 
     def forward_with_cache(self, x: torch.Tensor, layer_cache: "KouunLayerCache",
                            past_len: int) -> torch.Tensor:
         """状態キャッシュ付き forward (推論専用)。"""
-        if self.layer_type == "attn":
-            x = x + self.mixer.forward_with_cache(self.norm1(x), layer_cache.cache, past_len)
+        if self.mhc is not None:
+            s0, s1 = x, x
+            h_in = self.mhc.read(s0, s1)
+            if self.layer_type == "attn":
+                y = self.mixer.forward_with_cache(self.norm1(h_in), layer_cache.cache, past_len)
+            else:
+                y = self.mixer.forward_with_cache(self.norm1(h_in), layer_cache.cache)
+            s0, s1 = self.mhc.write(s0, s1, y)
+            h_in = self.mhc.read(s0, s1)
+            s0, s1 = self.mhc.write(s0, s1, self.moe(self.norm2(h_in)))
+            x = self.mhc.combine(s0, s1)
         else:
-            x = x + self.mixer.forward_with_cache(self.norm1(x), layer_cache.cache)
-        x = x + self.moe(self.norm2(x))
+            if self.layer_type == "attn":
+                x = x + self.mixer.forward_with_cache(self.norm1(x), layer_cache.cache, past_len)
+            else:
+                x = x + self.mixer.forward_with_cache(self.norm1(x), layer_cache.cache)
+            x = x + self.moe(self.norm2(x))
+        if self.titans is not None:
+            y, st = self.titans(self.norm_titans(x), state=layer_cache.titans_state)
+            layer_cache.titans_state = st
+            x = x + y
         return x
 
     def extra_repr(self) -> str:
@@ -159,8 +237,15 @@ class KouunLLM(nn.Module):
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.layers = nn.ModuleList([KouunBlock(cfg, i) for i in range(cfg.n_layers)])
         self.norm = RMSNorm(cfg.d_model, cfg.eps)
-        self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        if cfg.head_mode == "adaptive":
+            self.lm_head = AdaptiveLMHead(cfg.vocab_size, cfg.d_model,
+                                          core_size=cfg.adaptive_core_size,
+                                          cluster_size=cfg.adaptive_cluster_size,
+                                          init_std=cfg.initializer_range)
+        else:
+            self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.mtp = MTPHead(cfg) if cfg.mtp_stages >= 1 else None
+        self.engram = EngramLite(cfg) if getattr(cfg, "use_engram", False) else None
 
         self.post_init()
         self.tie_weights()
@@ -169,8 +254,17 @@ class KouunLLM(nn.Module):
     def tie_weights(self) -> bool:
         if not self.cfg.tie_word_embeddings:
             return False
+        if not isinstance(self.lm_head, nn.Linear):
+            return False
         self.lm_head.weight = self.embed_tokens.weight
         return self.lm_head.weight is self.embed_tokens.weight
+
+    # ------------------------------------------------------------------ project
+    def _project(self, h: torch.Tensor) -> torch.Tensor:
+        """最終隠れ状態 → logits。full は tied linear、adaptive は 2 段ヘッド。"""
+        if isinstance(self.lm_head, nn.Linear):
+            return F.linear(h, self.lm_head.weight)
+        return self.lm_head(h)
 
     # ------------------------------------------------------------------ init
     @torch.no_grad()
@@ -179,6 +273,8 @@ class KouunLLM(nn.Module):
         for m in self.modules():
             if isinstance(m, (nn.Linear, nn.Embedding, MoERouter)):
                 nn.init.normal_(m.weight, mean=0.0, std=std)
+            elif isinstance(m, AdaptiveLMHead):
+                m.reset_parameters(std)
         # residual 出力射影は 1/sqrt(2*n_layers) で縮小初期化 (GPT-2 方式)
         depth_scale = 1.0 / math.sqrt(2 * max(1, self.cfg.n_layers))
         for name, p in self.named_parameters():
@@ -193,13 +289,14 @@ class KouunLLM(nn.Module):
                 m.e_score_correction_bias.data = m.e_score_correction_bias.data.float().zero_()
 
     # ---------------------------------------------------------------- forward
-    def forward(self, input_ids: torch.Tensor, grad_checkpoint: bool = False,
+    def _encode(self, input_ids: torch.Tensor, grad_checkpoint: bool = False,
                 checkpoint_layers: Optional[Set[int]] = None):
-        """input_ids: [B, T] long → (logits [B,T,V], mtp_logits [B,T,V] or None)"""
+        """入力 ID を本体に通して (tok_emb, 最終 RMSNorm 後の隠れ状態 h) を返す。"""
         if input_ids.dim() != 2:
             raise ValueError("input_ids must be [batch, seq]")
-        B, T = input_ids.shape
         tok_emb = self.embed_tokens(input_ids)         # [B,T,D]
+        if self.engram is not None:
+            tok_emb = self.engram(input_ids, tok_emb)
         x = tok_emb
         for i, layer in enumerate(self.layers):
             if grad_checkpoint and (checkpoint_layers is None or i in checkpoint_layers):
@@ -207,44 +304,79 @@ class KouunLLM(nn.Module):
             else:
                 x = layer(x)
         h = self.norm(x)                               # final RMSNorm (FP32)
-        lm_weight = self.lm_head.weight                # tied to embed_tokens.weight
-        logits = F.linear(h, lm_weight)
+        return tok_emb, h
 
+    def _mtp_hidden(self, h: torch.Tensor, tok_emb: torch.Tensor, grad_checkpoint: bool = False) -> torch.Tensor:
+        # MTP 入力: 位置 t の隠れ状態 h_t と Emb(token_{t+1})。最後の位置は次トークンが無いので最終トークンで埋める
+        next_emb = torch.cat([tok_emb[:, 1:], tok_emb[:, -1:]], dim=1)
+        if grad_checkpoint:
+            return checkpoint(self.mtp, h, next_emb, use_reentrant=False)
+        return self.mtp(h, next_emb)
+
+    def forward(self, input_ids: torch.Tensor, grad_checkpoint: bool = False,
+                checkpoint_layers: Optional[Set[int]] = None,
+                logits_to_keep: Optional[int] = None,
+                include_mtp: Optional[bool] = None,
+                output_hidden_states: bool = False):
+        """input_ids: [B, T] long。
+
+        - 既定 (logits_to_keep=None): (logits [B,T,V], mtp_logits [B,T,V] or None)
+        - ``logits_to_keep=1``: 最後の 1 トークンだけ lm_head 投影し、MTP も省略
+          （推論用。logits は [B, 1, V]、mtp_logits は None）
+        - ``output_hidden_states=True``: (h [B,T,D], mtp_h [B,T,D] or None) を返す
+          （chunked CE / adaptive head 学習用。lm_head の行列積を行わない）
+        """
+        B, T = input_ids.shape if input_ids.dim() == 2 else (0, 0)
+        tok_emb, h = self._encode(input_ids, grad_checkpoint, checkpoint_layers)
+        if output_hidden_states:
+            mtp_h = self._mtp_hidden(h, tok_emb, grad_checkpoint) if self.mtp is not None else None
+            return h, mtp_h
+        if include_mtp is None:
+            include_mtp = (logits_to_keep is None)
         mtp_logits = None
-        if self.mtp is not None:
-            # MTP 入力: 位置 t の隠れ状態 h_t と Emb(token_{t+1})。最後の位置は次トークンが無いので最終トークンで埋める
-            next_emb = torch.cat([tok_emb[:, 1:], tok_emb[:, -1:]], dim=1)
-            if grad_checkpoint:
-                mtp_h = checkpoint(self.mtp, h, next_emb, use_reentrant=False)
-            else:
-                mtp_h = self.mtp(h, next_emb)
-            mtp_logits = F.linear(mtp_h, lm_weight)
+        if include_mtp and self.mtp is not None:
+            mtp_h = self._mtp_hidden(h, tok_emb, grad_checkpoint)
+            mtp_logits = self._project(mtp_h)
+        h_out = h if logits_to_keep is None else h[:, -int(logits_to_keep):]
+        logits = self._project(h_out)
         return logits, mtp_logits
 
     # ------------------------------------------------------- cached decode
-    def forward_with_cache(self, input_ids: torch.Tensor, cache: KouunCache) -> torch.Tensor:
-        """キャッシュ付き forward (推論専用・MTP は計算しない)。戻り値: logits [B,T,V]。
+    def forward_with_cache(self, input_ids: torch.Tensor, cache: KouunCache,
+                           logits_to_keep: Optional[int] = None,
+                           return_hidden: bool = False):
+        """キャッシュ付き forward (推論専用・MTP は計算しない)。
 
-        prefill (T>=1, 初回) でも decode (T=1, キャッシュあり) でも同じ API で呼べる。
-        生或する logits は ``forward()`` の主ロジットと等価 (MTP ヘッド分だけ省略)。
+        既定の戻り値: logits [B,T,V]。``logits_to_keep=1`` で最後の 1 トークンだけ投影
+        （形状 [B,1,V]）。``return_hidden=True`` なら (logits, h [B,T,D]) を返す
+        （h は最終 RMSNorm 後で、MTP 自己投機の下書きに使う）。
         """
         if input_ids.dim() != 2:
             raise ValueError("input_ids must be [batch, seq]")
         past_len = cache.seen
         x = self.embed_tokens(input_ids)
+        if self.engram is not None:
+            hist = cache.token_tail
+            x = self.engram(input_ids, x, hist=hist)
+            k = max(self.engram.n_grams) - 1
+            seq = input_ids if hist is None else torch.cat([hist, input_ids], dim=1)
+            cache.token_tail = seq[:, -k:].detach().clone()
         for layer, layer_cache in zip(self.layers, cache.layers):
             x = layer.forward_with_cache(x, layer_cache, past_len)
         h = self.norm(x)
-        logits = F.linear(h, self.lm_head.weight)
+        h_out = h if logits_to_keep is None else h[:, -int(logits_to_keep):]
+        logits = self._project(h_out)
         cache.seen += input_ids.shape[1]
+        if return_hidden:
+            return logits, h
         return logits
 
     # --------------------------------------------------------------- helpers
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def moe_modules(self) -> List[DeepSeekMoE]:
-        return [m for m in self.modules() if isinstance(m, DeepSeekMoE)]
+    def moe_modules(self):
+        return [m for m in self.modules() if isinstance(m, (DeepSeekMoE, LoRAMoE))]
 
     def update_router_bias(self, update_rate: Optional[float] = None, sync_dist: bool = False) -> int:
         """全層 MoE の aux-loss-free bias を更新 (backward 後に呼ぶ)。"""
@@ -299,9 +431,15 @@ def count_kouun_parameters(cfg: KouunConfig) -> Dict[str, int]:
     )
 
     expert = 3 * d * cfg.expert_ff
-    router = cfg.n_routed_experts * d + cfg.n_routed_experts   # weight + e_score_correction_bias
-    moe_total = router + cfg.n_shared_experts * expert + cfg.n_routed_experts * expert
-    moe_active = router + cfg.n_shared_experts * expert + cfg.top_k * expert
+    if cfg.moe_mode == "lora":
+        router = cfg.n_lora_experts * d + cfg.n_lora_experts
+        adapter = 2 * cfg.n_lora_experts * d * cfg.lora_rank
+        moe_total = router + cfg.n_shared_experts * expert + expert + adapter
+        moe_active = router + cfg.n_shared_experts * expert + expert + cfg.top_k * 2 * d * cfg.lora_rank
+    else:
+        router = cfg.n_routed_experts * d + cfg.n_routed_experts   # weight + e_score_correction_bias
+        moe_total = router + cfg.n_shared_experts * expert + cfg.n_routed_experts * expert
+        moe_active = router + cfg.n_shared_experts * expert + cfg.top_k * expert
     norm_layer = 2 * d
 
     n_attn = cfg.n_attn_layers
@@ -329,7 +467,7 @@ def count_kouun_parameters(cfg: KouunConfig) -> Dict[str, int]:
         "moe_total_per_layer": moe_total,
         "moe_active_per_layer": moe_active,
         "router_per_layer": router,
-        "routing_bias_buffers": cfg.n_layers * cfg.n_routed_experts,
+        "routing_bias_buffers": cfg.n_layers * (cfg.n_lora_experts if cfg.moe_mode == "lora" else cfg.n_routed_experts),
         "n_attn_layers": n_attn,
         "n_ssm_layers": n_ssm,
     }
@@ -346,7 +484,8 @@ def summarize_parameters(model: KouunLLM, cfg: KouunConfig) -> Dict[str, object]
         m.e_score_correction_bias.numel() for m in model.modules() if isinstance(m, MoERouter)
     )
     emb = model.embed_tokens.weight.numel()
-    tied = model.lm_head.weight is model.embed_tokens.weight
+    lm_w = getattr(model.lm_head, "weight", None)
+    tied = lm_w is not None and lm_w is model.embed_tokens.weight
     mtp = numel(model.mtp) if model.mtp is not None else 0
     lm_head_extra = 0 if tied else numel(model.lm_head)
     trunk = total_params - emb - mtp - lm_head_extra
@@ -354,6 +493,7 @@ def summarize_parameters(model: KouunLLM, cfg: KouunConfig) -> Dict[str, object]
     breakdown = {
         "attn_mixer": 0, "ssm_mixer": 0, "block_norms": 0,
         "router_weight": 0, "routed_experts_total": 0, "shared_experts": 0,
+        "lora_base_ffn": 0, "lora_adapters": 0,
         "final_norm": numel(model.norm),
         "mtp": mtp,
     }
@@ -368,10 +508,18 @@ def summarize_parameters(model: KouunLLM, cfg: KouunConfig) -> Dict[str, object]
         breakdown["block_norms"] += n1 + n2
         rw = numel(layer.moe.router)
         breakdown["router_weight"] += rw
-        e_sizes = [numel(e) for e in layer.moe.experts]
-        breakdown["routed_experts_total"] += sum(e_sizes)
         sh = numel(layer.moe.shared_experts)
         breakdown["shared_experts"] += sh
+        if isinstance(layer.moe, LoRAMoE):
+            base = numel(layer.moe.base_ffn)
+            ad = layer.moe.lora_A.numel() + layer.moe.lora_B.numel()
+            breakdown["lora_base_ffn"] += base
+            breakdown["lora_adapters"] += ad
+            active_trunk += (mp + n1 + n2 + rw + sh + base
+                             + cfg.top_k * 2 * cfg.d_model * cfg.lora_rank)
+            continue
+        e_sizes = [numel(e) for e in layer.moe.experts]
+        breakdown["routed_experts_total"] += sum(e_sizes)
         # active: mixer + norms + router + shared + top_k routed
         active_trunk += mp + n1 + n2 + rw + sh + sum(e_sizes[: cfg.top_k])
 
@@ -411,7 +559,9 @@ def print_parameter_summary(summary: Dict[str, object]) -> None:
     b = summary["breakdown"]
     print("  --- 内訳 ---")
     for k in ("attn_mixer", "ssm_mixer", "block_norms", "router_weight",
-              "routed_experts_total", "shared_experts", "final_norm", "mtp"):
-        print(f"    {k:22s}: {m(b[k])}")
+              "routed_experts_total", "shared_experts", "lora_base_ffn", "lora_adapters",
+              "final_norm", "mtp"):
+        if b.get(k):
+            print(f"    {k:22s}: {m(b[k])}")
     print(f"  設計式 total 一致: {summary['matches_design_total']} / "
           f"active 一致: {summary['matches_design_active']} / tied: {summary['tied']}")

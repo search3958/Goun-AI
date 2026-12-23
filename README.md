@@ -43,7 +43,7 @@ Mac
 
 - **重み本体は絶対に git commit しません**（`.gitignore` の `outputs/` / `*.safetensors` / `*.bin` で除外）。完成品は GitHub Release のアセットとして配布します。
 - **FP16 保存（0.05B 約 69MB）と GitHub 100MB 制限回避**: 学習中は FP32 で計算し、保存時だけ `--final-save-dtype float16` に落とすと、語彙 32768 の 0.05B は約 69MB になります（FP32 だと約 138MB あり、git の 1 ファイル 100MB 制限に引っかかるサイズ）。git には一切入れず Release アセット（上限 2GB/ファイル）にするので、100MB 制限を気にせず配れます。
-- Kaggle の無料枠を節約するため、`kaggle_train_t4x2.sh` は既定で `PROFILE=starter` / `STEPS=6000` / `TIME_LIMIT=1200`（20 分で安全停止＆チェックポイント保存）/ `FINAL_SAVE_DTYPE=float16` / `VOCAB_SIZE=32768` / `MICRO_BATCH=24` / `GRAD_ACCUM=1` / `XUEXI_MAX_RATIO=0.12`（xuexi-data-1 の比率上限）に区切ります。もう一度実行すると既存の重みから `--resume` で続きを学習します。
+- Kaggle の無料枠を節約するため、`kaggle_train_t4x2.sh` は既定で `PROFILE=starter` / `STEPS=6000` / `TIME_LIMIT=1200`（20 分で安全停止＆チェックポイント保存）/ `FINAL_SAVE_DTYPE=float16` / `VOCAB_SIZE=16384` / `MICRO_BATCH=24` / `GRAD_ACCUM=1` / `XUEXI_MAX_RATIO=0.05`（xuexi-data-1 の比率上限）/ `LR_SCHEDULE=wsd` / `OPTIMIZER=adamw` / `BETA2=0.95` / `Z_LOSS=1e-4` / `EMA=1` / `FINAL_MIX=oasst_ja,wiki_ja` に区切ります。もう一度実行すると既存の重みから `--resume` で続きを学習します。
 - `publish_release.sh` は `gh` がサインイン済みなら Private リポジトリに Release を作成／上書きアップロードします（`gh` が無い・未サインインなら手で実行するコマンドを表示）。ファイルサイズを表示し、FP32 で大きいときは `--final-save-dtype float16` のヒントも出します。
 
 ---
@@ -455,6 +455,44 @@ python scripts/train.py --data data/corpus,data/xuexi_clean.jsonl \
 
 ---
 
+### 3-e. v2/v3 パックのスイッチ一覧（すべて既定 off / 後方互換）
+
+**v2 パック（学習の loss 低減・高速化）**
+
+| フラグ | 既定 | 内容 |
+|---|---|---|
+| `--lr-schedule wsd\|cosine` | `cosine`（t4x2 既定 `wsd`） | warmup-stable-decay。`--time-limit` では残り 20% で時間ベースに lr を `min_lr` まで cos decay（途中打ち切りでも谷底へ） |
+| `--ema --ema-decay 0.995 --ema-start-frac 0.85` | off | 終盤の重み平均（EMA/SWA）を保持し最終チェックポイントに保存 |
+| `--final-mix oasst_ja,wiki_ja --final-mix-frac 0.15 --final-mix-ratio 0.5` | off | ラスト 15% で対話・知識系サンプルの比重を上げる |
+| `--optimizer adamw\|muon`（`--muon-lr --muon-momentum --muon-ns-steps`） | `adamw` | Muon: 2D 隠れ層重みに Newton-Schulz 5 段直交化、他は AdamW（CUDA は fused）。CPU tiny 50 step で AdamW lm 1.643 → Muon 1.063 |
+| `--beta1 --beta2` | 0.9 / 0.95 | AdamW のモーメンタム。weight decay は 2D 隠れ層のみ（embedding/norm/bias/1D/router は 0） |
+| `--z-loss 1e-4` | `1e-4` | `z_loss * mean(logsumexp(logits)^2)` を full/chunked CE 両方に加算（logits 暴走・loss スパイク抑制） |
+| `--ce-mode auto\|chunked\|full --ce-chunk-size 1024` | `auto`（CUDA で chunked） | `linear -> CE` をチャンク化。full と loss/勾配が一致（検証済み） |
+| `--head-mode full\|adaptive`（`--adaptive-core-size 2048 --adaptive-cluster-size 256`） | `full` | 2 段 clustered softmax LM head（core + tail clusters、階層 NLL 学習・密 logits デコード） |
+| `--moe-mode sparse\|capacity\|lora`（`--n-lora-experts 64 --lora-rank 8`） | `sparse` | LoRA-MoE: 共通ベース FFN 1 本 + 低ランクアダプタ n 個を top-k 合成（MoE パラメータ 2.56M→0.95M/層） |
+| `--moe-router softmax\|relu` | `softmax` | ReMoE: ReLU ゲートで 0〜複数個の専門家を動的選択（ゼロはスキップ） |
+| `logits_to_keep=1`（API） | — | 推論 prefill/uncached 生成で最後の 1 トークンだけ lm_head 投影（0.05B CPU prefill 0.060s→0.040s, 1.50x） |
+| `scripts/chat.py --dtype auto\|float16\|float32 --speculative` | `auto` | Mac MPS / CUDA は既定 float16（失敗時 float32 フォールバック）。`--speculative` は MTP 自己投機（greedy 完全一致、`backbone_forwards/mtp_forwards/accepted_tokens/effective_tok_per_s/greedy_match` を返す） |
+| `scripts/quantize_4bit.py --bundle DIR --verify` | — | グループ単位 INT4 PTQ（embedding/norm/router は FP16 保持）。0.05B FP16 52.5MB → 31.5MB（量子化重み部分 0.258x） |
+| `clean_xuexi.py --drop-code-heavy`（t4x2/tpu/start 既定有効） | off | コードブロック・import/def/<!DOCTYPE 等が支配的なターンを除外（Python 偏り解消）。既定 `--xuexi-ratio 0.05`、`prepare_corpus` 比率も fineweb_ja 48 / wiki_ja 40 / oasst_ja 32 / fineweb_edu 14 / wiki_en 8 / tinystories 2 / code_ja 3 / stack_python 3 |
+| `train_tokenizer.py --max-mb 128` | off | トークナイザ学習に使うテキスト上限 MiB（CPU 待ち短縮） |
+| 語彙ガード（`kouun/vocab.py`） | 常時 | tokenizer 最大 ID / config.vocab_size / 重み行数の不一致を明確な「語彙不一致」エラーで停止（load_bundle・chat・train 共通） |
+
+**v3 研究プロトタイプ（独立モジュール・フラグ切替）**
+
+| フラグ | 内容 |
+|---|---|
+| `--engram`（`--engram-buckets 8192 --engram-dim 128`） | Engram-Lite: 2/3/4-gram 決定的ハッシュ表 Embedding + Projection + Sigmoid Gate を初期層に融合。collision 率・gate 平均を `engram.last_stats` に記録 |
+| `--adaptive-mix`（`--adaptive-mix-every 50`） | Adaptive Dataset Mixer: ファイル別 val loss の改善量・loss の高さ・学習 epoch 数からサンプリング比率を動的更新（単一プロセス時） |
+| `--ssm-mode mamba2\|mamba3\|kda` | `mamba3`: 台形則離散化の SISO 版（Mamba-2 と同パラメータ構成）。`kda`: チャネル単位忘却ゲート付き Delta 則再帰アテンション（pure torch, T4/MPS 可、キャッシュは自動で uncached フォールバック） |
+| `--residual-mode std\|mhc2` | 2-stream 残差 + Sinkhorn 二重確率 mixing 行列（初期化で通常残差にほぼ一致） |
+| `--compute-controller` | Adaptive Compute Controller: hidden state から難易度を推定し Easy=Top-1 / Normal=Top-k / Hard=Top-k+1 に MoE 予算を動的調整（Mamba 状態更新はスキップしない） |
+| `--titans-lite`（`--titans-dim 64`） | Titans-Lite: 独立した長期記憶ステート（surprise/novelty 書込・忘却係数・読出ゲート）。重み自体は推論時に書き換えない |
+
+> FLARE（Hybrid AR + Diffusion）は PolyForm Noncommercial ライセンスと学習二重化の重さがあるため本流には入れない。v3 研究ブランチ候補としてのみ言及。
+
+**CPU 実測（`python scripts/bench_v2.py`）**: Muon lm 1.063 vs AdamW 1.643（tiny 50 step）/ `logits_to_keep=1` 1.50x / vocab 32768→16384 でパラメータ 34.6M→26.2M・forward 1.75x / LoRA-MoE 層 2.56M→0.95M パラメータ / 4bit 量子化重み 0.258x / 投機: trained tiny 24 トークンで backbone forward 25→13・受理 12・greedy 一致。
+
 ## 4. 構成
 
 ```
@@ -464,11 +502,20 @@ Goun-AI/
 │   ├── __init__.py
 │   ├── config.py           # KouunConfig と 0.05b〜7b のプリセット
 │   ├── components.py       # RMSNorm, RoPE, SwiGLU, GQA Attention (sink), Mamba-2 SSD fallback + デコードキャッシュ
-│   ├── moe.py              # DeepSeekMoE (group-limited routing, aux-loss-free bias, sparse / capacity dispatch)
+│   ├── moe.py              # DeepSeekMoE (group-limited routing, aux-loss-free bias, sparse / capacity / LoRA-MoE, ReMoE relu, ComputeController)
 │   ├── model.py            # KouunLLM (KouunForCausalLM) + MTP 1 段 + KouunCache + パラメータ集計
+│   ├── head.py             # AdaptiveLMHead (2 段 clustered softmax)
+│   ├── losses.py           # chunked linear CE / z-loss / adaptive head NLL
+│   ├── optim.py            # Muon (Newton-Schulz 直交化) + AdamW ハイブリッド
+│   ├── engram.py           # Engram-Lite (N-gram ハッシュ表知識メモリ)
+│   ├── mhc.py              # mHC 2-stream 残差 (Sinkhorn 二重確率)
+│   ├── ssm_variants.py     # Mamba-3 SISO 簡略版 / KDA (torch 汎用)
+│   ├── titans.py           # Titans-Lite (独立長期記憶ステート)
+│   ├── mixer.py            # Adaptive Dataset Mixer
+│   ├── vocab.py            # 語彙サイズ一元ガード
 │   ├── io_utils.py         # detect_device / resolve_compute_dtype / save_bundle / load_bundle (MPS/CUDA/XLA)
-│   ├── data.py             # データローダー + CorpusSampler (GPU 常駐) + --mix 比率キャップ + ソース分離
-│   └── generate.py         # 自己回帰生成 (generate / generate_cached: KV + Mamba-2 状態キャッシュ)
+│   ├── data.py             # データローダー + CorpusSampler (GPU 常駐) + --mix 比率キャップ + ソース分離 + EOS 境界整列
+│   └── generate.py         # 自己回帰生成 (generate / generate_cached / generate_speculative: KV + Mamba-2 状態キャッシュ)
 ├── scripts/
 │   ├── setup_mac.sh        # Mac ワンコマンドセットアップ
 │   ├── train_tokenizer.py  # Byte-level BPE トークナイザ学習
@@ -480,6 +527,8 @@ Goun-AI/
 │   ├── kaggle_train_t4x2.sh # Kaggle T4×2 節約 DDP 学習 (20 分で安全停止・FP16 保存・スモークテスト付き)
 │   ├── kaggle_train_tpu.sh # Kaggle TPU (torch_xla) 学習 (--backend tpu --moe-mode capacity, --dry-run 対応)
 │   ├── bench_optimizations.py # 最適化ベンチ (cached vs full 生成 / MoE sparse vs capacity)
+│   ├── bench_v2.py         # v2/v3 ベンチ (Muon vs AdamW / logits_to_keep / vocab / LoRA-MoE / 4bit / 投機 / 各モジュール)
+│   ├── quantize_4bit.py    # グループ単位 INT4 PTQ (pure PyTorch)
 ├── tests/                  # ユニットテスト (python3 -m unittest discover -s tests -v)
 └── ...
 │   └── run_mac_demo.sh     # Mac 即起動 (ローカル完成品 → Release 取得 → ミニ demo フォールバック)

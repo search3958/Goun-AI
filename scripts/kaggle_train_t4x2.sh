@@ -4,16 +4,22 @@
 #
 #   Kaggle の無料枠を使いすぎないよう、既定で安全・短時間に区切ります:
 #     PROFILE=starter / STEPS=6000 / TIME_LIMIT=1200 (20 分で安全停止＆保存)
-#     FINAL_SAVE_DTYPE=float16 (0.05B で約 69MB・超軽量)
-#     VOCAB_SIZE=32768 / MICRO_BATCH=24 / GRAD_ACCUM=1 (VRAM 15GB の余裕を活かして 1 step あたりのトークン数を増やし CPU/Python オーバーヘッドを削減)
-#     XUEXI_MAX_RATIO=0.12 (xuexi-data-1 はコーパス全体の 12% 相当にサンプリング上限をかける)
+#     FINAL_SAVE_DTYPE=float16 (0.05B で約 48MB・超軽量)
+#     VOCAB_SIZE=16384 (v2: 語彙縮小で lm_head/embedding を軽く・学習を速く)
+#     MICRO_BATCH=24 / GRAD_ACCUM=1 (VRAM 15GB の余裕を活かして 1 step あたりのトークン数を増やし CPU/Python オーバーヘッドを削減)
+#     XUEXI_MAX_RATIO=0.05 (xuexi-data-1 はコーパス全体の 5% 程度に上限)
+#     LR_SCHEDULE=wsd (warmup-stable-decay。time-limit 残り 20% で lr を min_lr まで cos decay)
+#     OPTIMIZER=adamw (adamw | muon: Muon は 2D 隠れ層重みに Newton-Schulz 直交化 + 他は AdamW)
+#     BETA2=0.95 / Z_LOSS=1e-4 / EMA=1 (ema-decay 0.995, 終盤 30% で重み平均)
+#     FINAL_MIX=oasst_ja,wiki_ja (ラスト 15% で対話・知識系のサンプル比重を上げる)
 #
 #   実行内容:
 #     0) 不足している依存 (safetensors / tqdm / datasets / tokenizers) を確認
 #     1) prepare_corpus.py … data/corpus/manifest.json が無いときだけ取得（日本語会話・Web 主役の新比率）
-#     2) xuexi-data-1 を自動検出したら clean_xuexi.py --drop-apology で掃除して学習データに追加
-#     3) train_tokenizer.py … outputs/.../tokenizer.json が無いときだけ学習
+#     2) xuexi-data-1 を自動検出したら clean_xuexi.py --drop-apology --drop-code-heavy で掃除して学習データに追加
+#     3) train_tokenizer.py --max-mb … outputs/.../tokenizer.json が無いときだけ学習
 #     4) torchrun --standalone --nproc_per_node=2 scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO"
+#        --lr-schedule wsd --optimizer <adamw|muon> --z-loss 1e-4 --beta2 0.95 [--ema] [--final-mix ...]
 #        （既存の重みがあれば --resume で途中再開を自動判定）
 #     5) 軽い推論スモークテスト（chat.py --prompt で日本語・英語・コード 3 問）
 #     6) 最後に tar.gz 作成コマンド＋ダウンロード／配布の案内を表示
@@ -36,12 +42,35 @@ PRESET="${PRESET:-0.05b}"
 STEPS="${STEPS:-6000}"
 TIME_LIMIT="${TIME_LIMIT:-1200}"
 FINAL_SAVE_DTYPE="${FINAL_SAVE_DTYPE:-float16}"
-VOCAB_SIZE="${VOCAB_SIZE:-32768}"
+VOCAB_SIZE="${VOCAB_SIZE:-16384}"
 MICRO_BATCH="${MICRO_BATCH:-24}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
 SEQ_LEN="${SEQ_LEN:-256}"
 SAVE_EVERY="${SAVE_EVERY:-200}"
-XUEXI_MAX_RATIO="${XUEXI_MAX_RATIO:-0.12}"
+XUEXI_MAX_RATIO="${XUEXI_MAX_RATIO:-0.05}"
+LR_SCHEDULE="${LR_SCHEDULE:-wsd}"
+OPTIMIZER="${OPTIMIZER:-adamw}"
+BETA2="${BETA2:-0.95}"
+Z_LOSS="${Z_LOSS:-1e-4}"
+EMA="${EMA:-1}"
+EMA_DECAY="${EMA_DECAY:-0.995}"
+EMA_START_FRAC="${EMA_START_FRAC:-0.85}"
+FINAL_MIX="${FINAL_MIX:-oasst_ja,wiki_ja}"
+FINAL_MIX_FRAC="${FINAL_MIX_FRAC:-0.15}"
+FINAL_MIX_RATIO="${FINAL_MIX_RATIO:-0.5}"
+TOKENIZER_MAX_MB="${TOKENIZER_MAX_MB:-128}"
+MUON_LR="${MUON_LR:-}"
+MIN_LR="${MIN_LR:-}"
+CE_MODE="${CE_MODE:-auto}"
+MOE_MODE="${MOE_MODE:-}"
+MOE_ROUTER="${MOE_ROUTER:-}"
+HEAD_MODE="${HEAD_MODE:-}"
+SSM_MODE="${SSM_MODE:-}"
+RESIDUAL_MODE="${RESIDUAL_MODE:-}"
+ENGRAM="${ENGRAM:-0}"
+TITANS_LITE="${TITANS_LITE:-0}"
+COMPUTE_CONTROLLER="${COMPUTE_CONTROLLER:-0}"
+ADAPTIVE_MIX="${ADAPTIVE_MIX:-0}"
 OUT_DIR="${OUT_DIR:-}"
 NPROC="${NPROC:-auto}"
 DRY_RUN=0
@@ -63,21 +92,31 @@ usage() {
   STEPS=6000            この実行での最大 step 数（TIME_LIMIT で早く止まることもあり）
   TIME_LIMIT=1200       学習ループの壁時計上限 秒（既定 20 分。到達したら安全停止して保存）
   FINAL_SAVE_DTYPE=float16  保存時の重み dtype（float16 で 0.05B は約 69MB・軽量）
-  VOCAB_SIZE=32768      トークナイザ語彙サイズ上限
+  VOCAB_SIZE=16384      トークナイザ語彙サイズ上限
   MICRO_BATCH=24        1 回の forward のバッチ（VRAM 15GB の余裕を活かす。OOM するときは 16→8 に下げる）
   GRAD_ACCUM=1          勾配蓄積数（実効バッチ = micro-batch × grad-accum × GPU 枚数）
   SEQ_LEN=256           系列長
   SAVE_EVERY=200        N step ごとにチェックポイント保存
-  XUEXI_MAX_RATIO=0.12  xuexi_clean.jsonl の比率上限（コーパス全体のこの割合以下にブロック間引き）
+  XUEXI_MAX_RATIO=0.05  xuexi_clean.jsonl の比率上限（コーパス全体のこの割合以下にブロック間引き）
+  LR_SCHEDULE=wsd       cosine | wsd (warmup-stable-decay, time-limit 残り 20% で decay)
+  OPTIMIZER=adamw       adamw | muon (Muon: 2D 隠れ層重みに直交化更新 + 他は AdamW)
+  BETA2=0.95            AdamW beta2
+  Z_LOSS=1e-4           z-loss 係数 (0 で無効)
+  EMA=1                 1 なら終盤の重み平均 (EMA/SWA) を保存
+  FINAL_MIX=oasst_ja,wiki_ja  ラスト FINAL_MIX_FRAC で比重を上げるデータ (空で無効)
+  TOKENIZER_MAX_MB=128  トークナイザ学習に使うテキスト上限 MiB (空で無制限)
+  CE_MODE=auto          cross entropy 方式 auto | chunked | full
+  MOE_MODE= / MOE_ROUTER= / HEAD_MODE= / SSM_MODE= / RESIDUAL_MODE=  各 v2/v3 スイッチ (空で既定)
+  ENGRAM=0 / TITANS_LITE=0 / COMPUTE_CONTROLLER=0 / ADAPTIVE_MIX=0   1 で有効
   OUT_DIR=outputs/kouun-<preset>  出力先フォルダ
   NPROC=auto            torchrun のプロセス数（T4×2 なら 2 / CLI で --nproc 指定可）
 
 やること:
   0) 依存ライブラリの不足チェック（足りなければ pip install）
   1) prepare_corpus.py … data/corpus/manifest.json が無いときだけ取得
-  2) xuexi-data-1 自動検出（/kaggle/input/... など）→ clean_xuexi.py --drop-apology → data/xuexi_clean.jsonl
-  3) train_tokenizer.py … tokenizer.json が無いときだけ学習
-  4) torchrun --standalone --nproc_per_node=<N> scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO" --final-save-dtype <...> --time-limit <...>
+  2) xuexi-data-1 自動検出（/kaggle/input/... など）→ clean_xuexi.py --drop-apology --drop-code-heavy → data/xuexi_clean.jsonl
+  3) train_tokenizer.py --max-mb … tokenizer.json が無いときだけ学習
+  4) torchrun --standalone --nproc_per_node=<N> scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO" --final-save-dtype <...> --time-limit <...> --lr-schedule wsd ...
      ※ 既存の重みがあれば --resume で途中再開を自動判定（語彙が変わったときは最初から）
   5) 軽い推論スモークテスト（chat.py --prompt で日本語・英語・コード 3 問）
   6) tar.gz 作成コマンドとダウンロード／Release 配布の案内
@@ -88,14 +127,18 @@ usage() {
   --steps <N>            この実行での最大 step 数 (既定 6000)
   --time-limit <sec>     壁時計上限 秒 (既定 1200 = 20 分; 0 で無制限)
   --final-save-dtype <d> float16 (既定) | bfloat16 | float32
-  --vocab-size <N>       トークナイザ語彙サイズ上限 (既定 32768)
+  --vocab-size <N>       トークナイザ語彙サイズ上限 (既定 16384)
   --micro-batch <N>      マイクロバッチ (既定 24)
   --grad-accum <N>       勾配蓄積 (既定 1)
   --seq-len <N>          系列長 (既定 256)
   --save-every <N>       チェックポイント間隔 step (既定 200)
-  --xuexi-ratio <r>      xuexi データの比率上限 (既定 0.12 = 12%)
+  --xuexi-ratio <r>      xuexi データの比率上限 (既定 0.05 = 5%)
   --out <dir>            出力先 (既定 outputs/kouun-<preset>)
   --nproc <N>            torchrun のプロセス数 (既定 auto: T4×2 で 2)
+  --optimizer <o>        最適化器 adamw | muon (既定 adamw)
+  --lr-schedule <s>      学習率 cosine | wsd (既定 wsd)
+  --ema / --no-ema       EMA/SWA の有効/無効 (既定 有効)
+  --z-loss <v>           z-loss 係数 (既定 1e-4)
   --dry-run              実行予定のコマンドを表示するだけ（何も変更しない）
   -h, --help             このヘルプ
 
@@ -144,6 +187,16 @@ while [[ $# -gt 0 ]]; do
     --save-every=*)     SAVE_EVERY="${1#*=}" ;;
     --xuexi-ratio)      need_value "$1" "$#"; XUEXI_MAX_RATIO="$2"; shift ;;
     --xuexi-ratio=*)    XUEXI_MAX_RATIO="${1#*=}" ;;
+    --optimizer)        need_value "$1" "$#"; OPTIMIZER="$2"; shift ;;
+    --optimizer=*)      OPTIMIZER="${1#*=}" ;;
+    --lr-schedule)      need_value "$1" "$#"; LR_SCHEDULE="$2"; shift ;;
+    --lr-schedule=*)    LR_SCHEDULE="${1#*=}" ;;
+    --z-loss)           need_value "$1" "$#"; Z_LOSS="$2"; shift ;;
+    --z-loss=*)         Z_LOSS="${1#*=}" ;;
+    --ema)              EMA=1 ;;
+    --no-ema)           EMA=0 ;;
+    --final-mix)        need_value "$1" "$#"; FINAL_MIX="$2"; shift ;;
+    --final-mix=*)      FINAL_MIX="${1#*=}" ;;
     --out)              need_value "$1" "$#"; OUT_DIR="$2"; shift ;;
     --out=*)            OUT_DIR="${1#*=}" ;;
     --nproc)            need_value "$1" "$#"; NPROC="$2"; shift ;;
@@ -157,6 +210,8 @@ done
 # 値の検証
 case "$PROFILE" in starter|standard|large) ;; *) die "未知の profile: $PROFILE (starter|standard|large)" ;; esac
 case "$FINAL_SAVE_DTYPE" in float16|bfloat16|float32) ;; *) die "未知の --final-save-dtype: $FINAL_SAVE_DTYPE (float16|bfloat16|float32)" ;; esac
+case "$OPTIMIZER" in adamw|muon) ;; *) die "未知の --optimizer: $OPTIMIZER (adamw|muon)" ;; esac
+case "$LR_SCHEDULE" in cosine|wsd) ;; *) die "未知の --lr-schedule: $LR_SCHEDULE (cosine|wsd)" ;; esac
 if [[ -z "$OUT_DIR" ]]; then OUT_DIR="outputs/kouun-$PRESET"; fi
 
 PY="${PYTHON:-python}"
@@ -172,6 +227,9 @@ echo "  final-save-dtype : $FINAL_SAVE_DTYPE"
 echo "  vocab-size       : $VOCAB_SIZE"
 echo "  micro-batch      : $MICRO_BATCH   grad-accum: $GRAD_ACCUM   seq-len: $SEQ_LEN"
 echo "  xuexi-max-ratio  : $XUEXI_MAX_RATIO"
+echo "  lr-schedule      : $LR_SCHEDULE   optimizer: $OPTIMIZER   beta2: $BETA2   z-loss: $Z_LOSS"
+echo "  ema              : $EMA (decay=$EMA_DECAY, start=$EMA_START_FRAC)"
+echo "  final-mix        : ${FINAL_MIX:-off}"
 echo "  save-every       : $SAVE_EVERY"
 echo "  out              : $OUT_DIR"
 echo "  dry-run          : $DRY_RUN"
@@ -241,8 +299,8 @@ else
   done
   shopt -u nullglob
   if [[ -n "$XUEXI_INPUT" ]]; then
-    echo "[情報] $XUEXI_INPUT を見つけました → clean_xuexi.py --drop-apology で $XUEXI_CLEAN を作ります"
-    run "$PY" scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN" --drop-apology
+    echo "[情報] $XUEXI_INPUT を見つけました → clean_xuexi.py --drop-apology --drop-code-heavy で $XUEXI_CLEAN を作ります"
+    run "$PY" scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN" --drop-apology --drop-code-heavy
   else
     echo "[情報] xuexi-data-1 が見つかりません → xuexi なしで続行します"
   fi
@@ -269,7 +327,9 @@ if [[ -f "$TOKENIZER" ]]; then
   echo "[OK] 既存のトークナイザを使います: $TOKENIZER"
 else
   echo "[情報] トークナイザを学習します: $TOKENIZER"
-  run "$PY" scripts/train_tokenizer.py --data "$DATA_PARTS" --out "$TOKENIZER" --vocab-size "$VOCAB_SIZE"
+  TOK_EXTRA=()
+  if [[ -n "$TOKENIZER_MAX_MB" ]]; then TOK_EXTRA=(--max-mb "$TOKENIZER_MAX_MB"); fi
+  run "$PY" scripts/train_tokenizer.py --data "$DATA_PARTS" --out "$TOKENIZER" --vocab-size "$VOCAB_SIZE" ${TOK_EXTRA[@]+"${TOK_EXTRA[@]}"}
 fi
 
 # ===========================================================================
@@ -315,6 +375,31 @@ if [[ -f "$OUT_DIR/model.safetensors" || -f "$OUT_DIR/pytorch_model.bin" ]]; the
   fi
 fi
 
+EXTRA_ARGS=(
+  --lr-schedule "$LR_SCHEDULE"
+  --optimizer "$OPTIMIZER"
+  --beta2 "$BETA2"
+  --z-loss "$Z_LOSS"
+  --ce-mode "$CE_MODE"
+)
+if [[ "$EMA" == "1" ]]; then
+  EXTRA_ARGS+=(--ema --ema-decay "$EMA_DECAY" --ema-start-frac "$EMA_START_FRAC")
+fi
+if [[ -n "$FINAL_MIX" ]]; then
+  EXTRA_ARGS+=(--final-mix "$FINAL_MIX" --final-mix-frac "$FINAL_MIX_FRAC" --final-mix-ratio "$FINAL_MIX_RATIO")
+fi
+if [[ -n "$MUON_LR" ]]; then EXTRA_ARGS+=(--muon-lr "$MUON_LR"); fi
+if [[ -n "$MIN_LR" ]]; then EXTRA_ARGS+=(--min-lr "$MIN_LR"); fi
+if [[ -n "$MOE_MODE" ]]; then EXTRA_ARGS+=(--moe-mode "$MOE_MODE"); fi
+if [[ -n "$MOE_ROUTER" ]]; then EXTRA_ARGS+=(--moe-router "$MOE_ROUTER"); fi
+if [[ -n "$HEAD_MODE" ]]; then EXTRA_ARGS+=(--head-mode "$HEAD_MODE"); fi
+if [[ -n "$SSM_MODE" ]]; then EXTRA_ARGS+=(--ssm-mode "$SSM_MODE"); fi
+if [[ -n "$RESIDUAL_MODE" ]]; then EXTRA_ARGS+=(--residual-mode "$RESIDUAL_MODE"); fi
+if [[ "$ENGRAM" == "1" ]]; then EXTRA_ARGS+=(--engram); fi
+if [[ "$TITANS_LITE" == "1" ]]; then EXTRA_ARGS+=(--titans-lite); fi
+if [[ "$COMPUTE_CONTROLLER" == "1" ]]; then EXTRA_ARGS+=(--compute-controller); fi
+if [[ "$ADAPTIVE_MIX" == "1" ]]; then EXTRA_ARGS+=(--adaptive-mix); fi
+
 TRAIN_ARGS=(
   "${TORCHRUN_CMD[@]}" --standalone --nproc_per_node="$NPROC" scripts/train.py
   --data "$DATA_PARTS"
@@ -329,6 +414,7 @@ TRAIN_ARGS=(
   --save-every "$SAVE_EVERY"
   --final-save-dtype "$FINAL_SAVE_DTYPE"
   --time-limit "$TIME_LIMIT"
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   ${MIX_ARGS[@]+"${MIX_ARGS[@]}"}
 )
 if [[ "$RESUME" -eq 1 ]]; then

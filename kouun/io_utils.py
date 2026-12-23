@@ -322,7 +322,21 @@ def save_bundle(model: KouunLLM, cfg: KouunConfig, out_dir: str,
             "mtp_stages": cfg.mtp_stages,
             "mtp_loss_weight_initial": cfg.mtp_loss_weight_initial,
             "mtp_loss_weight_final": cfg.mtp_loss_weight_final,
+            "moe_mode": getattr(cfg, "moe_mode", "sparse"),
+            "moe_router": getattr(cfg, "moe_router", "softmax"),
+            "head_mode": getattr(cfg, "head_mode", "full"),
+            "ssm_mode": getattr(cfg, "ssm_mode", "mamba2"),
+            "residual_mode": getattr(cfg, "residual_mode", "std"),
+            "use_engram": bool(getattr(cfg, "use_engram", False)),
+            "use_titans_lite": bool(getattr(cfg, "use_titans_lite", False)),
+            "compute_controller": bool(getattr(cfg, "compute_controller", False)),
         },
+        "vocabulary": {
+            "vocab_size": cfg.vocab_size,
+            "engram_vocab_version": getattr(cfg, "engram_vocab_version", "v1"),
+            "note": "config.vocab_size == embedding/LM head 行数。tokenizer の最大 ID はこれ未満に収まる",
+        },
+        "engram": (model.engram.metadata() if getattr(model, "engram", None) is not None else None),
         "parameters": {
             "total_parameters": summary["total_parameters"],
             "routing_bias_buffers": summary["routing_bias_buffers"],
@@ -384,11 +398,16 @@ def save_bundle(model: KouunLLM, cfg: KouunConfig, out_dir: str,
 def load_bundle(out_dir: str, device: "str | torch.device" = "cpu", float32: Optional[bool] = None):
     """save_bundle で保存したバンドルを読み込み、モデルと config を返す。
 
+    語彙不一致（config.vocab_size / tokenizer.json / 重みの行数）は明確なエラーで止める。
     戻り値: (model, cfg, info)
     """
+    from .vocab import check_state_dict_vocab, check_tokenizer_vocab
+
     with open(os.path.join(out_dir, "config.json"), "r", encoding="utf-8") as f:
         cfg = KouunConfig.from_dict(json.load(f))
-    model = KouunLLM(cfg)
+    tok_path = os.path.join(out_dir, "tokenizer.json")
+    if os.path.exists(tok_path):
+        check_tokenizer_vocab(tok_path, cfg.vocab_size, where=f"{out_dir}/tokenizer.json")
     st_path = os.path.join(out_dir, "model.safetensors")
     bin_path = os.path.join(out_dir, "pytorch_model.bin")
     if os.path.exists(st_path):
@@ -400,9 +419,17 @@ def load_bundle(out_dir: str, device: "str | torch.device" = "cpu", float32: Opt
         fmt = "pytorch_state_dict"
     else:
         raise FileNotFoundError(f"no weight file in {out_dir}")
-    missing, unexpected = model.load_state_dict(sd, strict=False)
+    check_state_dict_vocab(sd, cfg.vocab_size, where=out_dir)
+    model = KouunLLM(cfg)
+    try:
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+    except RuntimeError as e:
+        raise RuntimeError(
+            f"重みの形が config と一致しません ({out_dir}): {e}\n"
+            "  語彙サイズ (vocab_size) やアーキテクチャ設定が学習時と一致しているか確認してください。"
+        ) from e
     if set(missing) - {"lm_head.weight"}:
-        raise RuntimeError(f"missing keys: {sorted(set(missing) - {'lm_head.weight'})}")
+        raise RuntimeError("missing keys: " + str(sorted(set(missing) - {"lm_head.weight"})))
     if unexpected:
         raise RuntimeError(f"unexpected keys: {list(unexpected)}")
     tied = model.tie_weights()
@@ -420,7 +447,12 @@ def load_bundle(out_dir: str, device: "str | torch.device" = "cpu", float32: Opt
 
 
 def prepare_for_inference(model: KouunLLM, device: torch.device, dtype: Optional[torch.dtype] = None) -> KouunLLM:
-    """推論用に dtype を整えて device へ移す。Mac (cpu/mps) は FP32 に固定して安定させる。"""
+    """推論用に dtype を整えて device へ移す。
+
+    dtype=None (auto): Mac/CPU → float32、CUDA は BF16 対応なら bfloat16、未対応なら float32。
+    chat.py は Mac MPS / CUDA で float16 を指定でき、問題があれば float32 にフォールバックする。
+    float16 / bfloat16 のとき router / norm / sink / SSM 統計は FP32 のまま保持する。
+    """
     if dtype is None:
         if device.type in ("cpu", "mps"):
             dtype = torch.float32

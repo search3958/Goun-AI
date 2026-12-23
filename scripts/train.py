@@ -57,11 +57,13 @@ from kouun.io_utils import (  # noqa: E402
     save_bundle,
     scaler_enabled,
 )
+from kouun.losses import linear_ce_mean, z_loss_term  # noqa: E402
 from kouun.model import KouunLLM, print_parameter_summary, summarize_parameters  # noqa: E402
+from kouun.optim import MuonAdamW, is_muon_parameter  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Loss: main next-token CE + MTP (t+2) CE × weight schedule
+# Loss: main next-token CE + MTP (t+2) CE × weight schedule (+ optional z-loss)
 # ---------------------------------------------------------------------------
 def mtp_loss_weight(step: int, total_steps: int, initial: float = 0.3, final: float = 0.1) -> float:
     """MTP 損失重み: 学習初期 initial (0.3) → 後期 final (0.1) へ線形スケジュール。"""
@@ -77,19 +79,63 @@ def causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor, ignore_index: int
 
 
 def compute_kouun_loss(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor], labels: torch.Tensor,
-                       mtp_weight: float, ignore_index: int = -100):
-    """main: 位置 t が token t+1 を予測 / MTP 1 段: 位置 t が token t+2 を予測。"""
-    lm_loss = causal_lm_loss(logits[:, :-1], labels[:, 1:], ignore_index=ignore_index)
+                       mtp_weight: float, ignore_index: int = -100, z_loss: float = 0.0):
+    """main: 位置 t が token t+1 を予測 / MTP 1 段: 位置 t が token t+2 を予測。
+
+    z_loss > 0 のとき、z-loss = z_loss * mean(logsumexp(logits)^2) を lm / mtp に同様に加算する
+    （logits の暴走と loss スパイクを抑制）。
+    """
+    lm_slice = logits[:, :-1]
+    lm_labels = labels[:, 1:]
+    lm_loss = causal_lm_loss(lm_slice, lm_labels, ignore_index=ignore_index)
+    z_lm = z_loss_term(lm_slice, lm_labels, ignore_index=ignore_index) if z_loss else logits.new_zeros(())
     if mtp_logits is not None and labels.size(1) > 2:
-        mtp_loss = causal_lm_loss(mtp_logits[:, :-2], labels[:, 2:], ignore_index=ignore_index)
+        mtp_slice = mtp_logits[:, :-2]
+        mtp_labels = labels[:, 2:]
+        mtp_loss = causal_lm_loss(mtp_slice, mtp_labels, ignore_index=ignore_index)
+        z_mtp = z_loss_term(mtp_slice, mtp_labels, ignore_index=ignore_index) if z_loss else logits.new_zeros(())
     else:
         mtp_loss = logits.new_zeros(())
+        z_mtp = logits.new_zeros(())
+    z_term = z_loss * (z_lm + (mtp_weight * z_mtp if mtp_logits is not None else 0.0)) if z_loss else logits.new_zeros(())
+    loss = lm_loss + mtp_weight * mtp_loss + z_term
+    metrics = {
+        "loss": float(loss.detach().cpu()),
+        "lm_loss": float(lm_loss.detach().cpu()),
+        "mtp_loss": float(mtp_loss.detach().cpu()),
+        "mtp_weight": float(mtp_weight),
+        "z_loss": float(z_term.detach().cpu()),
+    }
+    return loss, metrics
+
+
+def compute_kouun_loss_hidden(h: torch.Tensor, mtp_h: Optional[torch.Tensor], lm_head,
+                              labels: torch.Tensor, mtp_weight: float,
+                              ignore_index: int = -100, chunk_size: Optional[int] = None,
+                              z_loss: float = 0.0):
+    """隠れ状態から直接 chunked linear CE（巨大 logits を作らない）。
+
+    ``compute_kouun_loss`` と loss・勾配が一致する（full と chunked は数値誤差以内）。
+    """
+    lm_loss, lm_info = linear_ce_mean(
+        h[:, :-1], lm_head, labels[:, 1:], ignore_index=ignore_index,
+        chunk_size=chunk_size, z_loss=z_loss,
+    )
+    if mtp_h is not None and labels.size(1) > 2:
+        mtp_loss, mtp_info = linear_ce_mean(
+            mtp_h[:, :-2], lm_head, labels[:, 2:], ignore_index=ignore_index,
+            chunk_size=chunk_size, z_loss=z_loss,
+        )
+    else:
+        mtp_loss = lm_loss.new_zeros(())
+        mtp_info = {"z_loss": 0.0}
     loss = lm_loss + mtp_weight * mtp_loss
     metrics = {
         "loss": float(loss.detach().cpu()),
         "lm_loss": float(lm_loss.detach().cpu()),
         "mtp_loss": float(mtp_loss.detach().cpu()),
         "mtp_weight": float(mtp_weight),
+        "z_loss": float((lm_info.get("z_loss", 0.0) + mtp_weight * mtp_info.get("z_loss", 0.0)) * z_loss),
     }
     return loss, metrics
 
@@ -98,44 +144,103 @@ def compute_kouun_loss(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor],
 # Optimizer / LR schedule / data sampler / logger
 # ---------------------------------------------------------------------------
 def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: float = 0.1,
-                    use_fused: Optional[bool] = None):
-    decay, no_decay = [], []
+                    use_fused: Optional[bool] = None, beta1: float = 0.9, beta2: float = 0.95,
+                    optimizer: str = "adamw", muon_lr: Optional[float] = None,
+                    muon_momentum: float = 0.95, muon_nesterov: bool = True,
+                    muon_ns_steps: int = 5):
+    """ハイブリッド・オプティマイザ。
+
+    - weight decay は 2D 以上の隠れ層重みのみ（norm / bias / 1D / embedding / router / SSM 統計は 0.0）
+    - optimizer="adamw": 通常の AdamW（betas=(beta1, beta2), CUDA なら fused=True）
+    - optimizer="muon" : 2D 隠れ層重みに Muon（Newton-Schulz 直交化）、その他は AdamW
+    """
+    decay, no_decay, muon_decay, muon_no_decay = [], [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
+        lname = name.lower()
         is_no_decay = (
             p.ndim < 2
-            or name.endswith(".bias")
+            or lname.endswith(".bias")
+            or "embed_tokens" in lname          # embedding は減衰させない
             or is_fp32_kept_param(name)          # router / norm / sink / SSM 統計は減衰させない
-            or name.endswith(".D")
+            or lname.endswith(".d")
         )
-        (no_decay if is_no_decay else decay).append(p)
-    groups = [{"params": decay, "weight_decay": weight_decay},
-              {"params": no_decay, "weight_decay": 0.0}]
-    # CUDA かつ全パラメータが CUDA 上にあるときだけ fused AdamW を試す (対応版なら自動有効)
+        if optimizer == "muon" and is_muon_parameter(name, p):
+            (muon_no_decay if is_no_decay else muon_decay).append(p)
+        else:
+            (no_decay if is_no_decay else decay).append(p)
+    groups = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": weight_decay, "use_muon": False, "lr_scale": 1.0})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0, "use_muon": False, "lr_scale": 1.0})
+    if muon_decay:
+        groups.append({"params": muon_decay, "weight_decay": weight_decay, "use_muon": True, "lr_scale": 1.0})
+    if muon_no_decay:
+        groups.append({"params": muon_no_decay, "weight_decay": 0.0, "use_muon": True, "lr_scale": 1.0})
+
+    if optimizer == "muon":
+        # CPU 比較実測 (tiny 50 step): AdamW lr=3e-3 より Muon lr=1e-2 が大きく勝つ。
+        # 未指定時は AdamW lr の 8 倍 (最低 1e-2) を Muon グループに使う。
+        m_lr = float(max(lr * 8.0, 1e-2) if muon_lr is None else muon_lr)
+        lr_scale = (m_lr / lr) if lr > 0 else 1.0
+        for g in groups:
+            g["lr"] = m_lr if g["use_muon"] else lr
+            g["lr_scale"] = lr_scale if g["use_muon"] else 1.0
+        if use_fused is None:
+            params = decay + no_decay
+            use_fused = bool(params) and all(p.is_cuda for p in params)
+        opt = MuonAdamW(groups, lr=lr, betas=(beta1, beta2), eps=1e-8, weight_decay=weight_decay,
+                        muon_momentum=muon_momentum, muon_nesterov=muon_nesterov,
+                        ns_steps=muon_ns_steps, use_fused=use_fused)
+        setattr(opt, "_kouun_fused", bool(getattr(opt, "_kouun_fused", False)))
+        return opt
+
+    # ---- AdamW ----
+    adam_groups = [{"params": g["params"], "weight_decay": g["weight_decay"], "lr_scale": 1.0}
+                   for g in groups]
     if use_fused is None:
         params = decay + no_decay
         use_fused = bool(params) and all(p.is_cuda for p in params)
     fused_used = False
     if use_fused:
         try:
-            opt = torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=True)
+            opt = torch.optim.AdamW(adam_groups, lr=lr, betas=(beta1, beta2), eps=1e-8, fused=True)
             fused_used = True
         except (TypeError, RuntimeError) as e:  # noqa: PERF203
             warnings.warn(f"fused AdamW を利用できないため通常 AdamW にフォールバックします: {e}")
-            opt = torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8)
+            opt = torch.optim.AdamW(adam_groups, lr=lr, betas=(beta1, beta2), eps=1e-8)
     else:
-        opt = torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8)
+        opt = torch.optim.AdamW(adam_groups, lr=lr, betas=(beta1, beta2), eps=1e-8)
     setattr(opt, "_kouun_fused", fused_used)
     return opt
 
 
 def lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int,
-          min_lr_ratio: float = 0.1) -> float:
+          min_lr_ratio: float = 0.1, schedule: str = "cosine", decay_frac: float = 0.2,
+          min_lr: Optional[float] = None, elapsed_frac: Optional[float] = None) -> float:
+    """学習率スケジュール。
+
+    - cosine: warmup → cosine decay（従来どおり）
+    - wsd   : warmup → stable（一定 lr）→ ラスト decay_frac（既定 20%）だけ cos で min_lr へ
+              ``elapsed_frac``（経過時間 / time_limit）が step 進捗より進んでいればそちらを
+              使うので、step 上限に届かず途中打ち切りになっても必ず谷底まで降りる。
+    """
+    floor = base_lr * min_lr_ratio if min_lr is None else float(min_lr)
     if step < warmup_steps:
         return base_lr * (step + 1) / max(1, warmup_steps)
     progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
     progress = min(max(progress, 0.0), 1.0)
+    if schedule == "wsd":
+        if elapsed_frac is not None:
+            progress = max(progress, min(max(elapsed_frac, 0.0), 1.0))
+        start = 1.0 - max(0.0, min(1.0, float(decay_frac)))
+        if progress <= start:
+            return base_lr
+        t = (progress - start) / max(1e-9, 1.0 - start)
+        t = min(max(t, 0.0), 1.0)
+        return floor + (base_lr - floor) * 0.5 * (1.0 + math.cos(math.pi * t))
     return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
 
@@ -164,12 +269,42 @@ class TrainingLogger:
 # 評価 (固定 eval バッチでの lm / mtp loss と top-1 accuracy)
 # ---------------------------------------------------------------------------
 def evaluate_loss(model: KouunLLM, eval_ids: torch.Tensor, eval_labels: torch.Tensor,
-                  device: torch.device, compute_dtype: torch.dtype, mtp_weight: float) -> dict:
+                  device: torch.device, compute_dtype: torch.dtype, mtp_weight: float,
+                  z_loss: float = 0.0, chunk_size: Optional[int] = None) -> dict:
     was_training = model.training
     model.eval()
+    adaptive = getattr(getattr(model, "cfg", None), "head_mode", "full") == "adaptive"
+    if adaptive:
+        with torch.no_grad(), autocast_ctx(device, compute_dtype):
+            h, mtp_h = model(eval_ids, output_hidden_states=True)
+            loss, _ = compute_kouun_loss_hidden(h, mtp_h, model.lm_head, eval_labels, mtp_weight,
+                                               z_loss=z_loss, chunk_size=chunk_size or 512)
+            lm_loss, _ = linear_ce_mean(h[:, :-1], model.lm_head, eval_labels[:, 1:],
+                                         chunk_size=chunk_size or 512)
+            if mtp_h is not None and eval_labels.size(1) > 2:
+                mtp_loss, _ = linear_ce_mean(mtp_h[:, :-2], model.lm_head, eval_labels[:, 2:],
+                                              chunk_size=chunk_size or 512)
+            else:
+                mtp_loss = lm_loss.new_zeros(())
+            met = {"loss": float(loss.detach().cpu()), "lm_loss": float(lm_loss.detach().cpu()),
+                   "mtp_loss": float(mtp_loss.detach().cpu()), "mtp_weight": float(mtp_weight),
+                   "z_loss": 0.0}
+            with torch.no_grad():
+                logits = model._project(h)
+                lm_pred = logits[:, :-1].argmax(-1)
+                met["lm_top1_acc"] = float((lm_pred == eval_labels[:, 1:]).float().mean().cpu())
+                if mtp_h is not None and eval_labels.size(1) > 2:
+                    mlogits = model._project(mtp_h)
+                    mtp_pred = mlogits[:, :-2].argmax(-1)
+                    met["mtp_top1_acc"] = float((mtp_pred == eval_labels[:, 2:]).float().mean().cpu())
+                else:
+                    met["mtp_top1_acc"] = 0.0
+        if was_training:
+            model.train()
+        return met
     with torch.no_grad(), autocast_ctx(device, compute_dtype):
         logits, mtp_logits = model(eval_ids)
-    _, met = compute_kouun_loss(logits, mtp_logits, eval_labels, mtp_weight)
+    _, met = compute_kouun_loss(logits, mtp_logits, eval_labels, mtp_weight, z_loss=z_loss)
     with torch.no_grad():
         lm_pred = logits[:, :-1].argmax(-1)
         met["lm_top1_acc"] = float((lm_pred == eval_labels[:, 1:]).float().mean().cpu())
@@ -272,9 +407,65 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", default="auto", choices=["auto", "cuda", "mps", "cpu", "tpu"],
                    help="実行バックエンド。auto は CUDA→MPS→CPU を自動選択 (既定 auto)。"
                         "tpu は torch_xla (xm.xla_device) を使う")
-    p.add_argument("--moe-mode", default=None, choices=["sparse", "capacity"],
+    p.add_argument("--moe-mode", default=None, choices=["sparse", "capacity", "lora"],
                    help="MoE dispatch 方式。sparse=可変長 (通常の既定), capacity=固定 shape padded "
-                        "(TPU / torch.compile 向け; --backend tpu で未指定なら capacity)")
+                        "(TPU / torch.compile 向け; --backend tpu で未指定なら capacity), "
+                        "lora=LoRA-MoE (共通ベース FFN + 低ランクアダプタ n_lora_experts 個)")
+    p.add_argument("--moe-router", default=None, choices=["softmax", "relu"],
+                   help="ルーター方式。softmax=現行 (既定), relu=ReMoE (ReLU ゲートで 0〜複数個を動的選択)")
+    p.add_argument("--n-lora-experts", type=int, default=None, help="LoRA-MoE の低ランクアダプタ数 (既定 64)")
+    p.add_argument("--lora-rank", type=int, default=None, help="LoRA-MoE の rank (既定 8)")
+    p.add_argument("--head-mode", default=None, choices=["full", "adaptive"],
+                   help="LM head 方式。full=通常の tied linear (既定), adaptive=2 段 clustered softmax")
+    p.add_argument("--adaptive-core-size", type=int, default=None, help="adaptive head のコア語彙数 (既定 2048)")
+    p.add_argument("--adaptive-cluster-size", type=int, default=None, help="adaptive head の 1 クラスタサイズ (既定 256)")
+    p.add_argument("--lr-schedule", default="cosine", choices=["cosine", "wsd"],
+                   help="学習率スケジュール。cosine=従来, wsd=warmup-stable-decay (ラスト 20%% decay)")
+    p.add_argument("--wsd-decay-frac", type=float, default=0.2, help="wsd の decay 区間の割合 (既定 0.2)")
+    p.add_argument("--min-lr", type=float, default=None,
+                   help="最小学習率 (未指定は --min-lr-ratio × --lr)")
+    p.add_argument("--ema", action="store_true",
+                   help="EMA/SWA: 終盤の重み平均を保持し最終チェックポイントに保存")
+    p.add_argument("--ema-decay", type=float, default=0.995, help="EMA の減衰率 (既定 0.995)")
+    p.add_argument("--ema-start-frac", type=float, default=0.7,
+                   help="この進捗割合から EMA 平均をはじめる (既定 0.7 = 後半 30%%)")
+    p.add_argument("--final-mix", default=None,
+                   help="ラスト --final-mix-frac で比重を上げる対話・知識系データ (カンマ区切り名。例: oasst_ja,wiki_ja)")
+    p.add_argument("--final-mix-frac", type=float, default=0.15, help="終盤ブースト区間の割合 (既定 0.15)")
+    p.add_argument("--final-mix-ratio", type=float, default=0.5,
+                   help="終盤ブースト区間でブーストデータを使うバッチ割合 (既定 0.5)")
+    p.add_argument("--ce-mode", default="auto", choices=["auto", "chunked", "full"],
+                   help="cross entropy の計算方式。auto=CUDA なら chunked / CPU は full, chunked=チャンクごとに "
+                        "linear+CE (ピーク VRAM 削減), full=一括 logits")
+    p.add_argument("--ce-chunk-size", type=int, default=1024,
+                   help="chunked CE の 1 チャンクあたりトークン数 (既定 1024)")
+    p.add_argument("--z-loss", type=float, default=1e-4,
+                   help="z-loss 係数 z_loss * mean(logsumexp(logits)^2) (既定 1e-4、0 で無効)")
+    p.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"],
+                   help="最適化器。adamw=通常 AdamW, muon=2D 隠れ層重みに Muon + それ以外 AdamW のハイブリッド")
+    p.add_argument("--beta1", type=float, default=0.9, help="AdamW beta1 (既定 0.9)")
+    p.add_argument("--beta2", type=float, default=0.95, help="AdamW beta2 (既定 0.95)")
+    p.add_argument("--muon-lr", type=float, default=None,
+                   help="Muon グループの学習率 (未指定は --lr)")
+    p.add_argument("--muon-momentum", type=float, default=0.95, help="Muon 運動量 (既定 0.95)")
+    p.add_argument("--no-muon-nesterov", action="store_true", help="Muon の Nesterov を無効化")
+    p.add_argument("--muon-ns-steps", type=int, default=5, help="Newton-Schulz 反復回数 (既定 5)")
+    p.add_argument("--ssm-mode", default=None, choices=["mamba2", "mamba3", "kda"],
+                   help="SSM 比較スイッチ。mamba2=既存 (既定), mamba3=台形則 SISO, kda=チャネルゲート Delta 則再帰アテンション")
+    p.add_argument("--residual-mode", default=None, choices=["std", "mhc2"],
+                   help="残差方式。std=通常 (既定), mhc2=2-stream mHC (Sinkhorn 二重確率 mixing)")
+    p.add_argument("--engram", action="store_true", help="Engram-Lite (N-gram ハッシュ表知識メモリ) を有効化")
+    p.add_argument("--engram-buckets", type=int, default=None, help="Engram の 1 n-gram あたりバケット数 (既定 8192)")
+    p.add_argument("--engram-dim", type=int, default=None, help="Engram 埋め込み次元 (既定 128)")
+    p.add_argument("--titans-lite", action="store_true", help="Titans-Lite (独立した長期記憶ステート) を有効化")
+    p.add_argument("--titans-dim", type=int, default=None, help="Titans-Lite メモリ次元 (既定 64)")
+    p.add_argument("--compute-controller", action="store_true",
+                   help="Adaptive Compute Controller: トークン難易度で MoE 予算 (Easy=Top-1/Normal=Top-k/Hard=Top-k+1) を調整")
+    p.add_argument("--adaptive-mix", action="store_true",
+                   help="Adaptive Dataset Mixer: ソース別 val loss の改善量と学習回数でサンプリング比率を動的調整")
+    p.add_argument("--adaptive-mix-every", type=int, default=50, help="Adaptive Mixer の比率更新間隔 step (既定 50)")
+    p.add_argument("--adaptive-mix-min-weight", type=float, default=0.02, help="Mixer の最小ソース比率 (既定 0.02)")
+    p.add_argument("--adaptive-mix-repeat-penalty", type=float, default=0.15, help="Mixer の重複 (epoch) ペナルティ (既定 0.15)")
     p.add_argument("--compile", default="off", choices=["off", "auto", "on"],
                    help="torch.compile の有効化 (既定 off)。auto/on は CUDA + capacity モード + "
                         "単一 GPU のときだけ有効化される")
@@ -289,7 +480,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-cache", action="store_true", help="トークン列キャッシュを使わず毎回トークン化する")
     p.add_argument("--log-every", type=int, default=10, help="ログ表示間隔 step")
     return p
-
 
 # ---------------------------------------------------------------------------
 # main
@@ -352,6 +542,34 @@ def main(argv=None):
             overrides.update(dict(d_model=64, n_q_heads=1, n_kv_heads=1, head_dim=64,
                                   expert_ff=16, attn_impl="sdpa", ssm_impl="torch"))
         overrides["moe_mode"] = moe_mode_resolved
+        if args.moe_router is not None:
+            overrides["moe_router"] = args.moe_router
+        if args.n_lora_experts is not None:
+            overrides["n_lora_experts"] = args.n_lora_experts
+        if args.lora_rank is not None:
+            overrides["lora_rank"] = args.lora_rank
+        if args.head_mode is not None:
+            overrides["head_mode"] = args.head_mode
+        if args.adaptive_core_size is not None:
+            overrides["adaptive_core_size"] = args.adaptive_core_size
+        if args.adaptive_cluster_size is not None:
+            overrides["adaptive_cluster_size"] = args.adaptive_cluster_size
+        if args.ssm_mode is not None:
+            overrides["ssm_mode"] = args.ssm_mode
+        if args.residual_mode is not None:
+            overrides["residual_mode"] = args.residual_mode
+        if args.engram:
+            overrides["use_engram"] = True
+        if args.engram_buckets is not None:
+            overrides["engram_buckets"] = args.engram_buckets
+        if args.engram_dim is not None:
+            overrides["engram_dim"] = args.engram_dim
+        if args.titans_lite:
+            overrides["use_titans_lite"] = True
+        if args.titans_dim is not None:
+            overrides["titans_dim"] = args.titans_dim
+        if args.compute_controller:
+            overrides["compute_controller"] = True
         cfg = cfg.with_overrides(**overrides)
         if is_tpu and moe_mode_resolved != "capacity":
             log("[注意] --backend tpu では --moe-mode capacity を推奨します (sparse は動的 shape)")
@@ -377,7 +595,11 @@ def main(argv=None):
             raise ValueError(f"--vocab-size {vocab_size} がトークナイザ語彙数 {tokenizer_vocab} より小さいです")
         if vocab_size != cfg.vocab_size:
             cfg = cfg.with_overrides(vocab_size=vocab_size)
-
+        # Engram の語彙版メタデータを tokenizer 実測に紐づける
+        try:
+            cfg = cfg.with_overrides(engram_vocab_version=f"v1-{tokenizer_vocab}")
+        except Exception:  # noqa: BLE001
+            pass
         if is_main:
             log(f"=== 孤雲LLM 学習 ===")
             log(f"  config        : {cfg!r}")
@@ -438,7 +660,63 @@ def main(argv=None):
         sig = hashlib.md5(json.dumps(sig_parts, sort_keys=True).encode()).hexdigest()[:12]
         cache_path = os.path.join(out_dir, f".cache_tokens_{sig}.npy")
 
-        if (not args.no_cache) and os.path.exists(cache_path):
+        mixer = None
+        if args.adaptive_mix and is_dist:
+            log("  [adaptive-mix] DDP では無効化します（単一プロセスで使用してください）")
+        if args.adaptive_mix and not is_dist and args.data and not args.hf_dataset:
+            try:
+                from kouun.data import build_token_stream, iter_documents, subsample_tokens_by_blocks
+                from kouun.mixer import AdaptiveMixer
+                source_arrays = {}
+                for path in [p.strip() for p in str(args.data).split(",") if p.strip()]:
+                    files = []
+                    if os.path.isdir(path):
+                        for fn in sorted(os.listdir(path)):
+                            full = os.path.join(path, fn)
+                            if os.path.isfile(full) and fn.lower().endswith((".txt", ".md", ".jsonl", ".json", ".csv", ".tsv", ".parquet")):
+                                files.append(full)
+                    elif os.path.isfile(path):
+                        files.append(path)
+                    for f in files:
+                        key = os.path.basename(f)
+                        while key in source_arrays:
+                            key = "x_" + key
+                        docs = iter_documents([f], text_field=args.text_field, min_chars=args.min_chars, verbose=False)
+                        source_arrays[key] = np.asarray(
+                            build_token_stream(docs, tokenizer, bos_id=cfg.bos_token_id,
+                                               eos_id=cfg.eos_token_id, show_progress=False), dtype=np.int32)
+                # --mix 比率キャップを source 名ごとに適用
+                for pat, ratio in parse_mix_spec(args.mix):
+                    matched = [k for k in source_arrays if pat in k]
+                    if not matched:
+                        continue
+                    others = sum(int(v.size) for k, v in source_arrays.items() if k not in matched)
+                    group_total = sum(int(source_arrays[k].size) for k in matched)
+                    cap = 0 if ratio <= 0 else int(others * ratio / max(1e-12, 1.0 - ratio))
+                    if group_total > cap > 0:
+                        for k in matched:
+                            sub_cap = max(1, int(cap * source_arrays[k].size / group_total))
+                            source_arrays[k] = subsample_tokens_by_blocks(
+                                source_arrays[k], sub_cap, seed=args.seed, eos_id=cfg.eos_token_id)
+                if len(source_arrays) >= 2:
+                    mixer = AdaptiveMixer(
+                        source_arrays, args.seq_len, seed=args.seed, device=device,
+                        min_weight=args.adaptive_mix_min_weight,
+                        repeat_penalty=args.adaptive_mix_repeat_penalty)
+                    flat = np.asarray(np.concatenate([source_arrays[n] for n in mixer.names]), dtype=np.int32)
+                    log(f"  adaptive-mix  : {len(mixer.names)} sources → {mixer.describe()}")
+                    if not args.no_cache:
+                        np.save(cache_path, flat)
+                else:
+                    log(f"  [adaptive-mix] ソースが 1 つ以下 ({len(source_arrays)}) のため無効化")
+            except Exception as e:  # noqa: BLE001
+                log(f"  [adaptive-mix] 初期化に失敗したため無効化: {e}")
+                mixer = None
+                flat = None
+
+        if mixer is not None:
+            pass
+        elif (not args.no_cache) and os.path.exists(cache_path):
             flat = np.load(cache_path)
             log(f"  data tokens   : {flat.size:,} (キャッシュ {cache_path})")
         else:
@@ -477,14 +755,65 @@ def main(argv=None):
 
         # ---------------- optimizer / sampler / eval ----------------
         scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled(device, compute_dtype))
-        optimizer = build_optimizer(base_model, lr=args.lr, weight_decay=args.weight_decay)
+        optimizer = build_optimizer(
+            base_model, lr=args.lr, weight_decay=args.weight_decay,
+            beta1=args.beta1, beta2=args.beta2, optimizer=args.optimizer,
+            muon_lr=args.muon_lr, muon_momentum=args.muon_momentum,
+            muon_nesterov=not args.no_muon_nesterov, muon_ns_steps=args.muon_ns_steps,
+        )
         sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + rank, device=device,
-                                gpu_sampler=args.gpu_sampler)
-        # eval は VRAM を二重に使わないよう常に CPU 側サンプラー (pinned fallback)
+                                gpu_sampler=args.gpu_sampler)        # eval は VRAM を二重に使わないよう常に CPU 側サンプラー (pinned fallback)
         eval_sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + 1000 + rank,
                                      device=device, gpu_sampler="off")
-        log(f"  optimizer     : AdamW fused={'on' if getattr(optimizer, '_kouun_fused', False) else 'off'}")
+        opt_kind = ("Muon+AdamW" if args.optimizer == "muon" else "AdamW")
+        log(f"  optimizer     : {opt_kind} fused={'on' if getattr(optimizer, '_kouun_fused', False) else 'off'} "
+            f"beta2={args.beta2} lr_schedule={args.lr_schedule}")
         log(f"  sampler       : {sampler.describe()}")
+
+        # ---- 終盤ブースト (--final-mix): 対話・知識系ファイルのサンプラーを別に持つ ----
+        boost_sampler = None
+        boost_desc = None
+        if args.final_mix:
+            try:
+                data_paths = [p.strip() for p in str(args.data or "").split(",") if p.strip()]
+                pats = [s.strip() for s in str(args.final_mix).split(",") if s.strip()]
+                boost_files = []
+                for path in data_paths:
+                    if os.path.isdir(path):
+                        for fn in sorted(os.listdir(path)):
+                            full = os.path.join(path, fn)
+                            if os.path.isfile(full) and any(pat in fn or pat in path for pat in pats):
+                                if full not in boost_files:
+                                    boost_files.append(full)
+                    elif any(pat in os.path.basename(path) or pat in path for pat in pats):
+                        boost_files.append(path)
+                if boost_files and is_main:
+                    from kouun.data import build_token_stream, iter_documents
+                    arrs = []
+                    for f in boost_files:
+                        docs = iter_documents([f], text_field=args.text_field, min_chars=args.min_chars, verbose=False)
+                        arrs.append(np.asarray(build_token_stream(docs, tokenizer, bos_id=cfg.bos_token_id,
+                                                                   eos_id=cfg.eos_token_id, show_progress=False),
+                                              dtype=np.int32))
+                    if arrs:
+                        boost_flat = np.concatenate(arrs)
+                        if boost_flat.size >= args.seq_len + 3:
+                            boost_sampler = CorpusSampler(boost_flat, args.seq_len, seed=args.seed + 500 + rank,
+                                                          device=device, gpu_sampler="off")
+                            boost_desc = {"files": [os.path.basename(f) for f in boost_files],
+                                          "tokens": int(boost_flat.size),
+                                          "ratio": args.final_mix_ratio, "frac": args.final_mix_frac}
+                            log(f"  final-mix     : {[os.path.basename(f) for f in boost_files]} "
+                                f"({boost_flat.size:,} tokens) ラスト {args.final_mix_frac:.0%} で "
+                                f"バッチの {args.final_mix_ratio:.0%}")
+                        else:
+                            log(f"  [final-mix] トークン不足 ({boost_flat.size:,}) のため無効化")
+            except Exception as e:  # noqa: BLE001
+                log(f"  [final-mix] 準備に失敗したため無効化: {e}")
+        if is_dist:
+            boost_sampler = None
+            if is_main:
+                log("  [final-mix] DDP では無効化します")
 
         # ---- torch.compile (安全に使える条件のときだけ) ----
         forward_model = model
@@ -509,7 +838,8 @@ def main(argv=None):
         initial_eval = None
         if is_main:
             ev_ids, ev_labels = eval_sampler.sample(args.eval_batch, device)
-            initial_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end)
+            initial_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
+                                         z_loss=args.z_loss, chunk_size=args.ce_chunk_size)
             log(f"[eval] 学習前 (固定 eval {args.eval_batch}x{args.seq_len}): "
                 f"lm={initial_eval['lm_loss']:.4f} mtp={initial_eval['mtp_loss']:.4f} "
                 f"(lm_top1={initial_eval['lm_top1_acc']:.3f}, mtp_top1={initial_eval['mtp_top1_acc']:.3f})")
@@ -547,6 +877,20 @@ def main(argv=None):
                 "backend": backend, "moe_mode": cfg.moe_mode, "mix": args.mix,
                 "gpu_sampler": sampler.mode, "compile": bool(compile_used),
                 "fused_optimizer": bool(getattr(optimizer, "_kouun_fused", False)),
+                "optimizer": args.optimizer, "beta1": args.beta1, "beta2": args.beta2,
+                "muon_lr": args.muon_lr, "muon_momentum": args.muon_momentum,
+                "lr_schedule": args.lr_schedule, "wsd_decay_frac": args.wsd_decay_frac,
+                "min_lr": args.min_lr, "ema": bool(args.ema), "ema_decay": args.ema_decay,
+                "ema_start_frac": args.ema_start_frac, "z_loss": args.z_loss,
+                "ce_mode": args.ce_mode, "ce_chunk_size": args.ce_chunk_size,
+                "head_mode": cfg.head_mode, "moe_router": cfg.moe_router,
+                "ssm_mode": getattr(cfg, "ssm_mode", "mamba2"),
+                "residual_mode": getattr(cfg, "residual_mode", "std"),
+                "use_engram": bool(getattr(cfg, "use_engram", False)),
+                "use_titans_lite": bool(getattr(cfg, "use_titans_lite", False)),
+                "compute_controller": bool(getattr(cfg, "compute_controller", False)),
+                "adaptive_mix": bool(mixer is not None),
+                "final_mix": args.final_mix, "final_mix_info": boost_desc,
             },
             "data": {"corpus_tokens": int(flat.size), "tokenizer_vocab_size": tokenizer_vocab,
                      "vocab_size_embedding": cfg.vocab_size},
@@ -574,14 +918,18 @@ def main(argv=None):
 
         def _save_checkpoint(current_summary: dict, stage: str):
             nonlocal logger
-            if is_main:
-                if logger is not None:
-                    logger.data["summary"] = current_summary
-                    logger.flush()
-                info = _save_trained_bundle(base_model, cfg, out_dir, args.final_save_dtype,
-                                            tokenizer_path, current_summary, stage=stage,
-                                            training_log_path=log_path)
-                log(f"[checkpoint] 保存: {out_dir} ({info['weight_file']} {info['weight_bytes']:,} bytes, stage={stage})")
+            backup = _swap_in_ema() if ema_state is not None else None
+            try:
+                if is_main:
+                    if logger is not None:
+                        logger.data["summary"] = current_summary
+                        logger.flush()
+                    info = _save_trained_bundle(base_model, cfg, out_dir, args.final_save_dtype,
+                                                tokenizer_path, current_summary, stage=stage,
+                                                training_log_path=log_path)
+                    log(f"[checkpoint] 保存: {out_dir} ({info['weight_file']} {info['weight_bytes']:,} bytes, stage={stage})")
+            finally:
+                _swap_out_ema(backup)
             if is_dist:
                 dist.barrier()
 
@@ -616,23 +964,82 @@ def main(argv=None):
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 
+        use_chunked = (args.ce_mode == "chunked") or (args.ce_mode == "auto" and device.type == "cuda")
+        use_hidden_path = use_chunked or (cfg.head_mode == "adaptive")
+        if is_main:
+            log(f"  ce_mode       : {'chunked(%d)' % args.ce_chunk_size if use_chunked else 'full'} "
+                f"z_loss={args.z_loss} head={cfg.head_mode} router={cfg.moe_router}")
+        ema_state = None
+        ema_updates = 0
+        ema_used = False
+
+        def _swap_in_ema():
+            if ema_state is None:
+                return None
+            backup = {}
+            with torch.no_grad():
+                for n, p in base_model.named_parameters():
+                    s = ema_state.get(n)
+                    if s is None:
+                        continue
+                    backup[n] = p.detach().clone()
+                    p.data.copy_(s.to(device=p.device, dtype=p.dtype))
+            return backup
+
+        def _swap_out_ema(backup):
+            if not backup:
+                return
+            with torch.no_grad():
+                for n, p in base_model.named_parameters():
+                    if n in backup:
+                        p.data.copy_(backup[n])
+
         for step in range(args.steps):
             optimizer.zero_grad(set_to_none=True)
             w = mtp_loss_weight(step, args.steps, cfg.mtp_loss_weight_initial, cfg.mtp_loss_weight_final)
             step_metrics = None
             aborted = False
             step_tokens = 0
+            elapsed_now = time.time() - t_start
+            elapsed_frac = (elapsed_now / args.time_limit) if args.time_limit else None
+            progress_now = max(step / max(1, args.steps - 1), elapsed_frac or 0.0)
+            final_phase = bool(boost_sampler is not None and progress_now >= (1.0 - args.final_mix_frac))
 
             for micro in range(args.grad_accum):
-                ids, labels = sampler.sample(args.micro_batch, device)
+                if mixer is not None:
+                    ids, labels = mixer.sample(args.micro_batch, device)
+                elif final_phase:
+                    nb = max(0, min(args.micro_batch, int(round(args.micro_batch * args.final_mix_ratio))))
+                    if nb >= args.micro_batch:
+                        ids, labels = boost_sampler.sample(args.micro_batch, device)
+                    elif nb > 0:
+                        ids_m, labels_m = sampler.sample(args.micro_batch - nb, device)
+                        ids_b, labels_b = boost_sampler.sample(nb, device)
+                        ids = torch.cat([ids_m, ids_b], dim=0)
+                        labels = torch.cat([labels_m, labels_b], dim=0)
+                    else:
+                        ids, labels = sampler.sample(args.micro_batch, device)
+                else:
+                    ids, labels = sampler.sample(args.micro_batch, device)
                 tokens_seen += args.micro_batch * args.seq_len * world_size
                 step_tokens += args.micro_batch * args.seq_len * world_size
                 use_sync = is_dist and (micro == args.grad_accum - 1)
                 ctx = model.no_sync() if (is_dist and not use_sync) else contextlib.nullcontext()
                 with ctx:
-                    with autocast_ctx(device, compute_dtype):
-                        logits, mtp_logits = forward_model(ids, grad_checkpoint=bool(args.checkpoint))
-                    loss, metrics = compute_kouun_loss(logits, mtp_logits, labels, w)
+                    if use_hidden_path:
+                        with autocast_ctx(device, compute_dtype):
+                            h, mtp_h = forward_model(ids, grad_checkpoint=bool(args.checkpoint),
+                                                     output_hidden_states=True)
+                            loss, metrics = compute_kouun_loss_hidden(
+                                h, mtp_h, base_model.lm_head, labels, w,
+                                chunk_size=args.ce_chunk_size, z_loss=args.z_loss)
+                        logits = mtp_logits = None
+                    else:
+                        with autocast_ctx(device, compute_dtype):
+                            logits, mtp_logits = forward_model(ids, grad_checkpoint=bool(args.checkpoint))
+                        loss, metrics = compute_kouun_loss(logits, mtp_logits, labels, w,
+                                                           z_loss=args.z_loss)
+                        h = mtp_h = None
                     nonfinite = not bool(torch.isfinite(loss).all().item())
                     if is_dist:
                         flag = torch.tensor(1 if nonfinite else 0, device=device)
@@ -642,9 +1049,14 @@ def main(argv=None):
                         nonfinite_loss_count += 1
                         if use_sync:
                             # DDP はこの backward で全 rank の同期を期待するため、ゼロ勾配のダミー backward で完了させる
-                            dummy = logits.float().sum() * 0.0
-                            if mtp_logits is not None:
-                                dummy = dummy + mtp_logits.float().sum() * 0.0
+                            if use_hidden_path:
+                                dummy = h.float().sum() * 0.0
+                                if mtp_h is not None:
+                                    dummy = dummy + mtp_h.float().sum() * 0.0
+                            else:
+                                dummy = logits.float().sum() * 0.0
+                                if mtp_logits is not None:
+                                    dummy = dummy + mtp_logits.float().sum() * 0.0
                             scaler.scale(dummy).backward()
                         aborted = True
                         break
@@ -693,15 +1105,20 @@ def main(argv=None):
                 scaler.unscale_(optimizer)
             grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
             grad_norm = float(grad_norm_t)
-            lr = lr_at(step, args.steps, args.lr, args.warmup_steps, args.min_lr_ratio)
+            elapsed_frac = ((time.time() - t_start) / args.time_limit) if args.time_limit else None
+            lr = lr_at(step, args.steps, args.lr, args.warmup_steps, args.min_lr_ratio,
+                       schedule=args.lr_schedule, decay_frac=args.wsd_decay_frac,
+                       min_lr=args.min_lr, elapsed_frac=elapsed_frac)
             for g in optimizer.param_groups:
-                g["lr"] = lr
-
+                g["lr"] = lr * float(g.get("lr_scale", 1.0))
+            stepped = False
             if scaler.is_enabled():
                 scaler.step(optimizer)      # 勾配に inf/nan があれば GradScaler が自動でスキップ
                 scaler.update()
                 if not math.isfinite(grad_norm):
                     nonfinite_grad_count += 1
+                else:
+                    stepped = True
             else:
                 if math.isfinite(grad_norm):
                     if is_tpu:
@@ -712,10 +1129,27 @@ def main(argv=None):
                             xm.mark_step()
                     else:
                         optimizer.step()
+                    stepped = True
                 else:
                     nonfinite_grad_count += 1
                     skipped_steps += 1
                     optimizer.zero_grad(set_to_none=True)
+
+            # --- EMA / SWA (--ema): 終盤だけ重み平均を保持 ---
+            if args.ema and stepped:
+                progress_after = max((step + 1) / max(1, args.steps), elapsed_frac or 0.0)
+                if progress_after >= args.ema_start_frac:
+                    if ema_state is None:
+                        ema_state = {n: p.detach().clone().float() for n, p in base_model.named_parameters()}
+                        ema_updates = 0
+                        log(f"[ema] 終盤の重み平均を開始します (decay={args.ema_decay}, step={step})")
+                    else:
+                        d = float(args.ema_decay)
+                        with torch.no_grad():
+                            for n, p in base_model.named_parameters():
+                                s = ema_state[n]
+                                s.mul_(d).add_(p.detach().float(), alpha=1.0 - d)
+                        ema_updates += 1
 
             actual_steps = step + 1
             row = dict(step_metrics or {})
@@ -728,6 +1162,7 @@ def main(argv=None):
                 "router_load_max_ratio": load_ratio,
                 "grad_norm": grad_norm,
                 "elapsed_sec": time.time() - t_start,
+                "final_boost": bool(final_phase),
             })
             if is_main and logger is not None:
                 logger.log(row)
@@ -741,10 +1176,37 @@ def main(argv=None):
             # --- 定期 eval (rank 0 のみ) ---
             if args.eval_every > 0 and (step + 1) % args.eval_every == 0:
                 if is_main:
-                    last_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end)
+                    last_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
+                                              z_loss=args.z_loss, chunk_size=args.ce_chunk_size)
                     print(f"[eval] step {step + 1}: lm={last_eval['lm_loss']:.4f} mtp={last_eval['mtp_loss']:.4f} "
                           f"(lm_top1={last_eval['lm_top1_acc']:.3f}, mtp_top1={last_eval['mtp_top1_acc']:.3f})",
                           flush=True)
+
+            # --- Adaptive Dataset Mixer: ソース別 val loss を定期的に測って比率を更新 (rank 0 のみ) ---
+            if mixer is not None and args.adaptive_mix_every > 0 and (step + 1) % args.adaptive_mix_every == 0 and is_main:
+                val_losses = {}
+                was_train = base_model.training
+                base_model.eval()
+                with torch.no_grad():
+                    for name in mixer.names:
+                        v_ids, v_labels = mixer.val_batches[name]
+                        v_ids = v_ids.to(device)
+                        v_labels = v_labels.to(device)
+                        with autocast_ctx(device, compute_dtype):
+                            if use_hidden_path:
+                                vh, _ = base_model(v_ids, output_hidden_states=True)
+                                vloss, _ = compute_kouun_loss_hidden(
+                                    vh, None, base_model.lm_head, v_labels, 0.0,
+                                    chunk_size=args.ce_chunk_size, z_loss=0.0)
+                            else:
+                                v_logits, _ = base_model(v_ids)
+                                vloss, _ = compute_kouun_loss(v_logits, None, v_labels, 0.0)
+                        val_losses[name] = float(vloss.detach().cpu())
+                if was_train:
+                    base_model.train()
+                new_w = mixer.update(val_losses)
+                log(f"[adaptive-mix] step {step + 1}: "
+                    + ", ".join(f"{n}={val_losses[n]:.3f}(w={new_w[n]:.3f})" for n in mixer.names))
 
             # --- 定期チェックポイント (rank 0 のみ保存) ---
             if args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps:
@@ -764,11 +1226,16 @@ def main(argv=None):
                     f"(planned {args.steps}, 完了 {actual_steps} steps)")
                 break
 
-        # ---------------- 最終 eval + 保存 ----------------
+        # ---------------- 最終 eval + 保存 (EMA があれば EMA 重みを採用) ----------------
+        if ema_state is not None:
+            _swap_in_ema()
+            ema_used = True
+            log(f"[ema] EMA 重みを最終チェックポイントに採用しました (updates={ema_updates})")
         model.eval()
         final_eval = None
         if is_main:
-            last_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end)
+            last_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
+                                      z_loss=args.z_loss, chunk_size=args.ce_chunk_size)
             final_eval = last_eval
             elapsed = time.time() - t_start
             print(f"[eval] 学習後: lm={final_eval['lm_loss']:.4f} mtp={final_eval['mtp_loss']:.4f} "
@@ -777,7 +1244,12 @@ def main(argv=None):
                   f"dtype={compute_dtype} device={device} skipped={skipped_steps}", flush=True)
 
         summary = _summary("completed" if not stopped_early else "stopped_by_time_limit",
-                           {"final_eval": final_eval, "stopped_early_by_time_limit": stopped_early})
+                           {"final_eval": final_eval, "stopped_early_by_time_limit": stopped_early,
+                            "ema_used": ema_used, "ema_updates": ema_updates,
+                            "ce_mode": "chunked" if use_chunked else "full",
+                            "adaptive_mix_weights": ({n: float(w) for n, w in zip(mixer.names, mixer.weights.tolist())}
+                                                     if mixer is not None else None),
+                            "engram_stats": (base_model.engram.last_stats if getattr(base_model, "engram", None) is not None else None)})
         if is_dist:
             dist.barrier()
         _save_checkpoint(summary, stage="base_model_trained")

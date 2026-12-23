@@ -482,12 +482,15 @@ def parse_mix_spec(mix: Optional[str]) -> List[Tuple[str, float]]:
 
 
 def subsample_tokens_by_blocks(flat: np.ndarray, max_tokens: int, seed: int = 0,
-                               block_tokens: int = 65536) -> np.ndarray:
+                               block_tokens: int = 65536, eos_id: Optional[int] = None) -> np.ndarray:
     """トークン列から全体に散らばる固定長ブロックをランダムに選び、max_tokens 以内に抑える。
 
     - ドキュメントの前半だけ残すなどの偏りを避けるため、全体を block_tokens ごとに区切り、
       シード付きでランダムにブロックを選んで結合する。
     - max_tokens が block_tokens より小さい場合はランダムな連続区間を切り出す。
+    - ``eos_id`` を渡すと、各ブロックの端を文書境界（BOS/EOS）に寄せる：先頭は最初の EOS の直後から、
+      末尾は最後の EOS までにトリミングする。ブロックの継ぎ目で文書が途中で切れて無関係な
+      文章同士が連結されるノイズを減らす（トリミングできない場合はそのまま）。
     """
     flat = np.asarray(flat)
     if max_tokens <= 0:
@@ -504,15 +507,30 @@ def subsample_tokens_by_blocks(flat: np.ndarray, max_tokens: int, seed: int = 0,
     if take >= n_blocks:
         return flat[:max_tokens].copy()
     chosen = np.sort(rng.choice(n_blocks, size=take, replace=False))
-    parts = [flat[b * block:min((b + 1) * block, flat.size)] for b in chosen]
-    out = np.concatenate(parts)
+    parts = []
+    for bi, b in enumerate(chosen):
+        s = int(b * block)
+        e = min((int(b) + 1) * block, flat.size)
+        seg = flat[s:e]
+        if eos_id is not None and seg.size > 1:
+            edge = min(1024, seg.size)
+            head = np.nonzero(seg[:edge] == eos_id)[0]
+            if head.size > 0:
+                seg = seg[int(head[0]) + 1:]
+            tail = np.nonzero(seg[-edge:] == eos_id)[0] if seg.size > 0 else np.zeros(0, dtype=np.int64)
+            if tail.size > 0:
+                seg = seg[: seg.size - edge + int(tail[-1]) + 1] if seg.size > edge else seg[: int(tail[-1]) + 1]
+            if seg.size > 0:
+                seg = np.ascontiguousarray(seg, dtype=flat.dtype)
+        parts.append(seg)
+    out = np.concatenate(parts) if parts else flat[:0]
     if out.size > max_tokens:
         out = out[:max_tokens]
     return np.ascontiguousarray(out, dtype=flat.dtype)
 
 
 def build_mixed_token_stream(paths: Sequence[str], tokenizer, mix_spec: Sequence[Tuple[str, float]],
-                             *, bos_id: int = 0, eos_id: int = 1,
+                             *, bos_id: int = 0, eos_id: Optional[int] = 1,
                              text_field: Optional[str] = None, min_chars: int = 1,
                              seed: int = 0, block_tokens: int = 65536,
                              verbose: bool = True) -> Tuple[np.ndarray, Dict[str, Any]]:
@@ -530,7 +548,8 @@ def build_mixed_token_stream(paths: Sequence[str], tokenizer, mix_spec: Sequence
     labels: List[str] = [str(p) for p in paths]
     for path in paths:
         docs = iter_documents([str(path)], text_field=text_field, min_chars=min_chars, verbose=False)
-        arr = build_token_stream(docs, tokenizer, bos_id=bos_id, eos_id=eos_id, show_progress=False)
+        arr = build_token_stream(docs, tokenizer, bos_id=bos_id, eos_id=(1 if eos_id is None else eos_id),
+                                 show_progress=False)
         raw_arrays.append(np.asarray(arr, dtype=np.int32))
 
     n = len(raw_arrays)
@@ -559,10 +578,11 @@ def build_mixed_token_stream(paths: Sequence[str], tokenizer, mix_spec: Sequence
             continue
         if len(idxs) == 1:
             final_arrays[idxs[0]] = subsample_tokens_by_blocks(
-                raw_arrays[idxs[0]], cap, seed=seed + si, block_tokens=block_tokens)
+                raw_arrays[idxs[0]], cap, seed=seed + si, block_tokens=block_tokens, eos_id=eos_id)
         else:
             cat = np.concatenate([raw_arrays[i] for i in idxs])
-            sub = subsample_tokens_by_blocks(cat, cap, seed=seed + si, block_tokens=block_tokens)
+            sub = subsample_tokens_by_blocks(cat, cap, seed=seed + si, block_tokens=block_tokens,
+                                             eos_id=eos_id)
             final_arrays[idxs[0]] = sub
             for i in idxs[1:]:
                 final_arrays[i] = raw_arrays[i][:0]

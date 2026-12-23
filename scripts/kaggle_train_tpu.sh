@@ -37,12 +37,18 @@ PRESET="${PRESET:-0.05b}"
 STEPS="${STEPS:-6000}"
 TIME_LIMIT="${TIME_LIMIT:-1200}"
 FINAL_SAVE_DTYPE="${FINAL_SAVE_DTYPE:-float16}"
-VOCAB_SIZE="${VOCAB_SIZE:-32768}"
+VOCAB_SIZE="${VOCAB_SIZE:-16384}"
 MICRO_BATCH="${MICRO_BATCH:-16}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
 SEQ_LEN="${SEQ_LEN:-256}"
 SAVE_EVERY="${SAVE_EVERY:-200}"
-XUEXI_MAX_RATIO="${XUEXI_MAX_RATIO:-0.12}"
+XUEXI_MAX_RATIO="${XUEXI_MAX_RATIO:-0.05}"
+LR_SCHEDULE="${LR_SCHEDULE:-wsd}"
+Z_LOSS="${Z_LOSS:-1e-4}"
+BETA2="${BETA2:-0.95}"
+TOKENIZER_MAX_MB="${TOKENIZER_MAX_MB:-128}"
+OPTIMIZER="${OPTIMIZER:-adamw}"
+EMA="${EMA:-0}"
 OUT_DIR="${OUT_DIR:-}"
 DRY_RUN=0
 
@@ -63,18 +69,21 @@ usage() {
   STEPS=6000            この実行での最大 step 数（TIME_LIMIT で早く止まることもあり）
   TIME_LIMIT=1200       学習ループの壁時計上限 秒（既定 20 分）
   FINAL_SAVE_DTYPE=float16  保存時の重み dtype
-  VOCAB_SIZE=32768      トークナイザ語彙サイズ上限
+  VOCAB_SIZE=16384      トークナイザ語彙サイズ上限
   MICRO_BATCH=16        1 回の forward のバッチ
   GRAD_ACCUM=1          勾配蓄積数
   SEQ_LEN=256           系列長
   SAVE_EVERY=200        N step ごとにチェックポイント保存
-  XUEXI_MAX_RATIO=0.12  xuexi_clean.jsonl の比率上限（コーパス全体のこの割合以下に間引き）
+  XUEXI_MAX_RATIO=0.05  xuexi_clean.jsonl の比率上限（コーパス全体のこの割合以下に間引き）
+  LR_SCHEDULE=wsd       cosine | wsd
+  Z_LOSS=1e-4           z-loss 係数
+  OPTIMIZER=adamw       adamw | muon
   OUT_DIR=outputs/kouun-<preset>  出力先フォルダ
 
 やること:
   0) torch_xla の有無を確認
   1) prepare_corpus.py … data/corpus/manifest.json が無いときだけ取得
-  2) xuexi-data-1 自動検出 → clean_xuexi.py --drop-apology
+  2) xuexi-data-1 自動検出 → clean_xuexi.py --drop-apology --drop-code-heavy
   3) train_tokenizer.py … tokenizer.json が無いときだけ学習
   4) python scripts/train.py --backend tpu --moe-mode capacity --mix "xuexi=<ratio>" ...
   5) 軽い推論スモークテスト（chat.py --prompt 3 問）
@@ -86,12 +95,12 @@ usage() {
   --steps <N>            この実行での最大 step 数 (既定 6000)
   --time-limit <sec>     壁時計上限 秒 (既定 1200 = 20 分; 0 で無制限)
   --final-save-dtype <d> float16 (既定) | bfloat16 | float32
-  --vocab-size <N>       トークナイザ語彙サイズ上限 (既定 32768)
+  --vocab-size <N>       トークナイザ語彙サイズ上限 (既定 16384)
   --micro-batch <N>      マイクロバッチ (既定 16)
   --grad-accum <N>       勾配蓄積 (既定 1)
   --seq-len <N>          系列長 (既定 256)
   --save-every <N>       チェックポイント間隔 step (既定 200)
-  --xuexi-ratio <r>      xuexi データの比率上限 (既定 0.12 = 12%)
+  --xuexi-ratio <r>      xuexi データの比率上限 (既定 0.05 = 5%)
   --out <dir>            出力先 (既定 outputs/kouun-<preset>)
   --dry-run              実行予定のコマンドを表示するだけ（何も変更しない）
   -h, --help             このヘルプ
@@ -226,8 +235,8 @@ else
   done
   shopt -u nullglob
   if [[ -n "$XUEXI_INPUT" ]]; then
-    echo "[情報] $XUEXI_INPUT を見つけました → clean_xuexi.py --drop-apology で $XUEXI_CLEAN を作ります"
-    run "$PY" scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN" --drop-apology
+    echo "[情報] $XUEXI_INPUT を見つけました → clean_xuexi.py --drop-apology --drop-code-heavy で $XUEXI_CLEAN を作ります"
+    run "$PY" scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN" --drop-apology --drop-code-heavy
   else
     echo "[情報] xuexi-data-1 が見つかりません → xuexi なしで続行します"
   fi
@@ -254,7 +263,9 @@ if [[ -f "$TOKENIZER" ]]; then
   echo "[OK] 既存のトークナイザを使います: $TOKENIZER"
 else
   echo "[情報] トークナイザを学習します: $TOKENIZER"
-  run "$PY" scripts/train_tokenizer.py --data "$DATA_PARTS" --out "$TOKENIZER" --vocab-size "$VOCAB_SIZE"
+  TOK_EXTRA=()
+  if [[ -n "$TOKENIZER_MAX_MB" ]]; then TOK_EXTRA=(--max-mb "$TOKENIZER_MAX_MB"); fi
+  run "$PY" scripts/train_tokenizer.py --data "$DATA_PARTS" --out "$TOKENIZER" --vocab-size "$VOCAB_SIZE" ${TOK_EXTRA[@]+"${TOK_EXTRA[@]}"}
 fi
 
 # ===========================================================================
@@ -263,6 +274,8 @@ fi
 echo ""
 echo "== 4) TPU 学習 (backend=tpu, moe-mode=capacity, preset=$PRESET, steps=$STEPS, time-limit=${TIME_LIMIT}s) =="
 
+EMA_ARGS=()
+if [[ "$EMA" == "1" ]]; then EMA_ARGS=(--ema --ema-start-frac 0.85); fi
 RESUME=0
 if [[ -f "$OUT_DIR/model.safetensors" || -f "$OUT_DIR/pytorch_model.bin" ]]; then
   if [[ -f "$TOKENIZER" && -f "$OUT_DIR/config.json" ]]; then
@@ -286,6 +299,11 @@ TRAIN_ARGS=(
   --save-every "$SAVE_EVERY"
   --final-save-dtype "$FINAL_SAVE_DTYPE"
   --time-limit "$TIME_LIMIT"
+  --lr-schedule "$LR_SCHEDULE"
+  --z-loss "$Z_LOSS"
+  --beta2 "$BETA2"
+  --optimizer "$OPTIMIZER"
+  ${EMA_ARGS[@]+"${EMA_ARGS[@]}"}
   ${MIX_ARGS[@]+"${MIX_ARGS[@]}"}
 )
 if [[ "$RESUME" -eq 1 ]]; then

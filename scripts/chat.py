@@ -39,10 +39,12 @@ from kouun.generate import (  # noqa: E402
     format_prompt,
     generate,
     generate_cached,
+    generate_speculative,
     load_tokenizer,
 )
 from kouun.io_utils import detect_device, dtype_from_str, load_bundle, prepare_for_inference  # noqa: E402
 from kouun.model import supports_cached_decode  # noqa: E402
+from kouun.vocab import check_tokenizer_vocab  # noqa: E402
 
 # qa_ja / qa_en / qa_code で生成が別の質問・回答ヘッダに混線したらそこで止める停止文字列
 STOP_STRINGS = ["\n## 指示", "\n## Instruction", "\n## 回答", "\n## Response"]
@@ -79,9 +81,12 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--device", default="auto", help="auto | cpu | mps | cuda | cuda:N")
     p.add_argument("--dtype", default="auto", choices=["auto", "float32", "bfloat16", "float16"],
-                   help="推論 dtype。auto は Mac/CPU → float32、CUDA は対応に応じて bfloat16/float32")
+                   help="推論 dtype。auto は Mac MPS / CUDA → float16 (帯域半減)、CPU → float32。"
+                        "問題があれば --dtype float32 でフォールバック")
     p.add_argument("--no-cache", action="store_true",
                    help="KV+Mamba 状態キャッシュを使わず、毎トークン全系列 forward の従来経路で生成する")
+    p.add_argument("--speculative", action="store_true",
+                   help="MTP ヘッドによる自己投機デコード（greedy で 1 forward 2 トークン）を使う")
     p.add_argument("--prompt", type=str, default=None,
                    help="これを指定すると 1 回だけ生成して終了 (非対話。--mode の形式でラップされる)")
     p.add_argument("--no-format", action="store_true", help="--prompt を mode でラップせずそのまま渡す")
@@ -97,18 +102,37 @@ def main(argv=None):
         sys.exit(1)
 
     device = detect_device(args.device)
-    dtype = None if args.dtype == "auto" else dtype_from_str(args.dtype)
+    if args.dtype == "auto":
+        # MPS / CUDA は既定で float16（推論メモリ帯域を半減）。CPU は float32。
+        dtype = torch.float16 if device.type in ("mps", "cuda") else torch.float32
+    else:
+        dtype = dtype_from_str(args.dtype)
     tok = load_tokenizer(tok_path)
     model, cfg, info = load_bundle(args.bundle, device="cpu")
-    model = prepare_for_inference(model, device, dtype)
+    check_tokenizer_vocab(tok, cfg.vocab_size, where=tok_path)
+    try:
+        model = prepare_for_inference(model, device, dtype)
+        if dtype != torch.float32:
+            # 実デバイスで 1 forward 走らせて dtype が使えるか確認（だめなら float32 へ）
+            with torch.no_grad():
+                _ = model(torch.tensor([[cfg.bos_token_id]], device=device), logits_to_keep=1)
+    except Exception as e:  # noqa: BLE001
+        print(f"[warn] dtype={dtype} での推論に失敗したため float32 にフォールバックします: {e}",
+              file=sys.stderr, flush=True)
+        dtype = torch.float32
+        model, cfg, info = load_bundle(args.bundle, device="cpu")
+        model = prepare_for_inference(model, device, torch.float32)
     vocab_actual = len(tok.get_vocab())
     allowed_mask = build_allowed_mask(tok, cfg.vocab_size, device,
                                       bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id,
                                       pad_id=cfg.pad_token_id)
     cache_supported = supports_cached_decode(model)
     use_cache = cache_supported and not args.no_cache
+    use_spec = args.speculative and use_cache and getattr(model, "mtp", None) is not None
     cache_label = "on (KV+Mamba state)" if use_cache else (
         "off (--no-cache)" if cache_supported else "off (unsupported)")
+    if use_spec:
+        cache_label += " + speculative(MTP)"
     print(f"孤雲LLM 読込完了: bundle={args.bundle} config={cfg.name} weights={info['format']} "
           f"device={device} dtype={next(model.parameters()).dtype} vocab={vocab_actual:,}/{cfg.vocab_size:,} "
           f"max_seq_len={cfg.max_seq_len} cache={cache_label}", flush=True)
@@ -136,7 +160,14 @@ def main(argv=None):
             bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id,
         )
         t0 = time.time()
-        if use_cache:
+        if use_spec:
+            try:
+                out = generate_speculative(model, tok, prompt, **kwargs)
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] 投機生成に失敗したためキャッシュ生成へフォールバックします: {e}",
+                      file=sys.stderr, flush=True)
+                out = generate_cached(model, tok, prompt, **kwargs)
+        elif use_cache:
             try:
                 out = generate_cached(model, tok, prompt, **kwargs)
             except Exception as e:  # noqa: BLE001
@@ -152,7 +183,10 @@ def main(argv=None):
     if args.prompt is not None:
         out, dt = ask(args.prompt, raw=args.no_format)
         print(out["generated_text"])
-        print(f"\n[{out['generated_token_count']} tokens, stop={out['stop_reason']}, {dt:.1f}s]", file=sys.stderr)
+        extra = ""
+        if "spec_accepted" in out:
+            extra = (f", spec_ok={out.get('spec_accepted', 0)}/{out.get('spec_accepted', 0) + out.get('spec_rejected', 0)}")
+        print(f"\n[{out['generated_token_count']} tokens, stop={out['stop_reason']}, {dt:.1f}s{extra}]", file=sys.stderr)
         return
 
     # ---- 標準入力がパイプ/リダイレクトなら行ごとに答える ----

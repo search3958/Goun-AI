@@ -53,6 +53,7 @@ class KouunConfig:
     ngroups: int = 1
     ssm_chunk_size: int = 64
     ssm_impl: str = "auto"             # "auto" | "mamba_ssm" | "torch"
+    ssm_mode: str = "mamba2"           # "mamba2" (既定) | "mamba3" (台形則 SISO) | "kda" (Delta 則再帰アテンション)
 
     # ---- MoE (DeepSeekMoE 型・全層配置) ----
     n_routed_experts: int = 12
@@ -64,9 +65,30 @@ class KouunConfig:
     routed_scaling_factor: float = 1.0
     norm_topk_prob: bool = True
     capacity_factor: float = 1.25      # 学習時の容量係数（推論時はトークンドロップなし）
-    moe_mode: str = "sparse"            # "sparse" (可変長 dispatch) | "capacity" (固定 shape padded dispatch; TPU / compile 向け)
+    moe_mode: str = "sparse"            # "sparse" (可変長 dispatch) | "capacity" (固定 shape padded dispatch; TPU / compile 向け) | "lora" (LoRA-MoE: 共通ベース FFN + 低ランクアダプタ)
+    moe_router: str = "softmax"         # "softmax" (現行 sigmoid + group-limited top-k) | "relu" (ReMoE: ReLU ゲートで 0〜複数個を動的選択)
+    n_lora_experts: int = 64            # moe_mode="lora" のときの低ランクアダプタ数
+    lora_rank: int = 8                  # moe_mode="lora" のアダプタ rank
     router_bias_update_rate: float = 1e-3   # aux-loss-free bias 更新率 γ
     router_z_loss_coef: float = 0.0    # 0.5B で確定するまで 0
+
+    # ---- LM head (full | adaptive=2 段 clustered softmax) ----
+    head_mode: str = "full"             # "full" (tied linear) | "adaptive" (core + tail clusters の 2 段)
+    adaptive_core_size: int = 2048      # 頻出コア語彙のサイズ (ID 0..core_size-1)
+    adaptive_cluster_size: int = 256    # 低頻度語彙の 1 クラスタあたりサイズ
+
+    # ---- v2/v3 研究プロトタイプスイッチ (すべて既定 off / 既存互換) ----
+    residual_mode: str = "std"          # "std" (既定) | "mhc2" (2-stream mHC 残差, Sinkhorn 二重確率)
+    use_engram: bool = False            # Engram-Lite: N-gram ハッシュ表知識メモリ
+    engram_buckets: int = 8192          # 1 n-gram あたりのハッシュバケット数
+    engram_dim: int = 128               # Engram 埋め込み次元
+    engram_n_grams: Tuple[int, ...] = (2, 3, 4)
+    engram_vocab_version: str = "v1"    # tokenizer 語彙版との紐づけ（語彙変更時は上げる）
+    use_titans_lite: bool = False       # Titans-Lite: 独立した長期記憶ステート (surprise/忘却/読出ゲート)
+    titans_dim: int = 64                # Titans-Lite メモリ行列の次元
+    compute_controller: bool = False    # Adaptive Compute Controller: トークン難易度で MoE 予算 (Top-1/Top-2/Top-k+1) を調整
+    controller_easy_thr: float = 0.35   # sigmoid 難易度 < これで Easy (Top-1)
+    controller_hard_thr: float = 0.65   # sigmoid 難易度 > これで Hard (Top-k+1)
 
     # ---- MTP (DeepSeek-V3 方式・逐次 1 段) ----
     mtp_stages: int = 1
@@ -107,17 +129,51 @@ class KouunConfig:
             errs.append(f"d_inner({self.d_inner}) must be divisible by ssm_headdim({self.ssm_headdim})")
         if self.ssm_nheads % self.ngroups != 0:
             errs.append("ssm_nheads must be divisible by ngroups")
-        if self.n_routed_experts % self.n_expert_groups != 0:
-            errs.append("n_routed_experts must be divisible by n_expert_groups")
-        group_size = self.n_routed_experts // max(1, self.n_expert_groups)
-        if self.top_k_groups * group_size < self.top_k:
-            errs.append("top_k_groups * (n_routed_experts / n_expert_groups) must be >= top_k")
-        if self.top_k < 1 or self.top_k > self.n_routed_experts:
-            errs.append("top_k out of range")
+        if self.moe_mode != "lora":
+            if self.n_routed_experts % self.n_expert_groups != 0:
+                errs.append("n_routed_experts must be divisible by n_expert_groups")
+            group_size = self.n_routed_experts // max(1, self.n_expert_groups)
+            if self.top_k_groups * group_size < self.top_k:
+                errs.append("top_k_groups * (n_routed_experts / n_expert_groups) must be >= top_k")
+            if self.top_k < 1 or self.top_k > self.n_routed_experts:
+                errs.append("top_k out of range")
         if self.mtp_stages not in (0, 1):
             errs.append("mtp_stages must be 0 or 1 (逐次 1 段)")
-        if self.moe_mode not in ("sparse", "capacity"):
-            errs.append(f"moe_mode must be 'sparse' or 'capacity' (got {self.moe_mode!r})")
+        if self.moe_mode not in ("sparse", "capacity", "lora"):
+            errs.append(f"moe_mode must be 'sparse', 'capacity' or 'lora' (got {self.moe_mode!r})")
+        if self.ssm_mode not in ("mamba2", "mamba3", "kda"):
+            errs.append(f"ssm_mode must be 'mamba2', 'mamba3' or 'kda' (got {self.ssm_mode!r})")
+        if self.residual_mode not in ("std", "mhc2"):
+            errs.append(f"residual_mode must be 'std' or 'mhc2' (got {self.residual_mode!r})")
+        if not isinstance(self.engram_n_grams, tuple):
+            self.engram_n_grams = tuple(self.engram_n_grams)
+        if self.compute_controller and not (self.moe_mode in ("sparse", "capacity") and self.moe_router == "softmax"):
+            errs.append("compute_controller requires moe_mode in ('sparse', 'capacity') and moe_router='softmax'")
+        if self.controller_easy_thr >= self.controller_hard_thr:
+            errs.append("controller_easy_thr must be < controller_hard_thr")
+        if self.moe_router not in ("softmax", "relu"):
+            errs.append(f"moe_router must be 'softmax' or 'relu' (got {self.moe_router!r})")
+        if self.moe_router == "relu" and self.moe_mode != "sparse":
+            errs.append("moe_router='relu' (ReMoE) is supported only with moe_mode='sparse'")
+        if self.moe_mode == "lora":
+            if self.moe_router != "softmax":
+                errs.append("moe_mode='lora' supports moe_router='softmax' only")
+            if self.n_lora_experts < 1 or self.lora_rank < 1:
+                errs.append("n_lora_experts and lora_rank must be >= 1")
+            if self.n_lora_experts % self.n_expert_groups != 0:
+                errs.append("n_lora_experts must be divisible by n_expert_groups")
+            lora_group = self.n_lora_experts // max(1, self.n_expert_groups)
+            if self.top_k_groups * lora_group < self.top_k:
+                errs.append("top_k_groups * (n_lora_experts / n_expert_groups) must be >= top_k")
+            if self.top_k < 1 or self.top_k > self.n_lora_experts:
+                errs.append("top_k out of range for n_lora_experts")
+        if self.head_mode not in ("full", "adaptive"):
+            errs.append(f"head_mode must be 'full' or 'adaptive' (got {self.head_mode!r})")
+        if self.head_mode == "adaptive":
+            if not (1 <= self.adaptive_core_size < self.vocab_size):
+                errs.append("adaptive head requires 1 <= adaptive_core_size < vocab_size")
+            if self.adaptive_cluster_size < 1:
+                errs.append("adaptive_cluster_size must be >= 1")
         if self.tie_word_embeddings is not True:
             errs.append("weight tying is fixed True for all scales")
         if self.layer_pattern.count("attn") < 1:
@@ -128,6 +184,9 @@ class KouunConfig:
     @property
     def d_inner(self) -> int:
         return self.expand * self.d_model
+
+    def moe_path_for_controller(self) -> bool:
+        return self.moe_mode in ("sparse", "capacity") and self.moe_router == "softmax"
 
     @property
     def ssm_nheads(self) -> int:

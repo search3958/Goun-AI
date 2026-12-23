@@ -80,6 +80,84 @@ def is_apology_response(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Python / コード偏りフィルタ (--drop-code-heavy)
+# ---------------------------------------------------------------------------
+# xuexi-data-1 には Python コードの質問・回答が大量に含まれ、`## 指示` が全部 Python に
+# なる偏り（「What is Python?」→ import numpy ...）の原因になっていた。
+# コードブロックや import / def / <!DOCTYPE 等が支配的なターンを除外する。
+CODE_LINE_RE = re.compile(
+    r"^(?:\s*(?:import\s+[\w.]+|from\s+[\w.]+\s+import\s+|def\s+\w+\s*\(|class\s+\w+\s*[\(:]|"
+    r"async\s+def\s+|return\b|yield\b|elif\b|else\s*:|try\s*:|except\b|finally\s*:|"
+    r"with\s+.*:\s*$|for\s+.*:\s*$|while\s+.*:\s*$|if\s+.*:\s*$|"
+    r"print\s*\(|#include\b|using\s+namespace\b|public\s+(?:static\s+)?\w|"
+    r"function\s+\w+\s*\(|const\s+\w+\s*=|let\s+\w+\s*=|var\s+\w+\s*=|"
+    r"console\.log\s*\(|<!DOCTYPE\b|<html\b|</?[a-zA-Z][^>]*>|"
+    r"SELECT\b|INSERT\s+INTO\b|CREATE\s+TABLE\b|"
+    r"(?:npm|pip|pip3|conda|python|python3|bash|git|cd|sudo|apt|brew|curl|wget)\s+\S+))"
+)
+CODE_HEAD_RE = re.compile(
+    r"^(?:<!DOCTYPE\b|<html\b|<\?php|#include\b|import\s+[\w.]+|from\s+[\w.]+\s+import\s+|"
+    r"def\s+\w+\s*\(|class\s+\w+\s*[\(:]|```)",
+    re.IGNORECASE,
+)
+_ANSWER_MARKERS = ("## 回答\n", "## Response\n")
+
+
+def _code_line_is_code(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return False
+    if CODE_LINE_RE.match(line):
+        return True
+    if s.endswith((";", "{", "}")) and len(s) <= 160:
+        return True
+    return False
+
+
+def is_code_heavy(text: str) -> bool:
+    """コードブロック・import/def/HTML 等がテキストの支配的なターンか。
+
+    - ``` フェンス内の文字が全体の 25% 以上 → True
+    - 先頭が <!DOCTYPE / <html / import / def / class / ``` 等 → True
+    - コード行 (import/def/return/print(...)/終端 ; { } など) の割合が 45% 以上
+      (ただしコード行が 3 行以上) または 35% 以上かつ 6 行以上 → True
+    """
+    if not text:
+        return False
+    t = text.strip()
+    if not t:
+        return False
+    # QA 形式なら回答部分も見る
+    candidate = t
+    for marker in _ANSWER_MARKERS:
+        idx = t.find(marker)
+        if idx != -1:
+            ans = t[idx + len(marker):].strip()
+            if ans and is_code_heavy(ans):
+                return True
+            candidate = ans or t
+            break
+    # ``` フェンス比率
+    if "```" in candidate:
+        blocks = re.findall(r"```.*?```", candidate, flags=re.DOTALL)
+        fenced = sum(len(b) for b in blocks)
+        if fenced >= 0.25 * max(1, len(candidate)):
+            return True
+    if CODE_HEAD_RE.match(candidate.lstrip()):
+        return True
+    lines = [ln for ln in candidate.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    code_lines = sum(1 for ln in lines if _code_line_is_code(ln))
+    ratio = code_lines / len(lines)
+    if code_lines >= 3 and ratio >= 0.45:
+        return True
+    if code_lines >= 6 and ratio >= 0.35:
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
 # 個人情報マスキング
 # ---------------------------------------------------------------------------
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
@@ -155,11 +233,13 @@ def _clean_field(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def parse_gemini_text(raw: str, drop_apology: bool = False) -> Tuple[List[dict], Dict[str, int]]:
+def parse_gemini_text(raw: str, drop_apology: bool = False, drop_code_heavy: bool = False) -> Tuple[List[dict], Dict[str, int]]:
     """Gemini.txt の中身をレコード列に変換する。
 
     drop_apology=True のとき、回答（または本文）の先頭が「大変失礼いたしました」
     「申し訳ございません」「ご指摘の通り」等の謝罪・定型応答で始まるレコードを除外する。
+    drop_code_heavy=True のとき、コードブロック / import / def / <!DOCTYPE 等が
+    支配的なレコードを除外する。
 
     戻り値: (records, stats)
       records の各要素は {"text": ..., "source": "xuexi_gemini:<kind>"}
@@ -175,6 +255,7 @@ def parse_gemini_text(raw: str, drop_apology: bool = False) -> Tuple[List[dict],
         "gemini_dropped_no_date": 0,
         "gemini_dropped_empty": 0,
         "gemini_dropped_apology": 0,
+        "gemini_dropped_code": 0,
         "gemini_masked_records": 0,
         "gemini_phone_masks": 0,
         "gemini_email_masks": 0,
@@ -250,6 +331,9 @@ def parse_gemini_text(raw: str, drop_apology: bool = False) -> Tuple[List[dict],
             if drop_apology and is_apology_response(answer):
                 stats["gemini_dropped_apology"] += 1
                 continue
+            if drop_code_heavy and is_code_heavy(answer):
+                stats["gemini_dropped_code"] += 1
+                continue
             text = f"## 指示\n{question}\n## 回答\n{answer}"
         else:
             plain, phone_n, email_n = mask_pii(plain)
@@ -258,6 +342,9 @@ def parse_gemini_text(raw: str, drop_apology: bool = False) -> Tuple[List[dict],
                 continue
             if drop_apology and is_apology_response(plain):
                 stats["gemini_dropped_apology"] += 1
+                continue
+            if drop_code_heavy and is_code_heavy(plain):
+                stats["gemini_dropped_code"] += 1
                 continue
             text = plain
 
@@ -314,7 +401,8 @@ def read_text_file(path: str) -> str:
 
 
 def iter_input_records(input_path: str, min_chars: int = 20, max_records: Optional[int] = None,
-                       verbose: bool = True, drop_apology: bool = False):
+                       verbose: bool = True, drop_apology: bool = False,
+                       drop_code_heavy: bool = False):
     """入力を走査して (iterable of records, stats dict) を返す。"""
     docs, geminis = list_input_docs(input_path)
     stats: Dict[str, int] = {
@@ -322,6 +410,7 @@ def iter_input_records(input_path: str, min_chars: int = 20, max_records: Option
         "docs_total": 0,
         "docs_kept": 0,
         "docs_dropped_short": 0,
+        "docs_dropped_code": 0,
         "docs_masked_records": 0,
         "docs_phone_masks": 0,
         "docs_email_masks": 0,
@@ -352,6 +441,9 @@ def iter_input_records(input_path: str, min_chars: int = 20, max_records: Option
             if len(text) < min_chars:
                 stats["docs_dropped_short"] += 1
                 continue
+            if drop_code_heavy and is_code_heavy(text):
+                stats["docs_dropped_code"] += 1
+                continue
             stats["docs_kept"] += 1
             if verbose:
                 print(f"[docs] {name}: {len(text):,} chars"
@@ -367,7 +459,8 @@ def iter_input_records(input_path: str, min_chars: int = 20, max_records: Option
             if verbose:
                 print(f"[gemini] parsing {path} ...", flush=True)
             raw = read_text_file(path)
-            recs, gstats = parse_gemini_text(raw, drop_apology=drop_apology)
+            recs, gstats = parse_gemini_text(raw, drop_apology=drop_apology,
+                                             drop_code_heavy=drop_code_heavy)
             for k, v in gstats.items():
                 stats[k] = stats.get(k, 0) + v
             # min_chars 未満の Gemini レコードはここで除外
@@ -389,7 +482,8 @@ def iter_input_records(input_path: str, min_chars: int = 20, max_records: Option
 
 def clean_xuexi(input_path: str, output_path: str, min_chars: int = 20,
                 max_records: Optional[int] = None, stats_json: Optional[str] = None,
-                verbose: bool = True, drop_apology: bool = False) -> Dict[str, int]:
+                verbose: bool = True, drop_apology: bool = False,
+                drop_code_heavy: bool = False) -> Dict[str, int]:
     """xuexi-data-1 をクリーンな JSONL に書き出す。統計 dict を返す。"""
     t0 = time.time()
     out_dir = os.path.dirname(os.path.abspath(output_path))
@@ -397,8 +491,9 @@ def clean_xuexi(input_path: str, output_path: str, min_chars: int = 20,
         os.makedirs(out_dir, exist_ok=True)
     gen, stats = iter_input_records(input_path, min_chars=min_chars,
                                     max_records=max_records, verbose=verbose,
-                                    drop_apology=drop_apology)
+                                    drop_apology=drop_apology, drop_code_heavy=drop_code_heavy)
     stats["drop_apology_enabled"] = 1 if drop_apology else 0
+    stats["drop_code_heavy_enabled"] = 1 if drop_code_heavy else 0
     # parse_gemini_text は「採用候補」を返すので、min_chars はここでもう一度見る
     n = 0
     n_fffd = 0
@@ -434,7 +529,8 @@ def print_stats(stats: Dict[str, int]) -> None:
     print(f"output            : {stats.get('output')} ({stats.get('output_bytes', 0):,} bytes)")
     print(f"kept records      : {stats.get('kept_records_total', 0):,}")
     print(f"docs              : total={stats.get('docs_total', 0)}  kept={stats.get('docs_kept', 0)}"
-          f"  short={stats.get('docs_dropped_short', 0)}  masked={stats.get('docs_masked_records', 0)}"
+          f"  short={stats.get('docs_dropped_short', 0)}  code={stats.get('docs_dropped_code', 0)}"
+          f"  masked={stats.get('docs_masked_records', 0)}"
           f" (phone={stats.get('docs_phone_masks', 0)}, email={stats.get('docs_email_masks', 0)})")
     print(f"gemini records    : total={stats.get('gemini_records_total', 0)}"
           f" (message={stats.get('gemini_messages', 0)}, branch={stats.get('gemini_branches', 0)},"
@@ -443,7 +539,8 @@ def print_stats(stats: Dict[str, int]) -> None:
           f"  short={stats.get('gemini_dropped_short', 0)}"
           f"  no_date={stats.get('gemini_dropped_no_date', 0)}"
           f"  empty={stats.get('gemini_dropped_empty', 0)}"
-          f"  apology={stats.get('gemini_dropped_apology', 0)}")
+          f"  apology={stats.get('gemini_dropped_apology', 0)}"
+          f"  code={stats.get('gemini_dropped_code', 0)}")
     print(f"PII masks         : records={stats.get('masked_records_total', 0)}"
           f"  phone={stats.get('gemini_phone_masks', 0) + stats.get('docs_phone_masks', 0)}"
           f"  email={stats.get('gemini_email_masks', 0) + stats.get('docs_email_masks', 0)}")
@@ -466,6 +563,9 @@ def main(argv=None) -> int:
     p.add_argument("--drop-apology", action="store_true",
                    help="回答/本文の先頭が「大変失礼いたしました」「申し訳ございません」「ご指摘の通り」等の"
                         "謝罪・定型応答で始まるレコードを除外する")
+    p.add_argument("--drop-code-heavy", action="store_true",
+                   help="コードブロック（```）や import / def / <!DOCTYPE 等が支配的なターン・文書を除外する"
+                        "（Python 偏りの解消）")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
 
@@ -474,7 +574,8 @@ def main(argv=None) -> int:
         return 1
     stats = clean_xuexi(args.input, args.output, min_chars=args.min_chars,
                         max_records=args.max_records, stats_json=args.stats_json,
-                        verbose=not args.quiet, drop_apology=args.drop_apology)
+                        verbose=not args.quiet, drop_apology=args.drop_apology,
+                        drop_code_heavy=args.drop_code_heavy)
     print_stats(stats)
     # 個人情報を含むため、出力先が git 管理下の data/ 以外なら注意を出す
     out_abs = os.path.abspath(args.output)

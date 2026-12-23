@@ -150,12 +150,12 @@ class ScriptsTest(unittest.TestCase):
             self.assertIn("--drop-apology", res.stdout)
             self.assertIn("--micro-batch 24", res.stdout)
             self.assertIn("--grad-accum 1", res.stdout)
-            # シナリオ B: data/xuexi_clean.jsonl が既にある → --mix xuexi=0.12 が学習引数に入る
+            # シナリオ B: data/xuexi_clean.jsonl が既にある → --mix xuexi=0.05 が学習引数に入る
             (td / "data").mkdir(exist_ok=True)
             (td / "data" / "xuexi_clean.jsonl").write_text('{"text":"dummy"}\n', encoding="utf-8")
             res = run(["bash", str(td / "scripts" / "kaggle_train_t4x2.sh"), "--dry-run"], cwd=td)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("--mix xuexi=0.12", res.stdout)
+            self.assertIn("--mix xuexi=0.05", res.stdout)
             self.assertNotIn("--drop-apology", res.stdout)  # 既存クリーンデータを使うので再掃除しない
             # --xuexi-ratio で上書き
             res = run(["bash", str(td / "scripts" / "kaggle_train_t4x2.sh"), "--dry-run",
@@ -173,7 +173,7 @@ class ScriptsTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("--backend tpu", res.stdout)
             self.assertIn("--moe-mode capacity", res.stdout)
-            self.assertIn("--mix xuexi=0.12", res.stdout)
+            self.assertIn("--mix xuexi=0.05", res.stdout)
             self.assertIn("PJRT_DEVICE=TPU", res.stdout)
             # -x 属性
             mode = (td / "scripts" / "kaggle_train_tpu.sh").stat().st_mode
