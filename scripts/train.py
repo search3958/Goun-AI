@@ -189,6 +189,20 @@ def _clip_grad_norm(model_params, max_norm: float, device: torch.device) -> torc
             pass
     return torch.nn.utils.clip_grad_norm_(model_params, max_norm)
 
+def finalize_skipped_step(scaler, optimizer) -> None:
+    """非有限 loss/grad で step をスキップするときの後始末。
+
+    GradScaler 有効時は呼び出し前に scaler.unscale_(optimizer) が済んでいる。
+    ここで scaler.update() を呼ばずに continue すると GradScaler の内部状態が
+    UNSCALED のまま残り、次 step の unscale_() が
+    ``unscale_() has already been called on this optimizer since the last update()``
+    で落ちる (v4 実走 step 2621 で顕在化)。update() でスケールを戻し状態をリセットする。
+    """
+    optimizer.zero_grad(set_to_none=True)
+    if scaler.is_enabled():
+        scaler.update()
+
+
 def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: float = 0.1,
                     use_fused: Optional[bool] = None, beta1: float = 0.9, beta2: float = 0.95,
                     optimizer: str = "adamw", muon_lr: Optional[float] = None,
@@ -1217,7 +1231,8 @@ def main(argv=None):
                     nonfinite_grad_count += 1
                 else:
                     nonfinite_loss_count += 1
-                optimizer.zero_grad(set_to_none=True)
+                # GradScaler 有効時は unscale_() 済みなので、ここで必ず update() してから continue する
+                finalize_skipped_step(scaler, optimizer)
                 # スキップした step のルーティング結果を bias 更新に使わない
                 for m_moe in base_model.moe_modules():
                     m_moe.last_topk_idx = None
