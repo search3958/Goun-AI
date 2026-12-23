@@ -75,15 +75,27 @@ def resolve_compute_dtype(device: torch.device, prefer_bf16: bool = True) -> tor
         if prefer_bf16 and major >= 8:
             return torch.bfloat16
         return torch.float16
+    if device.type == "xla":
+        # TPU (torch_xla): bf16 autocast (router / norm / SSM 統計は FP32 固定のまま)
+        return torch.bfloat16 if prefer_bf16 else torch.float32
     # MPS / CPU は FP32 で安全に回す
     return torch.float32
 
 
 def autocast_ctx(device: torch.device, dtype: torch.dtype):
     """autocast context (FP32 のときは nullcontext)。"""
-    if dtype in (torch.bfloat16, torch.float16) and device.type != "cpu":
-        return torch.autocast(device_type=device.type, dtype=dtype)
-    return contextlib.nullcontext()
+    if dtype not in (torch.bfloat16, torch.float16) or device.type == "cpu":
+        return contextlib.nullcontext()
+    if device.type == "xla":
+        try:
+            return torch.autocast(device_type="xla", dtype=dtype)
+        except Exception:  # noqa: BLE001
+            try:
+                import torch_xla.amp as xla_amp  # type: ignore
+                return xla_amp.autocast(device, dtype=dtype)
+            except Exception:  # noqa: BLE001
+                return contextlib.nullcontext()
+    return torch.autocast(device_type=device.type, dtype=dtype)
 
 
 def scaler_enabled(device: torch.device, compute_dtype: torch.dtype) -> bool:
@@ -188,7 +200,8 @@ def _model_impl_info(model: KouunLLM, cfg: KouunConfig) -> Dict[str, Any]:
     return {
         "attention": attn_impl,
         "ssm": ssm_impl,
-        "moe": "DeepSeekMoE (group-limited routing, aux-loss-free bias, capacity_factor=1.25 train / no drop eval)",
+        "moe": (f"DeepSeekMoE (moe_mode={getattr(cfg, 'moe_mode', 'sparse')}, group-limited routing, "
+                "aux-loss-free bias, capacity_factor=1.25 train / no drop eval)"),
         "mtp": "DeepSeek-V3 sequential 1-stage (shared embedding & tied LM head, dense SwiGLU FFN block)",
         "available_kernels": {
             "mamba_ssm": MAMBA_SSM_AVAILABLE,

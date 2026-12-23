@@ -6,6 +6,7 @@ KouunMamba2 (Mamba-2 SSD: mamba_ssm official 優先、未導入時は純粋 PyTo
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import warnings
 from typing import TYPE_CHECKING, Tuple
@@ -30,7 +31,35 @@ def autocast_disabled(device: torch.device):
             dev_type = "cuda"
         elif device.type == "mps":
             dev_type = "mps"
+        elif device.type == "xla":
+            try:
+                return torch.autocast(device_type="xla", enabled=False)
+            except Exception:  # noqa: BLE001
+                return contextlib.nullcontext()
     return torch.autocast(device_type=dev_type, enabled=False)
+
+
+# ---------------------------------------------------------------------------
+# 推論デコード用キャッシュ (KV / Mamba-2 conv+SSM 状態)
+# ---------------------------------------------------------------------------
+class AttentionCache:
+    """GQA Attention の KV キャッシュ。[B, n_kv_heads, L, head_dim] を蓄積する。"""
+
+    __slots__ = ("k", "v")
+
+    def __init__(self):
+        self.k = None
+        self.v = None
+
+
+class Mamba2Cache:
+    """Mamba-2 の状態キャッシュ。conv_state: [B, conv_dim, d_conv-1], ssm_state: [B, H, P, N] (FP32)。"""
+
+    __slots__ = ("conv_state", "ssm_state")
+
+    def __init__(self):
+        self.conv_state = None
+        self.ssm_state = None
 
 
 # ---- optional kernels ----
@@ -266,6 +295,61 @@ class KouunAttention(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, self.n_q_heads * self.head_dim)
         return self.o_proj(out)
 
+    # ------------------------------------------------------- cached decode
+    def _attend_sdpa_sink_cached(self, q: torch.Tensor, k_all: torch.Tensor, v_all: torch.Tensor,
+                                 past_len: int) -> torch.Tensor:
+        """キャッシュ済み K/V 全体に対する SDPA。q:[B,Hq,Tq,D], k_all/v_all:[B,Hkv,L,D]。
+
+        L = past_len + Tq。causal (past オフセット付き) + attention sink 列を FP32 で厳密に適用する。
+        """
+        B, H, Tq, D = q.shape
+        L = k_all.shape[2]
+        s = self.n_sink
+        kf = k_all.repeat_interleave(self.n_rep, dim=1).float()
+        vf = v_all.repeat_interleave(self.n_rep, dim=1).float()
+        qf = q.float()
+        zeros_k = torch.zeros(B, H, s, D, device=q.device, dtype=torch.float32)
+        zeros_v = torch.zeros(B, H, s, D, device=q.device, dtype=torch.float32)
+        k_aug = torch.cat([kf, zeros_k], dim=2)   # [B,H,L+s,D]
+        v_aug = torch.cat([vf, zeros_v], dim=2)
+        K = L + s
+        neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=q.device)
+        zero = torch.zeros((), dtype=torch.float32, device=q.device)
+        base = torch.zeros(Tq, K, device=q.device, dtype=torch.float32)
+        cols = torch.arange(L, device=q.device).unsqueeze(0)                        # [1, L]
+        rows = torch.arange(past_len, past_len + Tq, device=q.device).unsqueeze(1)  # [Tq, 1]
+        base[:, :L] = torch.where(cols <= rows, zero, neg_inf)
+        sink_add = torch.zeros(1, H, 1, K, device=q.device, dtype=torch.float32)
+        sink_add[..., L:] = self.sink_logits.float().view(1, H, 1, s)
+        mask = (base.view(1, 1, Tq, K) + sink_add).expand(B, H, Tq, K)
+        with autocast_disabled(q.device):
+            out = F.scaled_dot_product_attention(qf, k_aug, v_aug, attn_mask=mask,
+                                                 scale=1.0 / math.sqrt(D))
+        return out.to(q.dtype)
+
+    def forward_with_cache(self, x: torch.Tensor, cache: AttentionCache,
+                           past_len: int) -> torch.Tensor:
+        """KV キャッシュ付き forward (prefill / 1 トークン decode 共通)。"""
+        B, T, _ = x.shape
+        q = self.q_proj(x).view(B, T, self.n_q_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        cos, sin = self.rotary.cos_sin(T, x.device, offset=past_len, dtype=torch.float32)
+        q = self.rotary.apply(q.float(), cos, sin).to(v.dtype)
+        k = self.rotary.apply(k.float(), cos, sin).to(v.dtype)
+        if cache.k is None:
+            cache.k = k
+            cache.v = v
+        else:
+            cache.k = torch.cat([cache.k, k], dim=2)
+            cache.v = torch.cat([cache.v, v], dim=2)
+        out = self._attend_sdpa_sink_cached(q, cache.k, cache.v, past_len)
+        out = out.transpose(1, 2).contiguous().view(B, T, self.n_q_heads * self.head_dim)
+        return self.o_proj(out)
+
     def extra_repr(self) -> str:
         return (f"n_q={self.n_q_heads}, n_kv={self.n_kv_heads}, head_dim={self.head_dim}, "
                 f"sink={self.n_sink}/head, qk_norm={self.q_norm is not None}, impl={self.impl}")
@@ -474,6 +558,116 @@ class KouunMamba2(nn.Module):
         y = y.to(x.dtype).reshape(B, T, self.d_inner)
         y = self.norm(y, z)
         return self.out_proj(y)
+
+    # ------------------------------------------------------- cached decode
+    def _forward_prefill_cached(self, x: torch.Tensor, cache: Mamba2Cache) -> torch.Tensor:
+        """T>=1 の prefill (既存キャッシュがあればその続きから)。中心状態 (conv / SSM) を更新する。"""
+        B, T, _ = x.shape
+        proj = self.in_proj(x)  # [B,T,d_in_proj]
+        z, xBC_raw, dt = torch.split(proj, [self.d_inner, self.conv_dim, self.nheads], dim=-1)
+        raw_t = xBC_raw.transpose(1, 2)  # [B, C, T]
+        m = self.d_conv - 1
+        if m > 0:
+            if cache.conv_state is None:
+                conv_state = raw_t.new_zeros(B, self.conv_dim, m)
+            else:
+                conv_state = cache.conv_state.to(dtype=raw_t.dtype)
+            conv_in = torch.cat([conv_state, raw_t], dim=-1)      # [B,C,m+T]
+            xBC_conv = F.conv1d(conv_in, self.conv1d.weight, self.conv1d.bias,
+                                groups=self.conv_dim).transpose(1, 2)  # [B,T,C] (長さ T)
+            cache.conv_state = conv_in[:, :, -m:].contiguous()
+        else:
+            xBC_conv = F.conv1d(raw_t, self.conv1d.weight, self.conv1d.bias,
+                                groups=self.conv_dim).transpose(1, 2)
+        xBC_act = F.silu(xBC_conv)
+        xs, Bm, Cm = torch.split(
+            xBC_act, [self.d_inner, self.ngroups * self.d_state, self.ngroups * self.d_state], dim=-1
+        )
+        dtf = F.softplus(dt.float() + self.dt_bias)                # [B,T,H] FP32
+        A = -torch.exp(self.A_log.float())                         # [H] negative
+        xh = xs.view(B, T, self.nheads, self.headdim).float()      # [B,T,H,P]
+        y = ssd_chunked(xh, dtf, Bm, Cm, A, self.D.float(),
+                        chunk_size=self.chunk_size, ngroups=self.ngroups)  # [B,T,H,P] fp32 (局所)
+
+        H = self.nheads
+        G = self.ngroups
+        rep = H // G
+        Ns = self.d_state
+        Bx = Bm.reshape(B, T, G, Ns).float().repeat_interleave(rep, dim=2)  # [B,T,H,N]
+        Cx = Cm.reshape(B, T, G, Ns).float().repeat_interleave(rep, dim=2)
+        dA = dtf * A.view(1, 1, H)
+        cum = torch.cumsum(dA, dim=1)                              # [B,T,H]
+        h_prev = cache.ssm_state
+        if h_prev is not None:
+            # 既存状態 h_prev からの寄与: y_t += C_t · (exp(cum_t) h_prev)
+            decay = torch.exp(cum.clamp(max=0.0))
+            y = y + torch.einsum("bthn,bhpn->bthp", Cx, h_prev) * decay.unsqueeze(-1)
+        # ---- 新しい SSM 状態: h_T-1 = exp(cum_last) h_prev + Σ_t exp(cum_last - cum_t) dt_t x_t⊗B_t ----
+        decay_last = torch.exp(cum[:, -1:, :].clamp(max=0.0))         # [B,1,H]
+        decay_to_end = torch.exp((cum[:, -1:, :] - cum).clamp(max=0.0))
+        w = decay_to_end * dtf                                         # [B,T,H]
+        h_local = torch.einsum("bth,bthp,bthn->bhpn", w, xh, Bx)      # [B,H,P,N]
+        if h_prev is not None:
+            h = h_local + decay_last.transpose(1, 2).view(B, H, 1, 1) * h_prev
+        else:
+            h = h_local
+        cache.ssm_state = h.contiguous()
+
+        y = y.to(x.dtype).reshape(B, T, self.d_inner)
+        y = self.norm(y, z)
+        return self.out_proj(y)
+
+    def _forward_step_cached(self, x: torch.Tensor, cache: Mamba2Cache) -> torch.Tensor:
+        """1 トークン分の再帰更新 (O(1))。x: [B,1,D]。"""
+        B, T, _ = x.shape
+        proj = self.in_proj(x)
+        z, xBC_raw, dt = torch.split(proj, [self.d_inner, self.conv_dim, self.nheads], dim=-1)
+        raw_t = xBC_raw.transpose(1, 2)  # [B,C,1]
+        if cache.conv_state is None and self.d_conv > 1:
+            cache.conv_state = torch.zeros(B, self.conv_dim, self.d_conv - 1,
+                                           device=x.device, dtype=raw_t.dtype)
+        if cache.ssm_state is None:
+            cache.ssm_state = torch.zeros(B, self.nheads, self.headdim, self.d_state,
+                                          device=x.device, dtype=torch.float32)
+        if self.d_conv > 1:
+            cat = torch.cat([cache.conv_state, raw_t], dim=-1)  # [B,C,d_conv]
+            conv_out = F.conv1d(cat, self.conv1d.weight, self.conv1d.bias, groups=self.conv_dim)
+            cache.conv_state = cat[:, :, 1:].contiguous()
+        else:
+            conv_out = F.conv1d(raw_t, self.conv1d.weight, self.conv1d.bias, groups=self.conv_dim)
+        xBC_act = F.silu(conv_out).transpose(1, 2)  # [B,1,C]
+        xs, Bm, Cm = torch.split(
+            xBC_act, [self.d_inner, self.ngroups * self.d_state, self.ngroups * self.d_state], dim=-1
+        )
+        dtf = F.softplus(dt.float() + self.dt_bias)                # [B,1,H]
+        A = -torch.exp(self.A_log.float())                         # [H]
+        H = self.nheads
+        P = self.headdim
+        G = self.ngroups
+        Ns = self.d_state
+        rep = H // G
+        xh = xs.view(B, 1, H, P).float()                           # [B,1,H,P]
+        Bx = Bm.float().view(B, 1, G, Ns).repeat_interleave(rep, dim=2)  # [B,1,H,N]
+        Cx = Cm.float().view(B, 1, G, Ns).repeat_interleave(rep, dim=2)
+        dt1 = dtf[:, 0]                                            # [B,H]
+        a = torch.exp(dt1 * A.view(1, H)).view(B, H, 1, 1)
+        xt = xh[:, 0]                                              # [B,H,P]
+        h = a * cache.ssm_state + (dt1.view(B, H, 1, 1) * xt.unsqueeze(-1) * Bx[:, 0].unsqueeze(2))
+        cache.ssm_state = h.contiguous()
+        y = torch.einsum("bhpn,bhn->bhp", h, Cx[:, 0]) + self.D.float().view(1, H, 1) * xt
+        y = y.to(x.dtype).reshape(B, 1, self.d_inner)
+        y = self.norm(y, z)
+        return self.out_proj(y)
+
+    def forward_with_cache(self, x: torch.Tensor, cache: Mamba2Cache) -> torch.Tensor:
+        if self.impl != "torch":
+            raise NotImplementedError(
+                "cached decode は pure-PyTorch SSM (ssm_impl='torch') のみ対応しています "
+                f"(現在の impl={self.impl})"
+            )
+        if x.shape[1] == 1 and cache.ssm_state is not None:
+            return self._forward_step_cached(x, cache)
+        return self._forward_prefill_cached(x, cache)
 
     def extra_repr(self) -> str:
         return (f"d_model={self.d_model}, d_inner={self.d_inner}, nheads={self.nheads}, "

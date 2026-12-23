@@ -34,8 +34,15 @@ if ROOT not in sys.path:
 
 import torch  # noqa: E402
 
-from kouun.generate import build_allowed_mask, format_prompt, generate, load_tokenizer  # noqa: E402
+from kouun.generate import (  # noqa: E402
+    build_allowed_mask,
+    format_prompt,
+    generate,
+    generate_cached,
+    load_tokenizer,
+)
 from kouun.io_utils import detect_device, dtype_from_str, load_bundle, prepare_for_inference  # noqa: E402
+from kouun.model import supports_cached_decode  # noqa: E402
 
 # qa_ja / qa_en / qa_code で生成が別の質問・回答ヘッダに混線したらそこで止める停止文字列
 STOP_STRINGS = ["\n## 指示", "\n## Instruction", "\n## 回答", "\n## Response"]
@@ -73,6 +80,8 @@ def main(argv=None):
     p.add_argument("--device", default="auto", help="auto | cpu | mps | cuda | cuda:N")
     p.add_argument("--dtype", default="auto", choices=["auto", "float32", "bfloat16", "float16"],
                    help="推論 dtype。auto は Mac/CPU → float32、CUDA は対応に応じて bfloat16/float32")
+    p.add_argument("--no-cache", action="store_true",
+                   help="KV+Mamba 状態キャッシュを使わず、毎トークン全系列 forward の従来経路で生成する")
     p.add_argument("--prompt", type=str, default=None,
                    help="これを指定すると 1 回だけ生成して終了 (非対話。--mode の形式でラップされる)")
     p.add_argument("--no-format", action="store_true", help="--prompt を mode でラップせずそのまま渡す")
@@ -96,9 +105,13 @@ def main(argv=None):
     allowed_mask = build_allowed_mask(tok, cfg.vocab_size, device,
                                       bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id,
                                       pad_id=cfg.pad_token_id)
+    cache_supported = supports_cached_decode(model)
+    use_cache = cache_supported and not args.no_cache
+    cache_label = "on (KV+Mamba state)" if use_cache else (
+        "off (--no-cache)" if cache_supported else "off (unsupported)")
     print(f"孤雲LLM 読込完了: bundle={args.bundle} config={cfg.name} weights={info['format']} "
           f"device={device} dtype={next(model.parameters()).dtype} vocab={vocab_actual:,}/{cfg.vocab_size:,} "
-          f"max_seq_len={cfg.max_seq_len}", flush=True)
+          f"max_seq_len={cfg.max_seq_len} cache={cache_label}", flush=True)
     print(f"生成設定: temp={args.temperature}  top_p={args.top_p}  top_k={args.top_k}  "
           f"rep={args.repetition_penalty}  max_new={args.max_new_tokens}  "
           f"stop={'off' if args.no_stop else 'on'}", flush=True)
@@ -114,15 +127,24 @@ def main(argv=None):
         mode = "raw" if raw else state["mode"]
         prompt = text if raw else format_prompt(text, state["mode"])
         stops = STOP_STRINGS if (state["use_stop"] and mode in ("qa_ja", "qa_en", "qa_code")) else None
-        t0 = time.time()
-        out = generate(
-            model, tok, prompt, max_new_tokens=state["max_new_tokens"],
+        kwargs = dict(
+            max_new_tokens=state["max_new_tokens"],
             temperature=state["temperature"], top_p=state["top_p"],
             top_k=state["top_k"], repetition_penalty=state["repetition_penalty"],
             stop_strings=stops, seed=state["seed"],
             allowed_mask=allowed_mask, device=device,
             bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id,
         )
+        t0 = time.time()
+        if use_cache:
+            try:
+                out = generate_cached(model, tok, prompt, **kwargs)
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] キャッシュ生成に失敗したため通常生成へフォールバックします: {e}",
+                      file=sys.stderr, flush=True)
+                out = generate(model, tok, prompt, **kwargs)
+        else:
+            out = generate(model, tok, prompt, **kwargs)
         dt = time.time() - t0
         return out, dt
 

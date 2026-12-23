@@ -7,6 +7,9 @@ Mamba-2 (SSD) + GQA Attention (RoPE / QK-Norm / attention sink) + DeepSeekMoE + 
 - モデル規模プリセット: `0.05b`（既定） / `0.1b` / `0.5b` / `1.5b` / `3b` / `6b` / `7b`
 - 学習データ: ローカルファイル (`.txt` / `.jsonl` / `.csv` / `.parquet` ...) と Hugging Face `datasets` のストリーミングに両対応
 - 精度: T4 では FP16 autocast + GradScaler、BF16 対応 GPU は BF16、Mac は FP32（router / norm / sink / SSM 統計は常に FP32）
+- 高速化: GPU 常駐トークンサンプラー / fused AdamW / MoE `capacity` 固定 shape dispatch (`--moe-mode capacity`) / `--compile` / `--mix` 比率上限
+- 推論: Attention KV + Mamba-2 conv/SSM 状態キャッシュ (`generate_cached`, `chat.py` が自動使用。`--no-cache` で従来の全系列 forward)
+- TPU: `--backend tpu` (torch_xla, `xm.xla_device()`, bf16, `xm.optimizer_step`, `--moe-mode capacity`) と `scripts/kaggle_train_tpu.sh`（※実 TPU 環境では未実走。CPU 検証済み）
 
 ---
 
@@ -40,7 +43,7 @@ Mac
 
 - **重み本体は絶対に git commit しません**（`.gitignore` の `outputs/` / `*.safetensors` / `*.bin` で除外）。完成品は GitHub Release のアセットとして配布します。
 - **FP16 保存（0.05B 約 69MB）と GitHub 100MB 制限回避**: 学習中は FP32 で計算し、保存時だけ `--final-save-dtype float16` に落とすと、語彙 32768 の 0.05B は約 69MB になります（FP32 だと約 138MB あり、git の 1 ファイル 100MB 制限に引っかかるサイズ）。git には一切入れず Release アセット（上限 2GB/ファイル）にするので、100MB 制限を気にせず配れます。
-- Kaggle の無料枠を節約するため、`kaggle_train_t4x2.sh` は既定で `PROFILE=starter` / `STEPS=6000` / `TIME_LIMIT=1200`（20 分で安全停止＆チェックポイント保存）/ `FINAL_SAVE_DTYPE=float16` / `VOCAB_SIZE=32768` / `MICRO_BATCH=8` / `GRAD_ACCUM=2` に区切ります。もう一度実行すると既存の重みから `--resume` で続きを学習します。
+- Kaggle の無料枠を節約するため、`kaggle_train_t4x2.sh` は既定で `PROFILE=starter` / `STEPS=6000` / `TIME_LIMIT=1200`（20 分で安全停止＆チェックポイント保存）/ `FINAL_SAVE_DTYPE=float16` / `VOCAB_SIZE=32768` / `MICRO_BATCH=24` / `GRAD_ACCUM=1` / `XUEXI_MAX_RATIO=0.12`（xuexi-data-1 の比率上限）に区切ります。もう一度実行すると既存の重みから `--resume` で続きを学習します。
 - `publish_release.sh` は `gh` がサインイン済みなら Private リポジトリに Release を作成／上書きアップロードします（`gh` が無い・未サインインなら手で実行するコマンドを表示）。ファイルサイズを表示し、FP32 で大きいときは `--final-save-dtype float16` のヒントも出します。
 
 ---
@@ -252,6 +255,7 @@ python scripts/clean_xuexi.py --input ~/Downloads/xuexi-data-1 --output data/xue
   - 短すぎる・日付が壊れた・空のレコードは除外
 - 統計 JSON（件数・採用数・マスク数など）を `<output>.stats.json` に出力し、標準出力にも表示（`--stats-json` で変更可）。
 - 実行例（実データ 2026-12-23）: ドキュメント 13/13 採用、Gemini 7309 件 → 7126 件採用（message 7085 / canvas 39 / branch 1 / other 1）、合計 7,139 件・約 63MB、マスク 353 レコード（phone 359 / email 447）。
+- `--drop-apology`: 回答/本文の先頭が「大変失礼いたしました」「申し訳ございません」「ご指摘の通り」等の謝罪・定型応答で始まるレコードを除外するフィルタ。実データでは 7,126 件 → 6,389 件（737 件除外、62.99MB → 56.28MB）。ハロートークで謝罪文が再生される問題の対策に有効（`kaggle_train_t4x2.sh` / `kaggle_train_tpu.sh` では既定で有効）。
 - 出力をそのまま学習データに（`--data` はファイル/フォルダのカンマ区切り可）:
   ```bash
   python scripts/train_tokenizer.py --data data/xuexi_clean.jsonl --out outputs/kouun-0.05b/tokenizer.json --vocab-size 32768
@@ -347,6 +351,7 @@ python scripts/chat.py --bundle outputs/demo --mode qa_ja --prompt "日本の首
 - `stop_strings` は `qa_ja` / `qa_en` / `qa_code` で `["\n## 指示", "\n## Instruction", "\n## 回答", "\n## Response"]` を自動適用し、生成テキスト内に現れたらその手前で切り捨てて `stop_reason="stop_string"` で停止（`--no-stop` で無効）。
 - 生成が止まったとき、末尾に残った不完全 UTF-8 の孤立 U+FFFD (`�`) だけを軽く整理します（途中の文字は消しません）。
 - 対話中は `/mode qa_ja|qa_en|raw`, `/temp 0.6`, `/top_p 0.9`, `/topk 40`, `/rep 1.15`, `/stop on|off`, `/max 256`, `/seed 1234`, `/help`, `/quit` が使えます。
+- 推論は既定で**状態キャッシュ経路**（Attention KV キャッシュ + Mamba-2 conv/SSM 状態キャッシュ、1 トークンあたり O(1)）を使います。起動バナーに `cache=on (KV+Mamba state)` と出ます（`--no-cache` で従来の全系列 forward）。greedy では従来経路と同一のトークン列・停止理由を返します（CPU 実測: 0.05b で 35.7→16.1 ms/tok、実学習済み demo で 11.0→3.4 ms/tok）。
 
 ---
 
@@ -361,9 +366,10 @@ git clone https://github.com/search3958/Goun-AI.git && cd Goun-AI
 ./scripts/kaggle_train_t4x2.sh
 ```
 
-- 既定値: `PROFILE=starter` / `STEPS=6000` / `TIME_LIMIT=1200`（20 分で安全停止＆チェックポイント保存）/ `FINAL_SAVE_DTYPE=float16`（0.05B で約 69MB）/ `VOCAB_SIZE=32768` / `MICRO_BATCH=8` / `GRAD_ACCUM=2`
-- 実行内容: ① `prepare_corpus.py`（未取得時のみ）→ ② `xuexi-data-1` 自動検出時は `clean_xuexi.py` → ③ `train_tokenizer.py`（未作成時のみ）→ ④ `torchrun --standalone --nproc_per_node=2 scripts/train.py ... --final-save-dtype "$FINAL_SAVE_DTYPE" --time-limit "$TIME_LIMIT"`（既存の重みがあれば `--resume` 自動判定）→ ⑤ `chat.py --prompt` で日本語・英語・コードの 3 問スモークテスト → ⑥ tar.gz 作成コマンド／ダウンロード案内
-- `--dry-run` で実行予定のコマンドだけ確認できます。`--profile standard --steps 3000 --time-limit 1800` のように上書きも可能です。
+- 既定値: `PROFILE=starter` / `STEPS=6000` / `TIME_LIMIT=1200`（20 分で安全停止＆チェックポイント保存）/ `FINAL_SAVE_DTYPE=float16`（0.05B で約 69MB）/ `VOCAB_SIZE=32768` / `MICRO_BATCH=24` / `GRAD_ACCUM=1` / `XUEXI_MAX_RATIO=0.12`
+- 実行内容: ① `prepare_corpus.py`（未取得時のみ）→ ② `xuexi-data-1` 自動検出時は `clean_xuexi.py --drop-apology` → ③ `train_tokenizer.py`（未作成時のみ）→ ④ `torchrun --standalone --nproc_per_node=2 scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO" --final-save-dtype "$FINAL_SAVE_DTYPE" --time-limit "$TIME_LIMIT"`（既存の重みがあれば `--resume` 自動判定）→ ⑤ `chat.py --prompt` で日本語・英語・コードの 3 問スモークテスト → ⑥ tar.gz 作成コマンド／ダウンロード案内
+- 既定の高速化: `MICRO_BATCH=24`（15GB VRAM の余裕を活かし 1 step あたりのトークン数を増やす。OOM 時は `--micro-batch 16` などに下げる）、GPU 常駐トークンサンプラー（auto: VRAM に余裕があれば `flat` int32 を GPU に常駐し `torch.randint` + 2D gather で CPU→GPU 転送ゼロ）、CUDA での `AdamW(fused=True)` 自動有効化、`xuexi_clean.jsonl` は `--mix "xuexi=0.12"` で全体の 12% 以下にブロック間引き。
+- `--dry-run` で実行予定のコマンドだけ確認できます。`--profile standard --steps 3000 --time-limit 1800` や `--xuexi-ratio 0.2` のように上書きも可能です。
 
 ### 3-b. 手動で 1 ステップずつ実行する場合
 
@@ -413,6 +419,40 @@ DDP のポイント:
 - トークン列は rank 0 が作って `outputs/kouun-0.05b/.cache_tokens_*.npy` にキャッシュし、他 rank はそれを読みます（`--no-cache` で無効化）
 - `--standalone` が使えない環境では `--master_addr 127.0.0.1 --master_port 29500 --rdzv_backend static --rdzv_endpoint 127.0.0.1:29500` で代用できます
 
+### 3-c. Kaggle TPU (`scripts/kaggle_train_tpu.sh`, `--backend tpu`)
+
+⚠️ 開発環境に TPU がないため、**TPU 実走は未検証**です（CPU 上の capacity モード等価性テスト・`--dry-run` 検証のみ実施済み）。
+
+```bash
+./scripts/kaggle_train_tpu.sh --dry-run   # 実行計画を確認（変更なし）
+./scripts/kaggle_train_tpu.sh             # TPU VM 上で 1 コマンド実行
+```
+
+- `scripts/train.py --backend tpu` が `torch_xla.core.xla_model.xla_device()` を使い、`bf16` autocast（router/norm/SSM 統計は FP32 固定）、`xm.optimizer_step(optimizer)`、`--moe-mode capacity`（固定 shape padded dispatch）で学習します。
+- 現在は単一プロセス (1 TPU device) 実行で、torchrun/DDP は使いません。`PJRT_DEVICE=TPU` を設定して走らせます。
+- `torch_xla` が無い環境では `train.py --backend tpu` は明確なエラーで停止します。Kaggle の Notebook 設定で Accelerator を TPU VM にしてください。
+
+### 3-d. 学習最適化オプションと実測（CPU）
+
+- **GPU 常駐トークンサンプラー** (`CorpusSampler`, `--gpu-sampler auto|on|off`): CUDA で `flat` int32 コーパスが VRAM に余裕をもって収まる（free ≥ flat + 2GiB）なら GPU に常駐し、`torch.randint` (GPU generator) + 2D gather でバッチを切り出す（CPU→GPU 転送ゼロ）。大きい・CPU/MPS のときは CPU 切出し + CUDA では `pin_memory=True` / `non_blocking=True` に自動フォールバック。
+- **Optimizer**: 全パラメータが CUDA 上にあるとき `torch.optim.AdamW(..., fused=True)` を自動有効化（非対応なら通常 AdamW にフォールバック）。
+- **MoE dispatch**: 既定 `sparse` は expert ごとの `nonzero` ループを廃止し、1 回の sort + bincount で振り分け（旧実装と同一結果・同一勾配、CPU で 1.08〜1.35x 高速）。`--moe-mode capacity` は全 expert を固定 shape `[capacity, D]` の padded dispatch で実行（train/eval 共通で `ceil(capacity_factor × N × top_k / n_routed)`、超過分は重み上位から保持）。ルーティング・`load_ratio`・aux-loss-free bias 更新は sparse と完全に同一。CPU では capacity が速いとは限らないが、TPU/XLA・`torch.compile` 向けに shape を静的にする目的。
+- **`--compile off|auto|on`** (既定 off): CUDA + `--moe-mode capacity` + 単一GPU のときだけ `torch.compile(model, dynamic=False)` を有効化（DDP 時や sparse 動的 shape ではスキップして警告）。
+- **`--mix`**: 例 `--mix "xuexi=0.12"` は `--data` の各パスを個別にトークン化し、パスに `xuexi` を含むデータを全体の 12% 以下にブロック単位でサブサンプリングしてから連結する（Wikipedia / fineweb_ja / oasst_ja が主役になる）。
+- **推論キャッシュ** (`generate_cached`): Attention KV + Mamba-2 conv/SSM 状態。CPU 実測 logits max|Δ| = 2.4e-7 (tiny) 〜 2.0e-6 (0.05b)、greedy 出力トークン完全一致。速度は 0.05b CPU で 35.7→16.1 ms/tok (2.21x)、実学習 demo で 11.0→3.4 ms/tok (3.28x)。
+- ベンチ再現: `python scripts/bench_optimizations.py`（CPU で実行、`--json` 保存可）。
+
+```bash
+# 手動で T4×2 + 最適化フルセット
+./scripts/kaggle_train_t4x2.sh --dry-run
+
+# 手動: capacity モード + compile (単一 CUDA GPU)
+python scripts/train.py --data data/corpus,data/xuexi_clean.jsonl \
+  --tokenizer outputs/kouun-0.05b/tokenizer.json --out outputs/kouun-0.05b \
+  --preset 0.05b --vocab-size auto --moe-mode capacity --compile auto \
+  --mix xuexi=0.12 --gpu-sampler auto --steps 600 --seq-len 256 --micro-batch 24 --grad-accum 1
+```
+
 ---
 
 ## 4. 構成
@@ -423,12 +463,12 @@ Goun-AI/
 ├── kouun/                  # Python パッケージ
 │   ├── __init__.py
 │   ├── config.py           # KouunConfig と 0.05b〜7b のプリセット
-│   ├── components.py       # RMSNorm, RoPE, SwiGLU, GQA Attention (sink), Mamba-2 SSD fallback
-│   ├── moe.py              # DeepSeekMoE (group-limited routing, aux-loss-free bias, capacity factor)
-│   ├── model.py            # KouunLLM (KouunForCausalLM) + MTP 1 段 + パラメータ集計
-│   ├── io_utils.py         # detect_device / resolve_compute_dtype / save_bundle / load_bundle
-│   ├── data.py             # 柔軟なデータローダー (.txt/.jsonl/.json/.csv/.parquet, HF datasets)
-│   └── generate.py         # 自己回帰生成 (greedy / temperature + top_p + top_k, repetition_penalty, stop_strings, 語彙外・特殊トークンマスク)
+│   ├── components.py       # RMSNorm, RoPE, SwiGLU, GQA Attention (sink), Mamba-2 SSD fallback + デコードキャッシュ
+│   ├── moe.py              # DeepSeekMoE (group-limited routing, aux-loss-free bias, sparse / capacity dispatch)
+│   ├── model.py            # KouunLLM (KouunForCausalLM) + MTP 1 段 + KouunCache + パラメータ集計
+│   ├── io_utils.py         # detect_device / resolve_compute_dtype / save_bundle / load_bundle (MPS/CUDA/XLA)
+│   ├── data.py             # データローダー + CorpusSampler (GPU 常駐) + --mix 比率キャップ + ソース分離
+│   └── generate.py         # 自己回帰生成 (generate / generate_cached: KV + Mamba-2 状態キャッシュ)
 ├── scripts/
 │   ├── setup_mac.sh        # Mac ワンコマンドセットアップ
 │   ├── train_tokenizer.py  # Byte-level BPE トークナイザ学習
@@ -438,6 +478,10 @@ Goun-AI/
 │   ├── prepare_corpus.py   # 多ソース学習データ取得 (HF 非 gated 8 ソース, manifest.json 付き)
 │   ├── publish_release.sh  # 完成品を outputs/releases/kouun-<tag>.tar.gz にまとめ GitHub Release へ配布
 │   ├── kaggle_train_t4x2.sh # Kaggle T4×2 節約 DDP 学習 (20 分で安全停止・FP16 保存・スモークテスト付き)
+│   ├── kaggle_train_tpu.sh # Kaggle TPU (torch_xla) 学習 (--backend tpu --moe-mode capacity, --dry-run 対応)
+│   ├── bench_optimizations.py # 最適化ベンチ (cached vs full 生成 / MoE sparse vs capacity)
+├── tests/                  # ユニットテスト (python3 -m unittest discover -s tests -v)
+└── ...
 │   └── run_mac_demo.sh     # Mac 即起動 (ローカル完成品 → Release 取得 → ミニ demo フォールバック)
 ├── requirements.txt
 ├── .gitignore              # outputs/ data/ .venv/ *.safetensors *.bin __pycache__ などを除外（個人情報を含む生データはコミットしない）

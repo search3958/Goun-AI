@@ -23,6 +23,7 @@ import warnings
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 
 import numpy as np
+import torch
 
 TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".text"}
 JSONL_EXTENSIONS = {".jsonl", ".ndjson"}
@@ -450,3 +451,230 @@ def token_stream_from_args(args, tokenizer, bos_id: int = 0, eos_id: int = 1,
         documents_from_args(args, verbose=verbose), tokenizer,
         bos_id=bos_id, eos_id=eos_id, show_progress=verbose,
     )
+
+
+# ---------------------------------------------------------------------------
+# データ比率キャップ (--mix) とブロックサブサンプリング
+# ---------------------------------------------------------------------------
+def parse_mix_spec(mix: Optional[str]) -> List[Tuple[str, float]]:
+    """``--mix "xuexi=0.12,pattern=0.2"`` → ``[("xuexi", 0.12), ...]``。
+
+    各エントリは「パス文字列に含まれる部分文字列=最終コーパス全体に対する比率上限」。
+    """
+    if not mix:
+        return []
+    specs: List[Tuple[str, float]] = []
+    for item in str(mix).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"--mix の書式が不正です: {item!r} (pattern=ratio 形式)")
+        pattern, val = item.split("=", 1)
+        pattern = pattern.strip()
+        if not pattern:
+            raise ValueError(f"--mix のパターンが空です: {item!r}")
+        ratio = float(val)
+        if not (0.0 <= ratio < 1.0):
+            raise ValueError(f"--mix の比率は 0 <= ratio < 1 です: {item!r}")
+        specs.append((pattern, ratio))
+    return specs
+
+
+def subsample_tokens_by_blocks(flat: np.ndarray, max_tokens: int, seed: int = 0,
+                               block_tokens: int = 65536) -> np.ndarray:
+    """トークン列から全体に散らばる固定長ブロックをランダムに選び、max_tokens 以内に抑える。
+
+    - ドキュメントの前半だけ残すなどの偏りを避けるため、全体を block_tokens ごとに区切り、
+      シード付きでランダムにブロックを選んで結合する。
+    - max_tokens が block_tokens より小さい場合はランダムな連続区間を切り出す。
+    """
+    flat = np.asarray(flat)
+    if max_tokens <= 0:
+        return flat[:0].copy()
+    if flat.size <= max_tokens:
+        return flat
+    rng = np.random.default_rng(int(seed))
+    block = max(1, int(block_tokens))
+    if max_tokens < block:
+        start = int(rng.integers(0, flat.size - max_tokens + 1))
+        return flat[start:start + max_tokens].copy()
+    n_blocks = int(np.ceil(flat.size / block))
+    take = max(1, int(max_tokens // block))
+    if take >= n_blocks:
+        return flat[:max_tokens].copy()
+    chosen = np.sort(rng.choice(n_blocks, size=take, replace=False))
+    parts = [flat[b * block:min((b + 1) * block, flat.size)] for b in chosen]
+    out = np.concatenate(parts)
+    if out.size > max_tokens:
+        out = out[:max_tokens]
+    return np.ascontiguousarray(out, dtype=flat.dtype)
+
+
+def build_mixed_token_stream(paths: Sequence[str], tokenizer, mix_spec: Sequence[Tuple[str, float]],
+                             *, bos_id: int = 0, eos_id: int = 1,
+                             text_field: Optional[str] = None, min_chars: int = 1,
+                             seed: int = 0, block_tokens: int = 65536,
+                             verbose: bool = True) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """``--data`` の各パスを個別にトークン化し、mix_spec の比率上限を適用して結合する。
+
+    例: paths=["data/corpus", "data/xuexi_clean.jsonl"], mix_spec=[("xuexi", 0.12)]
+      → xuexi のトークン数を「それ以外のトークンの 12/(100-12) 倍」以下に抑える
+        (= 最終コーパス全体の 12% 以下)。超える分はブロック単位でサブサンプリング。
+
+    同じパスに複数のパターンが一致した場合は最初のパターンを適用する。
+    戻り値: (flat int32 tokens, info dict)
+    """
+    specs = [(str(p), float(r)) for p, r in mix_spec]
+    raw_arrays: List[np.ndarray] = []
+    labels: List[str] = [str(p) for p in paths]
+    for path in paths:
+        docs = iter_documents([str(path)], text_field=text_field, min_chars=min_chars, verbose=False)
+        arr = build_token_stream(docs, tokenizer, bos_id=bos_id, eos_id=eos_id, show_progress=False)
+        raw_arrays.append(np.asarray(arr, dtype=np.int32))
+
+    n = len(raw_arrays)
+    path_spec: List[Optional[int]] = []
+    for lab in labels:
+        hit: Optional[int] = None
+        for si, (pat, _ratio) in enumerate(specs):
+            if pat in lab:
+                hit = si
+                break
+        path_spec.append(hit)
+
+    final_arrays: List[np.ndarray] = [a for a in raw_arrays]
+    free_total = sum(int(raw_arrays[i].size) for i in range(n) if path_spec[i] is None)
+    total_all = sum(int(a.size) for a in raw_arrays)
+    for si, (pat, ratio) in enumerate(specs):
+        idxs = [i for i in range(n) if path_spec[i] == si]
+        if not idxs:
+            if verbose:
+                print(f"[mix] パターン {pat!r} に一致するデータパスがありません（無視）", flush=True)
+            continue
+        group_total = sum(int(raw_arrays[i].size) for i in idxs)
+        others = free_total if free_total > 0 else max(0, total_all - group_total)
+        cap = 0 if ratio <= 0.0 else int(others * ratio / max(1e-12, 1.0 - ratio))
+        if group_total <= cap:
+            continue
+        if len(idxs) == 1:
+            final_arrays[idxs[0]] = subsample_tokens_by_blocks(
+                raw_arrays[idxs[0]], cap, seed=seed + si, block_tokens=block_tokens)
+        else:
+            cat = np.concatenate([raw_arrays[i] for i in idxs])
+            sub = subsample_tokens_by_blocks(cat, cap, seed=seed + si, block_tokens=block_tokens)
+            final_arrays[idxs[0]] = sub
+            for i in idxs[1:]:
+                final_arrays[i] = raw_arrays[i][:0]
+
+    flat = np.concatenate(final_arrays) if final_arrays else np.zeros(0, dtype=np.int32)
+    flat = np.asarray(flat, dtype=np.int32)
+    final_total = max(1, int(flat.size))
+    entries: List[Dict[str, Any]] = []
+    for i, lab in enumerate(labels):
+        orig = int(raw_arrays[i].size)
+        fin = int(final_arrays[i].size)
+        entries.append({"path": lab, "original_tokens": orig, "final_tokens": fin,
+                        "share": round(fin / final_total, 4)})
+        if verbose and orig != fin:
+            print(f"[mix] {lab}: {orig:,} → {fin:,} tokens ({fin / final_total * 100:.1f}%)", flush=True)
+    if verbose:
+        print(f"[mix] 合計 {flat.size:,} tokens", flush=True)
+    return flat, {"sources": entries, "total_tokens": int(flat.size)}
+
+
+# ---------------------------------------------------------------------------
+# トークン窓サンプラー (GPU 常駐 / pinned CPU fallback)
+# ---------------------------------------------------------------------------
+def gather_windows(flat: torch.Tensor, starts: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+    """flat:[N] int tensor, starts:[B], offsets:[T] → [B,T] の 2D gather。"""
+    idx = starts.unsqueeze(1) + offsets.unsqueeze(0)
+    return flat[idx]
+
+
+class CorpusSampler:
+    """連続トークン列 (flat_ids) からランダムな長さ seq_len の窓を切り出す言語モデル用サンプラー。
+
+    - CUDA で VRAM に余裕があるとき (``gpu_sampler="auto"/"on"``): コーパス全体 (int32) を
+      GPU に常駐させ、``torch.randint`` (GPU generator) + 2D gather だけでバッチを切り出す。
+      CPU→GPU 転送ゼロ、Python ループゼロ。
+    - それ以外 (大きすぎる / CPU / MPS / ``gpu_sampler="off"``): CPU フォールバック。
+      CUDA なら ``pin_memory=True`` + ``non_blocking=True`` で非同期転送する。
+    """
+
+    def __init__(self, flat_ids, seq_len: int, seed: int = 0, device=None,
+                 gpu_sampler: str = "auto", resident_reserve_bytes: Optional[int] = None):
+        self.data_np = np.asarray(flat_ids, dtype=np.int32)
+        self.seq_len = int(seq_len)
+        if self.data_np.size < self.seq_len + 3:
+            raise ValueError(
+                f"データのトークン数 ({self.data_np.size}) が seq_len ({self.seq_len}) + 3 より少ないです。"
+                " seq_len を小さくするかデータを増やしてください。"
+            )
+        self.device = torch.device(device) if device is not None else torch.device("cpu")
+        self.max_start = int(self.data_np.size - self.seq_len)
+        want = str(gpu_sampler or "auto").lower()
+        if want not in ("auto", "on", "off"):
+            raise ValueError(f"unknown gpu_sampler: {gpu_sampler!r} (auto|on|off)")
+        self.mode = "cpu_fallback"
+        self.gpu_data: Optional[torch.Tensor] = None
+        self.pin = False
+        self._nbytes = int(self.data_np.nbytes)
+
+        if self.device.type == "cuda" and want != "off":
+            decide = (want == "on")
+            if want == "auto":
+                reserve = int(resident_reserve_bytes if resident_reserve_bytes is not None
+                              else 2 * (1024 ** 3))
+                try:
+                    free, _total = torch.cuda.mem_get_info(self.device)
+                    decide = (self._nbytes + reserve) <= free
+                except Exception:  # noqa: BLE001
+                    decide = False
+            if decide:
+                self.gpu_data = torch.from_numpy(self.data_np).to(device=self.device, dtype=torch.int32)
+                self.gen = torch.Generator(device=self.device).manual_seed(int(seed))
+                self.offsets = torch.arange(self.seq_len, dtype=torch.int64, device=self.device)
+                self.mode = "cuda_resident"
+                return
+
+        # ---- CPU fallback (CUDA なら pinned memory + non_blocking) ----
+        self.gen = torch.Generator().manual_seed(int(seed))
+        self.offsets = torch.arange(self.seq_len, dtype=torch.int64)
+        self.data_t = torch.from_numpy(self.data_np)
+        if self.device.type == "cuda":
+            try:
+                self.data_t = self.data_t.pin_memory()
+                self.pin = True
+                self.mode = "cuda_pinned_fallback"
+            except Exception:  # noqa: BLE001
+                self.pin = False
+                self.mode = "cuda_cpu_fallback"
+
+    def sample(self, batch_size: int, device: Optional[torch.device] = None):
+        target = torch.device(device) if device is not None else self.device
+        if self.mode == "cuda_resident":
+            starts = torch.randint(0, self.max_start + 1, (batch_size,),
+                                   generator=self.gen, device=self.device)
+            ids = gather_windows(self.gpu_data, starts, self.offsets).to(torch.int64)
+            if target != self.device:
+                ids = ids.to(target)
+            return ids, ids.clone()
+        starts = torch.randint(0, self.max_start + 1, (batch_size,), generator=self.gen)
+        idx = starts.unsqueeze(1) + self.offsets.unsqueeze(0)      # [B,T] int64 on CPU
+        ids32 = self.data_t[idx]                                   # [B,T] int32 on CPU
+        if target.type == "cpu":
+            ids = ids32.to(torch.int64)
+        else:
+            ids = ids32.to(target, non_blocking=self.pin).to(torch.int64)
+        return ids, ids.clone()
+
+    def describe(self) -> str:
+        mib = self._nbytes / (1024 ** 2)
+        if self.mode == "cuda_resident":
+            return f"cuda_resident (flat {self.data_np.size:,} tokens / {mib:.1f} MiB on {self.device})"
+        if self.mode == "cuda_pinned_fallback":
+            return f"cuda_pinned_fallback (flat {mib:.1f} MiB pinned CPU → {self.device}, non_blocking)"
+        if self.mode == "cuda_cpu_fallback":
+            return f"cuda_cpu_fallback (flat {mib:.1f} MiB CPU → {self.device})"
+        return f"cpu_fallback (flat {self.data_np.size:,} tokens)"

@@ -8,12 +8,14 @@
 from .config import DEFAULT_PRESET, PRESETS, KouunConfig, build_preset
 from .model import (
     KouunBlock,
+    KouunCache,
     KouunForCausalLM,
     KouunLLM,
     MTPHead,
     count_kouun_parameters,
     print_parameter_summary,
     summarize_parameters,
+    supports_cached_decode,
 )
 
 __all__ = [
@@ -24,10 +26,12 @@ __all__ = [
     "KouunLLM",
     "KouunForCausalLM",
     "KouunBlock",
+    "KouunCache",
     "MTPHead",
     "count_kouun_parameters",
     "summarize_parameters",
     "print_parameter_summary",
+    "supports_cached_decode",
 ]
 
 __version__ = "0.1.0"

@@ -126,9 +126,13 @@ class DeepSeekMoE(nn.Module):
 
     - routed experts: n_routed_experts 個の fine-grained SwiGLU (expert_ff)
     - shared experts: n_shared_experts 個（常時有効、ff = expert_ff * n_shared_experts）
-    - 学習時は capacity factor (1.25) で expert 容量を制限（超過分はドロップして残差のみ）
-    - 推論時 (self.training=False) はトークンドロップなし（全トークンを割り当て）
-    - forward 中に最後の topk_idx を記録し、update_router_bias() でオンライン更新する
+    - dispatch 方式は 2 つ（cfg.moe_mode / forward(moe_mode=...)):
+        * ``sparse``   : 従来の可変長 dispatch。学習時は capacity factor (1.25) で容量を制限
+                        （超過分はドロップ）、eval 時はトークンドロップなし。
+        * ``capacity`` : 固定 shape padded dispatch。全 expert に一律 [capacity, D] を渡すので
+                         TPU / torch.compile 向けに shape が静的。capacity は
+                         ceil(capacity_factor * N * top_k / n_routed)（train / eval 共通）。
+    - forward 中に最後の topk_idx を記録し、update_router_bias() でオンライン更新する。
     """
 
     def __init__(self, cfg: "KouunConfig"):
@@ -137,6 +141,7 @@ class DeepSeekMoE(nn.Module):
         self.n_routed = cfg.n_routed_experts
         self.top_k = cfg.top_k
         self.capacity_factor = cfg.capacity_factor
+        self.moe_mode = getattr(cfg, "moe_mode", "sparse")
         self.router = MoERouter(cfg)
         self.experts = nn.ModuleList([SwiGLU(cfg.d_model, cfg.expert_ff) for _ in range(self.n_routed)])
         self.shared_experts = SwiGLU(cfg.d_model, cfg.expert_ff * cfg.n_shared_experts)
@@ -144,34 +149,91 @@ class DeepSeekMoE(nn.Module):
         self.last_load_counts: Optional[torch.Tensor] = None
         self.last_synced_load_counts: Optional[torch.Tensor] = None
 
-    def forward(self, x: torch.Tensor, use_capacity: Optional[bool] = None) -> torch.Tensor:
-        B, T, D = x.shape
-        N = B * T
-        flat = x.reshape(N, D)
+    def _capacity_for(self, n_tokens: int) -> int:
+        cf = self.capacity_factor if self.capacity_factor is not None else 1.25
+        return max(1, int(math.ceil(cf * n_tokens * self.top_k / self.n_routed)))
 
-        topk_idx, topk_weight = self.router(flat)          # [N,k] int64, [N,k] fp32
+    def _dispatch_sparse(self, flat: torch.Tensor, topk_idx: torch.Tensor,
+                         topk_weight: torch.Tensor, capacity: Optional[int]) -> torch.Tensor:
+        """可変長 dispatch。experts を 1 回 sort でまとめて振り分ける (旧: expert ごとに nonzero を E 回)。"""
+        N, D = flat.shape
+        E, k = self.n_routed, self.top_k
         out = self.shared_experts(flat)                    # shared expert は常時有効
-        # autocast 下では入力 x が FP32 (残差ストリーム) でも expert (linear) の出力は FP16 になる。
-        # index_add の加算先と加算項の dtype を out.dtype に揃える。
         dtype = out.dtype
-        if use_capacity is None:
-            use_capacity = self.training
-        capacity = None
-        if use_capacity and self.capacity_factor is not None:
-            capacity = int(math.ceil(self.capacity_factor * N * self.top_k / self.n_routed))
-
-        for e in range(self.n_routed):
-            token_idx, slot_idx = (topk_idx == e).nonzero(as_tuple=True)
-            if token_idx.numel() == 0:
+        flat_e = topk_idx.reshape(-1)                       # [N*k] expert id
+        flat_w = topk_weight.reshape(-1)                    # [N*k] weight fp32
+        flat_idx = torch.arange(N * k, device=flat.device, dtype=torch.int64)
+        # (expert, flat index) 順に並べる。以前の (topk_idx == e).nonzero() と同じ順序を保つ。
+        order = torch.argsort(flat_e * (N * k) + flat_idx)
+        counts = torch.bincount(flat_e.detach().to("cpu"), minlength=E).tolist()
+        offset = 0
+        for e in range(E):
+            c = int(counts[e])
+            if c == 0:
                 continue
-            weights = topk_weight[token_idx, slot_idx].to(dtype)
-            if capacity is not None and token_idx.numel() > capacity:
+            sel = order[offset:offset + c]
+            offset += c
+            token_idx = flat_idx[sel] // k
+            weights = flat_w[sel].to(dtype)
+            if capacity is not None and c > capacity:
                 # 学習時のみ: 容量超過分をスコア上位から capacity 件だけ残す
                 keep = weights.float().topk(capacity, dim=0).indices
                 token_idx = token_idx[keep]
                 weights = weights[keep]
             y = self.experts[e](flat[token_idx])
             out = out.index_add(0, token_idx, (y * weights.unsqueeze(-1)).to(dtype))
+        return out
+
+    def _dispatch_capacity(self, flat: torch.Tensor, topk_idx: torch.Tensor,
+                           topk_weight: torch.Tensor, capacity: int) -> torch.Tensor:
+        """固定 shape padded dispatch (TPU / torch.compile 向け)。
+
+        各 expert について、割り当てトークンを重み降順で上位 capacity 件選び (超過はドロップ)、
+        残りスロットは重み 0 のパディングとして一律 [capacity, D] で expert を実行する。
+        ルーティング結果 (topk_idx) は sparse と完全に同じなので bias 更新・load_ratio もそのまま。
+        """
+        N, D = flat.shape
+        E, k = self.n_routed, self.top_k
+        out = self.shared_experts(flat)
+        dtype = out.dtype
+        flat_e = topk_idx.reshape(-1)                       # [N*k]
+        flat_w = topk_weight.reshape(-1).float()            # [N*k]
+        tok_ids = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
+        n_assign = N * k
+        cap = min(int(capacity), int(n_assign))
+        neg_inf = torch.tensor(float("-inf"), device=flat.device, dtype=torch.float32)
+        zero = torch.zeros((), device=flat.device, dtype=torch.float32)
+        for e in range(E):
+            mask = flat_e == e                            # [N*k] bool（固定 shape）
+            key = torch.where(mask, flat_w, neg_inf)
+            vals, pos = torch.topk(key, cap)               # 固定 shape [cap]
+            keep = mask[pos]
+            w_e = torch.where(keep, vals, zero).to(dtype)  # パディングは重み 0
+            t_e = tok_ids[pos]                             # [cap]
+            y = self.experts[e](flat[t_e])                 # [cap, D] 固定 shape
+            out = out.index_add(0, t_e, (y * w_e.unsqueeze(-1)).to(dtype))
+        return out
+
+    def forward(self, x: torch.Tensor, use_capacity: Optional[bool] = None,
+                moe_mode: Optional[str] = None) -> torch.Tensor:
+        B, T, D = x.shape
+        N = B * T
+        flat = x.reshape(N, D)
+
+        topk_idx, topk_weight = self.router(flat)          # [N,k] int64, [N,k] fp32
+        mode = moe_mode or self.moe_mode
+        if mode == "capacity":
+            capacity = self._capacity_for(N)
+            out = self._dispatch_capacity(flat, topk_idx, topk_weight, capacity)
+        elif mode == "sparse":
+            if use_capacity is None:
+                use_capacity = self.training
+            capacity = None
+            if use_capacity and self.capacity_factor is not None:
+                capacity = self._capacity_for(N)
+            out = self._dispatch_sparse(flat, topk_idx, topk_weight, capacity)
+        else:
+            raise ValueError(f"unknown moe_mode: {mode!r} (sparse | capacity)")
 
         if self.training:
             self.last_topk_idx = topk_idx.detach()

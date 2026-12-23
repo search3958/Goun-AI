@@ -15,9 +15,62 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .components import KouunAttention, KouunMamba2, RMSNorm, RMSNormGated, SwiGLU
+from .components import (
+    AttentionCache,
+    KouunAttention,
+    KouunMamba2,
+    Mamba2Cache,
+    RMSNorm,
+    RMSNormGated,
+    SwiGLU,
+)
 from .config import KouunConfig
 from .moe import DeepSeekMoE, MoERouter
+
+
+class KouunLayerCache:
+    """1 層分のデコードキャッシュ入れ物。"""
+
+    __slots__ = ("layer_type", "cache")
+
+    def __init__(self, layer_type: str):
+        self.layer_type = layer_type
+        if layer_type == "attn":
+            self.cache = AttentionCache()
+        else:
+            self.cache = Mamba2Cache()
+
+
+class KouunCache:
+    """推論デコード用の状態キャッシュ (Attention KV + Mamba-2 conv/SSM 状態)。
+
+    ``model.forward_with_cache(input_ids, cache)`` と一緒に使う。
+    キャッシュは 1 回の生成呼び出しごとに新規作成する。
+    """
+
+    def __init__(self, model: "KouunLLM"):
+        self.layers = [KouunLayerCache(layer.layer_type) for layer in model.layers]
+        self.seen = 0
+
+
+def supports_cached_decode(model) -> bool:
+    """model がキャッシュ付き高速デコードに対応するか (非対応なら通常 forward へフォールバック)。"""
+    base = getattr(model, "_orig_mod", model)
+    if not hasattr(base, "layers") or not hasattr(base, "forward_with_cache"):
+        return False
+    try:
+        for layer in base.layers:
+            if layer.layer_type == "ssm":
+                if getattr(layer.mixer, "impl", None) != "torch":
+                    return False
+            elif layer.layer_type == "attn":
+                if not hasattr(layer.mixer, "forward_with_cache"):
+                    return False
+            else:
+                return False
+    except Exception:  # noqa: BLE001
+        return False
+    return True
 
 
 class KouunBlock(nn.Module):
@@ -39,6 +92,16 @@ class KouunBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.mixer(self.norm1(x))
+        x = x + self.moe(self.norm2(x))
+        return x
+
+    def forward_with_cache(self, x: torch.Tensor, layer_cache: "KouunLayerCache",
+                           past_len: int) -> torch.Tensor:
+        """状態キャッシュ付き forward (推論専用)。"""
+        if self.layer_type == "attn":
+            x = x + self.mixer.forward_with_cache(self.norm1(x), layer_cache.cache, past_len)
+        else:
+            x = x + self.mixer.forward_with_cache(self.norm1(x), layer_cache.cache)
         x = x + self.moe(self.norm2(x))
         return x
 
@@ -157,6 +220,24 @@ class KouunLLM(nn.Module):
                 mtp_h = self.mtp(h, next_emb)
             mtp_logits = F.linear(mtp_h, lm_weight)
         return logits, mtp_logits
+
+    # ------------------------------------------------------- cached decode
+    def forward_with_cache(self, input_ids: torch.Tensor, cache: KouunCache) -> torch.Tensor:
+        """キャッシュ付き forward (推論専用・MTP は計算しない)。戻り値: logits [B,T,V]。
+
+        prefill (T>=1, 初回) でも decode (T=1, キャッシュあり) でも同じ API で呼べる。
+        生或する logits は ``forward()`` の主ロジットと等価 (MTP ヘッド分だけ省略)。
+        """
+        if input_ids.dim() != 2:
+            raise ValueError("input_ids must be [batch, seq]")
+        past_len = cache.seen
+        x = self.embed_tokens(input_ids)
+        for layer, layer_cache in zip(self.layers, cache.layers):
+            x = layer.forward_with_cache(x, layer_cache, past_len)
+        h = self.norm(x)
+        logits = F.linear(h, self.lm_head.weight)
+        cache.seen += input_ids.shape[1]
+        return logits
 
     # --------------------------------------------------------------- helpers
     def num_parameters(self) -> int:

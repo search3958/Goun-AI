@@ -28,6 +28,7 @@ import math
 import os
 import sys
 import time
+import warnings
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -41,7 +42,13 @@ import torch.distributed as dist  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
 from kouun.config import PRESETS, KouunConfig  # noqa: E402
-from kouun.data import add_data_args, token_stream_from_args  # noqa: E402
+from kouun.data import (  # noqa: E402
+    CorpusSampler,
+    add_data_args,
+    build_mixed_token_stream,
+    parse_mix_spec,
+    token_stream_from_args,
+)
 from kouun.io_utils import (  # noqa: E402
     autocast_ctx,
     detect_device,
@@ -90,7 +97,8 @@ def compute_kouun_loss(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor],
 # ---------------------------------------------------------------------------
 # Optimizer / LR schedule / data sampler / logger
 # ---------------------------------------------------------------------------
-def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: float = 0.1):
+def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: float = 0.1,
+                    use_fused: Optional[bool] = None):
     decay, no_decay = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -102,11 +110,24 @@ def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: floa
             or name.endswith(".D")
         )
         (no_decay if is_no_decay else decay).append(p)
-    return torch.optim.AdamW(
-        [{"params": decay, "weight_decay": weight_decay},
-         {"params": no_decay, "weight_decay": 0.0}],
-        lr=lr, betas=(0.9, 0.95), eps=1e-8,
-    )
+    groups = [{"params": decay, "weight_decay": weight_decay},
+              {"params": no_decay, "weight_decay": 0.0}]
+    # CUDA かつ全パラメータが CUDA 上にあるときだけ fused AdamW を試す (対応版なら自動有効)
+    if use_fused is None:
+        params = decay + no_decay
+        use_fused = bool(params) and all(p.is_cuda for p in params)
+    fused_used = False
+    if use_fused:
+        try:
+            opt = torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=True)
+            fused_used = True
+        except (TypeError, RuntimeError) as e:  # noqa: PERF203
+            warnings.warn(f"fused AdamW を利用できないため通常 AdamW にフォールバックします: {e}")
+            opt = torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8)
+    else:
+        opt = torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8)
+    setattr(opt, "_kouun_fused", fused_used)
+    return opt
 
 
 def lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int,
@@ -116,31 +137,6 @@ def lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int,
     progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
     progress = min(max(progress, 0.0), 1.0)
     return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
-
-
-class CorpusSampler:
-    """連続トークン列 (flat_ids) からランダムな長さ seq_len の窓を切り出す言語モデル用サンプラー。
-
-    flat_ids は int32 numpy 配列を想定（メモリ節約）。サンプル時に int64 へ変換する。
-    """
-
-    def __init__(self, flat_ids, seq_len: int, seed: int = 0):
-        self.data = np.asarray(flat_ids, dtype=np.int32)
-        self.seq_len = int(seq_len)
-        if self.data.size < self.seq_len + 3:
-            raise ValueError(
-                f"データのトークン数 ({self.data.size}) が seq_len ({self.seq_len}) + 3 より少ないです。"
-                " seq_len を小さくするかデータを増やしてください。"
-            )
-        self.gen = torch.Generator().manual_seed(int(seed))
-        self.offsets = np.arange(self.seq_len, dtype=np.int64)
-
-    def sample(self, batch_size: int, device: torch.device):
-        max_start = self.data.size - self.seq_len
-        starts = torch.randint(0, max_start + 1, (batch_size,), generator=self.gen).numpy().astype(np.int64)
-        idx = starts[:, None] + self.offsets[None, :]
-        ids = torch.from_numpy(self.data[idx].astype(np.int64)).to(device)   # [B, T]
-        return ids, ids.clone()
 
 
 class TrainingLogger:
@@ -273,6 +269,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--final-save-dtype", default="float32", choices=["float32", "bfloat16", "float16"])
     p.add_argument("--seed", type=int, default=20261223)
     p.add_argument("--device", default="auto", help="auto | cpu | mps | cuda | cuda:N (既定 auto)")
+    p.add_argument("--backend", default="auto", choices=["auto", "cuda", "mps", "cpu", "tpu"],
+                   help="実行バックエンド。auto は CUDA→MPS→CPU を自動選択 (既定 auto)。"
+                        "tpu は torch_xla (xm.xla_device) を使う")
+    p.add_argument("--moe-mode", default=None, choices=["sparse", "capacity"],
+                   help="MoE dispatch 方式。sparse=可変長 (通常の既定), capacity=固定 shape padded "
+                        "(TPU / torch.compile 向け; --backend tpu で未指定なら capacity)")
+    p.add_argument("--compile", default="off", choices=["off", "auto", "on"],
+                   help="torch.compile の有効化 (既定 off)。auto/on は CUDA + capacity モード + "
+                        "単一 GPU のときだけ有効化される")
+    p.add_argument("--mix", default=None,
+                   help="データ比率の上限。例: 'xuexi=0.12' でパスに xuexi を含むデータを全体の 12%% 以下に抑える "
+                        "(トークン化後にブロック単位でサブサンプリング)")
+    p.add_argument("--gpu-sampler", default="auto", choices=["auto", "on", "off"],
+                   help="GPU 常駐トークンサンプラー。auto は VRAM に余裕があるときだけ GPU に常駐 (既定 auto)")
     p.add_argument("--checkpoint", action="store_true", help="層ごとの gradient checkpointing (メモリ節約・遅い)")
     p.add_argument("--no-bf16", action="store_true", help="BF16 対応 GPU でも BF16 を使わない (FP16)")
     p.add_argument("--resume", default=None, help="既存バンドルの重みから学習を再開")
@@ -287,27 +297,48 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     args = build_parser().parse_args(argv)
 
-    # ---------------- 分散学習の検出 (torchrun) ----------------
+    # ---------------- 分散学習の検出 (torchrun) / backend 解決 ----------------
     env_world = int(os.environ.get("WORLD_SIZE", "1"))
     env_rank = int(os.environ.get("RANK", "0"))
     env_local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    is_dist = env_world > 1
+    backend = (args.backend or "auto").lower()
+    is_tpu = backend == "tpu"
+    xm = None
 
-    device = detect_device(args.device)
-    if is_dist:
-        if torch.cuda.is_available():
-            device = torch.device(f"cuda:{env_local_rank}")
-            torch.cuda.set_device(device)
-            backend = "nccl"
-        else:
-            backend = "gloo"
-        dist.init_process_group(backend=backend)
-        rank = dist.get_rank()
-        world_size = dist.get_world_size()
-    else:
-        rank = env_rank if torch.cuda.is_available() and args.device.startswith("cuda") else 0
+    if is_tpu:
+        try:
+            import torch_xla.core.xla_model as xm  # type: ignore
+        except Exception as e:  # noqa: BLE001
+            raise SystemExit(
+                "--backend tpu には torch_xla が必要です。Kaggle TPU VM 上で torch_xla を導入してください "
+                f"(import エラー: {type(e).__name__}: {e})"
+            ) from e
+        device = xm.xla_device()
+        is_dist = False
+        rank = 0
         world_size = 1
+        if env_world > 1:
+            print("[注意] --backend tpu は現在 single-process (1 device) で実行します "
+                  "(torchrun/DDP は無効化)", flush=True)
+    else:
+        pref = args.device if backend == "auto" else backend
+        device = detect_device(pref)
+        is_dist = env_world > 1
+        if is_dist:
+            if torch.cuda.is_available():
+                device = torch.device(f"cuda:{env_local_rank}")
+                torch.cuda.set_device(device)
+                pg_backend = "nccl"
+            else:
+                pg_backend = "gloo"
+            dist.init_process_group(backend=pg_backend)
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+        else:
+            rank = env_rank if (torch.cuda.is_available() and str(pref).startswith("cuda")) else 0
+            world_size = 1
     is_main = rank == 0
+    moe_mode_resolved = args.moe_mode or ("capacity" if is_tpu else "sparse")
 
     def log(*a):
         if is_main:
@@ -320,7 +351,10 @@ def main(argv=None):
         if args.tiny_model:
             overrides.update(dict(d_model=64, n_q_heads=1, n_kv_heads=1, head_dim=64,
                                   expert_ff=16, attn_impl="sdpa", ssm_impl="torch"))
-        cfg = cfg.with_overrides(**overrides) if overrides else cfg
+        overrides["moe_mode"] = moe_mode_resolved
+        cfg = cfg.with_overrides(**overrides)
+        if is_tpu and moe_mode_resolved != "capacity":
+            log("[注意] --backend tpu では --moe-mode capacity を推奨します (sparse は動的 shape)")
 
         out_dir = args.out or os.path.join("outputs", f"kouun-{cfg.name}")
         tokenizer_path = args.tokenizer or os.path.join(out_dir, "tokenizer.json")
@@ -347,6 +381,7 @@ def main(argv=None):
         if is_main:
             log(f"=== 孤雲LLM 学習 ===")
             log(f"  config        : {cfg!r}")
+            log(f"  backend       : {backend}  moe_mode={cfg.moe_mode}")
             log(f"  device        : {device}  (world_size={world_size}, rank={rank}, "
                 f"{'DDP' if is_dist else 'single process'})")
             if is_dist and device.type == "cuda":
@@ -393,6 +428,7 @@ def main(argv=None):
             "hf_split": args.hf_split, "hf_no_streaming": bool(args.hf_no_streaming),
             "text_field": args.text_field, "max_docs": args.max_docs, "min_chars": args.min_chars,
             "bos": cfg.bos_token_id, "eos": cfg.eos_token_id,
+            "mix": args.mix,
         }
         try:
             st = os.stat(tokenizer_path)
@@ -409,7 +445,23 @@ def main(argv=None):
             if is_main:
                 t_d = time.time()
                 print("[data] データを読み込んでトークン化します ...", flush=True)
-                flat = token_stream_from_args(args, tokenizer, bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id)
+                mix_spec = parse_mix_spec(args.mix)
+                used_mix = False
+                if mix_spec:
+                    paths = [p.strip() for p in str(args.data or "").split(",") if p.strip()]
+                    if args.hf_dataset or args.max_docs is not None or len(paths) < 2:
+                        print("[data] [注意] --mix はローカルの複数 --data パス（--max-docs なし）のときのみ適用します。"
+                              "今回は無視します", flush=True)
+                    else:
+                        flat, mix_info = build_mixed_token_stream(
+                            paths, tokenizer, mix_spec,
+                            bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id,
+                            text_field=args.text_field, min_chars=args.min_chars,
+                            seed=args.seed, verbose=True,
+                        )
+                        used_mix = True
+                if not used_mix:
+                    flat = token_stream_from_args(args, tokenizer, bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id)
                 flat = np.asarray(flat, dtype=np.int32)
                 print(f"[data] tokens={flat.size:,}  経過 {time.time() - t_d:.1f}s", flush=True)
                 if not args.no_cache:
@@ -426,8 +478,32 @@ def main(argv=None):
         # ---------------- optimizer / sampler / eval ----------------
         scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled(device, compute_dtype))
         optimizer = build_optimizer(base_model, lr=args.lr, weight_decay=args.weight_decay)
-        sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + rank)
-        eval_sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + 1000 + rank)
+        sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + rank, device=device,
+                                gpu_sampler=args.gpu_sampler)
+        # eval は VRAM を二重に使わないよう常に CPU 側サンプラー (pinned fallback)
+        eval_sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + 1000 + rank,
+                                     device=device, gpu_sampler="off")
+        log(f"  optimizer     : AdamW fused={'on' if getattr(optimizer, '_kouun_fused', False) else 'off'}")
+        log(f"  sampler       : {sampler.describe()}")
+
+        # ---- torch.compile (安全に使える条件のときだけ) ----
+        forward_model = model
+        compile_used = False
+        if args.compile != "off":
+            if device.type != "cuda":
+                log(f"  [compile] スキップ: CUDA 以外 ({device}) では無効です")
+            elif is_dist:
+                log("  [compile] スキップ: DDP 実行時は無効です（単一 GPU で使用してください）")
+            elif cfg.moe_mode != "capacity":
+                log("  [compile] スキップ: --moe-mode capacity と併用したときだけ有効です (sparse は動的 shape)")
+            else:
+                try:
+                    forward_model = torch.compile(model, dynamic=False)
+                    compile_used = True
+                    log("  [compile] torch.compile(dynamic=False) を有効化しました (moe_mode=capacity)")
+                except Exception as e:  # noqa: BLE001
+                    log(f"  [compile] 初期化に失敗したため無効化: {e}")
+                    forward_model = model
 
         w_end = float(cfg.mtp_loss_weight_final)
         initial_eval = None
@@ -468,6 +544,9 @@ def main(argv=None):
                 "time_limit_sec": args.time_limit, "seed": args.seed,
                 "compute_dtype": str(compute_dtype), "device": str(device), "distributed": is_dist,
                 "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+                "backend": backend, "moe_mode": cfg.moe_mode, "mix": args.mix,
+                "gpu_sampler": sampler.mode, "compile": bool(compile_used),
+                "fused_optimizer": bool(getattr(optimizer, "_kouun_fused", False)),
             },
             "data": {"corpus_tokens": int(flat.size), "tokenizer_vocab_size": tokenizer_vocab,
                      "vocab_size_embedding": cfg.vocab_size},
@@ -478,6 +557,8 @@ def main(argv=None):
 
         # ---------------- 学習ループ ----------------
         model.train()
+        if forward_model is not model:
+            forward_model.train()
         tokens_seen = 0
         t_start = time.time()
         actual_steps = 0
@@ -515,6 +596,7 @@ def main(argv=None):
                 "tokens_seen": tokens_seen, "elapsed_sec": time.time() - t_start,
                 "compute_dtype": str(compute_dtype), "device": str(device),
                 "distributed": is_dist, "world_size": world_size,
+                "backend": backend, "moe_mode": cfg.moe_mode,
                 "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
                 "gpu_count": torch.cuda.device_count() if device.type == "cuda" else 0,
                 "gpu_compute_capability": str(torch.cuda.get_device_capability(device)) if device.type == "cuda" else None,
@@ -549,7 +631,7 @@ def main(argv=None):
                 ctx = model.no_sync() if (is_dist and not use_sync) else contextlib.nullcontext()
                 with ctx:
                     with autocast_ctx(device, compute_dtype):
-                        logits, mtp_logits = model(ids, grad_checkpoint=bool(args.checkpoint))
+                        logits, mtp_logits = forward_model(ids, grad_checkpoint=bool(args.checkpoint))
                     loss, metrics = compute_kouun_loss(logits, mtp_logits, labels, w)
                     nonfinite = not bool(torch.isfinite(loss).all().item())
                     if is_dist:
@@ -583,6 +665,8 @@ def main(argv=None):
                     if step % args.log_every == 0:
                         print(f"step {step:5d} | 非有限 loss を検知したためこの step をスキップしました "
                               f"(count={nonfinite_loss_count})", flush=True)
+                if is_tpu:
+                    xm.mark_step()
                 continue
 
             # --- aux-loss-free router bias 更新 (全 rank の負荷統計を all_reduce で合算して同じ更新) ---
@@ -620,7 +704,14 @@ def main(argv=None):
                     nonfinite_grad_count += 1
             else:
                 if math.isfinite(grad_norm):
-                    optimizer.step()
+                    if is_tpu:
+                        try:
+                            xm.optimizer_step(optimizer)
+                        except Exception:  # noqa: BLE001
+                            optimizer.step()
+                            xm.mark_step()
+                    else:
+                        optimizer.step()
                 else:
                     nonfinite_grad_count += 1
                     skipped_steps += 1

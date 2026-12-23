@@ -5,15 +5,15 @@
 #   Kaggle の無料枠を使いすぎないよう、既定で安全・短時間に区切ります:
 #     PROFILE=starter / STEPS=6000 / TIME_LIMIT=1200 (20 分で安全停止＆保存)
 #     FINAL_SAVE_DTYPE=float16 (0.05B で約 69MB・超軽量)
-#     VOCAB_SIZE=32768 / MICRO_BATCH=8 / GRAD_ACCUM=2
+#     VOCAB_SIZE=32768 / MICRO_BATCH=24 / GRAD_ACCUM=1 (VRAM 15GB の余裕を活かして 1 step あたりのトークン数を増やし CPU/Python オーバーヘッドを削減)
+#     XUEXI_MAX_RATIO=0.12 (xuexi-data-1 はコーパス全体の 12% 相当にサンプリング上限をかける)
 #
 #   実行内容:
 #     0) 不足している依存 (safetensors / tqdm / datasets / tokenizers) を確認
 #     1) prepare_corpus.py … data/corpus/manifest.json が無いときだけ取得（日本語会話・Web 主役の新比率）
-#     2) xuexi-data-1 を自動検出したら clean_xuexi.py で掃除して学習データに追加
+#     2) xuexi-data-1 を自動検出したら clean_xuexi.py --drop-apology で掃除して学習データに追加
 #     3) train_tokenizer.py … outputs/.../tokenizer.json が無いときだけ学習
-#     4) torchrun --standalone --nproc_per_node=2 scripts/train.py ...
-#        --final-save-dtype "$FINAL_SAVE_DTYPE" --time-limit "$TIME_LIMIT"
+#     4) torchrun --standalone --nproc_per_node=2 scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO"
 #        （既存の重みがあれば --resume で途中再開を自動判定）
 #     5) 軽い推論スモークテスト（chat.py --prompt で日本語・英語・コード 3 問）
 #     6) 最後に tar.gz 作成コマンド＋ダウンロード／配布の案内を表示
@@ -37,10 +37,11 @@ STEPS="${STEPS:-6000}"
 TIME_LIMIT="${TIME_LIMIT:-1200}"
 FINAL_SAVE_DTYPE="${FINAL_SAVE_DTYPE:-float16}"
 VOCAB_SIZE="${VOCAB_SIZE:-32768}"
-MICRO_BATCH="${MICRO_BATCH:-8}"
-GRAD_ACCUM="${GRAD_ACCUM:-2}"
+MICRO_BATCH="${MICRO_BATCH:-24}"
+GRAD_ACCUM="${GRAD_ACCUM:-1}"
 SEQ_LEN="${SEQ_LEN:-256}"
 SAVE_EVERY="${SAVE_EVERY:-200}"
+XUEXI_MAX_RATIO="${XUEXI_MAX_RATIO:-0.12}"
 OUT_DIR="${OUT_DIR:-}"
 NPROC="${NPROC:-auto}"
 DRY_RUN=0
@@ -63,19 +64,20 @@ usage() {
   TIME_LIMIT=1200       学習ループの壁時計上限 秒（既定 20 分。到達したら安全停止して保存）
   FINAL_SAVE_DTYPE=float16  保存時の重み dtype（float16 で 0.05B は約 69MB・軽量）
   VOCAB_SIZE=32768      トークナイザ語彙サイズ上限
-  MICRO_BATCH=8         1 回の forward のバッチ
-  GRAD_ACCUM=2          勾配蓄積数（実効バッチ = micro-batch × grad-accum × GPU 枚数）
+  MICRO_BATCH=24        1 回の forward のバッチ（VRAM 15GB の余裕を活かす。OOM するときは 16→8 に下げる）
+  GRAD_ACCUM=1          勾配蓄積数（実効バッチ = micro-batch × grad-accum × GPU 枚数）
   SEQ_LEN=256           系列長
   SAVE_EVERY=200        N step ごとにチェックポイント保存
+  XUEXI_MAX_RATIO=0.12  xuexi_clean.jsonl の比率上限（コーパス全体のこの割合以下にブロック間引き）
   OUT_DIR=outputs/kouun-<preset>  出力先フォルダ
   NPROC=auto            torchrun のプロセス数（T4×2 なら 2 / CLI で --nproc 指定可）
 
 やること:
   0) 依存ライブラリの不足チェック（足りなければ pip install）
   1) prepare_corpus.py … data/corpus/manifest.json が無いときだけ取得
-  2) xuexi-data-1 自動検出（/kaggle/input/... など）→ clean_xuexi.py → data/xuexi_clean.jsonl
+  2) xuexi-data-1 自動検出（/kaggle/input/... など）→ clean_xuexi.py --drop-apology → data/xuexi_clean.jsonl
   3) train_tokenizer.py … tokenizer.json が無いときだけ学習
-  4) torchrun --standalone --nproc_per_node=<N> scripts/train.py ... --final-save-dtype <...> --time-limit <...>
+  4) torchrun --standalone --nproc_per_node=<N> scripts/train.py ... --mix "xuexi=$XUEXI_MAX_RATIO" --final-save-dtype <...> --time-limit <...>
      ※ 既存の重みがあれば --resume で途中再開を自動判定（語彙が変わったときは最初から）
   5) 軽い推論スモークテスト（chat.py --prompt で日本語・英語・コード 3 問）
   6) tar.gz 作成コマンドとダウンロード／Release 配布の案内
@@ -87,10 +89,11 @@ usage() {
   --time-limit <sec>     壁時計上限 秒 (既定 1200 = 20 分; 0 で無制限)
   --final-save-dtype <d> float16 (既定) | bfloat16 | float32
   --vocab-size <N>       トークナイザ語彙サイズ上限 (既定 32768)
-  --micro-batch <N>      マイクロバッチ (既定 8)
-  --grad-accum <N>       勾配蓄積 (既定 2)
+  --micro-batch <N>      マイクロバッチ (既定 24)
+  --grad-accum <N>       勾配蓄積 (既定 1)
   --seq-len <N>          系列長 (既定 256)
   --save-every <N>       チェックポイント間隔 step (既定 200)
+  --xuexi-ratio <r>      xuexi データの比率上限 (既定 0.12 = 12%)
   --out <dir>            出力先 (既定 outputs/kouun-<preset>)
   --nproc <N>            torchrun のプロセス数 (既定 auto: T4×2 で 2)
   --dry-run              実行予定のコマンドを表示するだけ（何も変更しない）
@@ -139,6 +142,8 @@ while [[ $# -gt 0 ]]; do
     --seq-len=*)        SEQ_LEN="${1#*=}" ;;
     --save-every)       need_value "$1" "$#"; SAVE_EVERY="$2"; shift ;;
     --save-every=*)     SAVE_EVERY="${1#*=}" ;;
+    --xuexi-ratio)      need_value "$1" "$#"; XUEXI_MAX_RATIO="$2"; shift ;;
+    --xuexi-ratio=*)    XUEXI_MAX_RATIO="${1#*=}" ;;
     --out)              need_value "$1" "$#"; OUT_DIR="$2"; shift ;;
     --out=*)            OUT_DIR="${1#*=}" ;;
     --nproc)            need_value "$1" "$#"; NPROC="$2"; shift ;;
@@ -166,6 +171,7 @@ echo "  time-limit       : ${TIME_LIMIT}s ($(( TIME_LIMIT / 60 )) 分) ※ 0=無
 echo "  final-save-dtype : $FINAL_SAVE_DTYPE"
 echo "  vocab-size       : $VOCAB_SIZE"
 echo "  micro-batch      : $MICRO_BATCH   grad-accum: $GRAD_ACCUM   seq-len: $SEQ_LEN"
+echo "  xuexi-max-ratio  : $XUEXI_MAX_RATIO"
 echo "  save-every       : $SAVE_EVERY"
 echo "  out              : $OUT_DIR"
 echo "  dry-run          : $DRY_RUN"
@@ -235,16 +241,18 @@ else
   done
   shopt -u nullglob
   if [[ -n "$XUEXI_INPUT" ]]; then
-    echo "[情報] $XUEXI_INPUT を見つけました → clean_xuexi.py で $XUEXI_CLEAN を作ります"
-    run "$PY" scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN"
+    echo "[情報] $XUEXI_INPUT を見つけました → clean_xuexi.py --drop-apology で $XUEXI_CLEAN を作ります"
+    run "$PY" scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN" --drop-apology
   else
     echo "[情報] xuexi-data-1 が見つかりません → xuexi なしで続行します"
   fi
 fi
 
 DATA_PARTS="$CORPUS_DIR"
+MIX_ARGS=()
 if [[ -f "$XUEXI_CLEAN" ]]; then
   DATA_PARTS="$DATA_PARTS,$XUEXI_CLEAN"
+  MIX_ARGS=(--mix "xuexi=$XUEXI_MAX_RATIO")
 fi
 if [[ "$DRY_RUN" -eq 0 && ! -f "$CORPUS_MANIFEST" ]]; then
   die "$CORPUS_MANIFEST が作られませんでした（prepare_corpus.py の出力を確認してください）"
@@ -321,6 +329,7 @@ TRAIN_ARGS=(
   --save-every "$SAVE_EVERY"
   --final-save-dtype "$FINAL_SAVE_DTYPE"
   --time-limit "$TIME_LIMIT"
+  ${MIX_ARGS[@]+"${MIX_ARGS[@]}"}
 )
 if [[ "$RESUME" -eq 1 ]]; then
   echo "[情報] 既存の重みを検出 → --resume $OUT_DIR で続きから学習します"

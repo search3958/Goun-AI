@@ -64,6 +64,7 @@ class KouunConfig:
     routed_scaling_factor: float = 1.0
     norm_topk_prob: bool = True
     capacity_factor: float = 1.25      # 学習時の容量係数（推論時はトークンドロップなし）
+    moe_mode: str = "sparse"            # "sparse" (可変長 dispatch) | "capacity" (固定 shape padded dispatch; TPU / compile 向け)
     router_bias_update_rate: float = 1e-3   # aux-loss-free bias 更新率 γ
     router_z_loss_coef: float = 0.0    # 0.5B で確定するまで 0
 
@@ -115,6 +116,8 @@ class KouunConfig:
             errs.append("top_k out of range")
         if self.mtp_stages not in (0, 1):
             errs.append("mtp_stages must be 0 or 1 (逐次 1 段)")
+        if self.moe_mode not in ("sparse", "capacity"):
+            errs.append(f"moe_mode must be 'sparse' or 'capacity' (got {self.moe_mode!r})")
         if self.tie_word_embeddings is not True:
             errs.append("weight tying is fixed True for all scales")
         if self.layer_pattern.count("attn") < 1:

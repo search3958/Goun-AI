@@ -541,7 +541,7 @@ else
   elif [[ -n "$XUEXI_INPUT" ]]; then
     xdisp="${XUEXI_INPUT/#$HOME/~}"
     echo "[情報] $xdisp が見つかったので掃除して $XUEXI_CLEAN を作ります (clean_xuexi.py)"
-    run_cmd python scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN"
+    run_cmd python scripts/clean_xuexi.py --input "$XUEXI_INPUT" --output "$XUEXI_CLEAN" --drop-apology
     XUEXI_READY=1
     if [[ $DRY_RUN -eq 0 && ! -f "$XUEXI_CLEAN" ]]; then
       echo "[エラー] $XUEXI_CLEAN が作られませんでした (clean_xuexi.py の出力を確認してください)" >&2
@@ -567,6 +567,11 @@ else
     exit 1
   fi
   echo "[情報] 学習データ (--data): $DATA_PARTS"
+  MIX_ARGS=()
+  if [[ $XUEXI_READY -eq 1 && $CORPUS_READY -eq 1 ]]; then
+    MIX_ARGS=(--mix "xuexi=0.12")
+    echo "[情報] --mix xuexi=0.12 (xuexi_clean.jsonl はコーパス全体の 12% 以下に間引き)"
+  fi
 
   # -------------------------------------------------------------------------
   # Step 3/5  トークナイザ学習
@@ -627,7 +632,8 @@ else
     --steps "$TRAIN_STEPS"
     --seq-len "$SEQ_LEN"
     --micro-batch "$MICRO_BATCH"
-    --save-every "$SAVE_EVERY")
+    --save-every "$SAVE_EVERY"
+    ${MIX_ARGS[@]+"${MIX_ARGS[@]}"})
   if [[ "$STATE" == "resume" ]]; then
     TRAIN_ARGS+=(--resume "$OUT_DIR")
   fi

@@ -2,8 +2,9 @@
 # =============================================================================
 # 孤雲LLM (Goun-AI) — Mac 即起動スクリプト（学習済み完成品をそのまま動かす）
 #
-#   1) outputs/kouun-0.05b/（または outputs/latest/）に完成品
+#   1) outputs/latest/（または outputs/kouun-0.05b/）に完成品
 #      (config.json + tokenizer.json + 重み) があれば、即 chat.py を起動！
+#      ※ outputs/latest を outputs/kouun-0.05b より優先して開く（古い Mac 学習モデルの誤読防止）
 #   2) 無ければ gh がサインイン済みか確認し、GitHub Release（既定 latest）が
 #      あればダウンロード＆展開 → 即 chat.py を起動！
 #   3) Release が未公開・オフラインのときだけ、従来のローカルミニデモ
@@ -24,7 +25,8 @@ REPO=""
 DEFAULT_REPO="search3958/Goun-AI"
 
 # ローカル完成品の探索順（先に見つかった方を即起動）
-LOCAL_CANDIDATES=("outputs/kouun-0.05b" "outputs/latest")
+# outputs/latest を優先（古い outputs/kouun-0.05b を誤って開かないようにする）
+LOCAL_CANDIDATES=("outputs/latest" "outputs/kouun-0.05b")
 
 usage() {
   cat <<'EOF'
@@ -34,9 +36,10 @@ usage() {
   ./scripts/run_mac_demo.sh [オプション]
 
 やること:
-  1. outputs/kouun-0.05b/ または outputs/latest/ に完成品バンドル
+  1. outputs/latest/ または outputs/kouun-0.05b/ に完成品バンドル
      (config.json + tokenizer.json + model.safetensors / pytorch_model.bin) があれば
      すぐに scripts/chat.py --bundle <そのフォルダ> を起動します。
+     ※ 両方あるときは outputs/latest/ を優先します。
   2. 無ければ gh がサインイン済みか確認し、Private リポジトリ search3958/Goun-AI の
      Release（既定タグ latest）から kouun-*.tar.gz / .zip をダウンロード＆展開して
      outputs/latest/（tag≠latest なら outputs/release-<tag>/）に置き、即 chat.py を起動します。
