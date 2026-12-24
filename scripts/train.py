@@ -50,6 +50,7 @@ from kouun.data import (  # noqa: E402
     build_mixed_token_stream,
     doc_ids_from_tokens,
     parse_mix_spec,
+    token_shards_from_paths,
     token_stream_from_args,
 )
 from kouun.io_utils import (  # noqa: E402
@@ -70,7 +71,7 @@ from kouun.losses import (  # noqa: E402
     z_loss_term,
 )
 from kouun.model import KouunLLM, print_parameter_summary, summarize_parameters  # noqa: E402
-from kouun.optim import MuonAdamW, is_muon_parameter  # noqa: E402
+from kouun.optim import LowMemoryAdamW, MuonAdamW, is_muon_parameter  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +106,50 @@ def router_bias_update_rate_at(progress: float, base_rate: float,
     t = min(max(float(progress), 0.0), 1.0)
     mult = float(start_mult) + (float(end_mult) - float(start_mult)) * t
     return float(base_rate) * max(0.0, mult)
+
+
+# ---------------------------------------------------------------------------
+# v8: 2 段仕上げ SFT 用の高密度コア抽出
+# ---------------------------------------------------------------------------
+DENSE_SFT_CATEGORIES = {"knowledge_qa", "math_step", "abstention", "explain_vs_code", "logic_puzzle"}
+
+
+def filter_dense_sft_texts(files, text_field: Optional[str] = None, include_all: bool = False):
+    """SFT ファイル群から高密度コア (priority=True またはコアカテゴリ) のテキストだけを抽出する。
+
+    include_all=True なら全テキストを採用 (専用 --sft-dense-data 用)。
+    """
+    texts = []
+    for f in files or []:
+        ext = os.path.splitext(str(f))[1].lower()
+        if ext in (".jsonl", ".ndjson", ".json"):
+            try:
+                with open(f, "r", encoding="utf-8") as fh:
+                    raw_lines = fh.readlines()
+            except OSError:
+                continue
+            for line in raw_lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                text = obj.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                if include_all or obj.get("priority") is True or str(obj.get("category", "")) in DENSE_SFT_CATEGORIES:
+                    texts.append(text)
+        else:
+            try:
+                from kouun.data import iter_documents
+                texts.extend(iter_documents([f], text_field=text_field, verbose=False))
+            except Exception:  # noqa: BLE001
+                continue
+    return texts
 
 
 def mtp_loss_weight(step: int, total_steps: int, initial: float = 0.3, final: float = 0.1,
@@ -373,12 +418,14 @@ def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: floa
                     use_fused: Optional[bool] = None, beta1: float = 0.9, beta2: float = 0.95,
                     optimizer: str = "adamw", muon_lr: Optional[float] = None,
                     muon_momentum: float = 0.95, muon_nesterov: bool = True,
-                    muon_ns_steps: int = 5):
+                    muon_ns_steps: int = 5, optimizer_bits: int = 32):
     """ハイブリッド・オプティマイザ。
 
     - weight decay は 2D 以上の隠れ層重みのみ（norm / bias / 1D / embedding / router / SSM 統計は 0.0）
     - optimizer="adamw": 通常の AdamW（betas=(beta1, beta2), CUDA なら fused=True）
     - optimizer="muon" : 2D 隠れ層重みに Muon（Newton-Schulz 直交化）、その他は AdamW
+    - v8 ``optimizer_bits`` 16 / 8: AdamW の optimizer states を bfloat16 / ブロック int8 で保持する
+      ``LowMemoryAdamW`` を使う（0.25B/0.5B の VRAM 削減）。Muon は対象外（32 のまま）。
     """
     decay, no_decay, muon_decay, muon_no_decay = [], [], [], []
     for name, p in model.named_parameters():
@@ -423,6 +470,15 @@ def build_optimizer(model: torch.nn.Module, lr: float = 5e-4, weight_decay: floa
         setattr(opt, "_kouun_fused", bool(getattr(opt, "_kouun_fused", False)))
         return opt
 
+    # ---- v8: 省メモリ AdamW (optimizer states を 16bit / 8bit で保持) ----
+    if optimizer == "adamw" and int(optimizer_bits) in (8, 16):
+        mem_groups = [{"params": g["params"], "weight_decay": g["weight_decay"], "lr_scale": 1.0}
+                      for g in groups]
+        mem_opt = LowMemoryAdamW(mem_groups, lr=lr, betas=(beta1, beta2), eps=1e-8,
+                                 weight_decay=weight_decay, bits=int(optimizer_bits))
+        setattr(mem_opt, "_kouun_fused", False)
+        setattr(mem_opt, "_kouun_mem_bits", int(optimizer_bits))
+        return mem_opt
     # ---- AdamW ----
     adam_groups = [{"params": g["params"], "weight_decay": g["weight_decay"], "lr_scale": 1.0}
                    for g in groups]
@@ -751,6 +807,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="学習のラスト何割を SFT フェーズにするか (既定 0.15)")
     p.add_argument("--sft-ratio", type=float, default=0.7,
                    help="SFT フェーズでバッチに占める SFT データの割合 (既定 0.7)")
+    p.add_argument("--sft-final-frac", type=float, default=0.0,
+                   help="v8: 2 段仕上げ SFT の最終フェーズ割合 (学習全体のラスト何割かを高密度コアで締める。0=off)")
+    p.add_argument("--sft-dense-ratio", type=float, default=0.8,
+                   help="v8: 最終 SFT フェーズでバッチに占める高密度コア (priority) データの割合 (既定 0.8)")
+    p.add_argument("--sft-dense-data", default=None,
+                   help="v8: 高密度コア SFT の専用データ (省略時は --sft-data の JSONL から priority/コアカテゴリを自動抽出)")
     p.add_argument("--ce-mode", default="auto", choices=["auto", "chunked", "full"],
                    help="cross entropy の計算方式。auto=CUDA なら chunked / CPU は full, chunked=チャンクごとに "
                         "linear+CE (ピーク VRAM 削減), full=一括 logits")
@@ -760,6 +822,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="z-loss 係数 z_loss * mean(logsumexp(logits)^2) (既定 1e-4、0 で無効)")
     p.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"],
                    help="最適化器。adamw=通常 AdamW, muon=2D 隠れ層重みに Muon + それ以外 AdamW のハイブリッド")
+    p.add_argument("--optimizer-bits", type=int, default=32, choices=[32, 16, 8],
+                   help="v8: AdamW の optimizer states ビット数。32=FP32 標準(既定), 16=BF16 保存, 8=ブロック int8 量子化 (省メモリ・0.25B/0.5B 推奨)")
     p.add_argument("--beta1", type=float, default=0.9, help="AdamW beta1 (既定 0.9)")
     p.add_argument("--beta2", type=float, default=0.95, help="AdamW beta2 (既定 0.95)")
     p.add_argument("--muon-lr", type=float, default=None,
@@ -801,6 +865,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-ddp-gradient-as-bucket-view", action="store_true",
                    help="DDP の gradient_as_bucket_view を無効化 (既定 有効 = メモリコピー削減)")
     p.add_argument("--checkpoint", action="store_true", help="層ごとの gradient checkpointing (メモリ節約・遅い)")
+    p.add_argument("--grad-checkpoint", action="store_true",
+                   help="v8: ブロック単位 gradient checkpointing (use_reentrant=False)。--checkpoint の別名")
     p.add_argument("--no-bf16", action="store_true", help="BF16 対応 GPU でも BF16 を使わない (FP16)")
     p.add_argument("--resume", default=None, help="既存バンドルの重み (と training_state.pt があれば optimizer/EMA/LR 状態) から学習を再開")
     p.add_argument("--save-state", default="on", choices=["auto", "on", "off"],
@@ -876,8 +942,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="v7: 前半の micro_batch (既定 16。--micro-batch より大きければ丸める)")
     p.add_argument("--dynamic-batch-second", type=int, default=0,
                    help="v7: 後半の micro_batch (0 なら --micro-batch を使う)")
-    p.add_argument("--dynamic-batch-switch-frac", type=float, default=0.55,
-                   help="v7: 前半→後半の切替 progress (elapsed/time_limit、既定 0.55)")
+    p.add_argument("--dynamic-batch-switch-frac", type=float, default=0.25,
+                   help="v7/v8: 前半→後半の切替 progress (elapsed/time_limit。v8 既定 0.25、v7 は 0.55)")
     p.add_argument("--router-bias-schedule", default="off", choices=["off", "linear"],
                    help="v7: aux-free router bias 更新率のスケジュール (off=一定, linear=序盤強め→終盤減衰)")
     p.add_argument("--router-bias-start-mult", type=float, default=2.5,
@@ -938,6 +1004,7 @@ def main(argv=None):
             world_size = 1
     is_main = rank == 0
     moe_mode_resolved = args.moe_mode or ("capacity" if is_tpu else "sparse")
+    use_grad_checkpoint = bool(args.checkpoint or args.grad_checkpoint)
 
     def log(*a):
         if is_main:
@@ -1122,7 +1189,7 @@ def main(argv=None):
             else:
                 ddp_find_unused = (args.ddp_find_unused == "on")
             if args.ddp_static_graph == "auto":
-                ddp_static_graph = bool(static_eligible and not ddp_find_unused and not args.checkpoint)
+                ddp_static_graph = bool(static_eligible and not ddp_find_unused and not use_grad_checkpoint)
             else:
                 ddp_static_graph = (args.ddp_static_graph == "on")
             ddp_kwargs = dict(
@@ -1265,7 +1332,12 @@ def main(argv=None):
                         )
                         used_mix = True
                 if not used_mix:
-                    flat = token_stream_from_args(args, tokenizer, bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id)
+                    # v8: stream_shards.py が書き出した .npy トークンシャードなら直接連結
+                    npy_flat = token_shards_from_paths([p.strip() for p in str(args.data or "").split(",") if p.strip()])
+                    if npy_flat is not None:
+                        flat = npy_flat
+                    else:
+                        flat = token_stream_from_args(args, tokenizer, bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id)
                 flat = np.asarray(flat, dtype=np.int32)
                 print(f"[data] tokens={flat.size:,}  経過 {time.time() - t_d:.1f}s", flush=True)
                 if not args.no_cache:
@@ -1286,6 +1358,7 @@ def main(argv=None):
             beta1=args.beta1, beta2=args.beta2, optimizer=args.optimizer,
             muon_lr=args.muon_lr, muon_momentum=args.muon_momentum,
             muon_nesterov=not args.no_muon_nesterov, muon_ns_steps=args.muon_ns_steps,
+            optimizer_bits=int(args.optimizer_bits),
         )
         sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + rank, device=device,
                                 gpu_sampler=args.gpu_sampler,
@@ -1353,7 +1426,8 @@ def main(argv=None):
 
         opt_kind = ("Muon+AdamW" if args.optimizer == "muon" else "AdamW")
         log(f"  optimizer     : {opt_kind} fused={'on' if getattr(optimizer, '_kouun_fused', False) else 'off'} "
-            f"beta2={args.beta2} lr_schedule={args.lr_schedule}")
+            f"bits={int(args.optimizer_bits)} beta2={args.beta2} lr_schedule={args.lr_schedule}")
+        log(f"  grad_checkpoint: {'on' if use_grad_checkpoint else 'off'} (use_reentrant=False)")
         log(f"  sampler       : {sampler.describe()}")
 
         # ---- 終盤ブースト (--final-mix): 対話・知識系ファイルのサンプラーを別に持つ ----
@@ -1405,6 +1479,9 @@ def main(argv=None):
         # ---- v4 SFT フェーズ (--sft-data / --sft-dir): ラスト --sft-frac を高品質な指示→回答で仕上げる ----
         sft_sampler = None
         sft_desc = None
+        sft_files = []
+        sft_dense_sampler = None
+        sft_dense_desc = None
         sft_specs = [p.strip() for p in str(args.sft_data or "").split(",") if p.strip()]
         if args.sft_dir:
             sft_specs.append(str(args.sft_dir).strip())
@@ -1436,6 +1513,37 @@ def main(argv=None):
             except Exception as e:  # noqa: BLE001
                 log(f"  [sft-data] 準備に失敗したため無効化: {e}")
                 sft_sampler = None
+
+        # ---- v8: 2 段仕上げ SFT (最終 --sft-final-frac を高密度コア QA/算数/Abstention で締める) ----
+        if sft_sampler is not None and args.sft_final_frac > 0:
+            try:
+                from kouun.data import build_token_stream, resolve_sft_paths
+                if args.sft_dense_data:
+                    dense_paths = resolve_sft_paths([p.strip() for p in str(args.sft_dense_data).split(",") if p.strip()])
+                    dense_texts = filter_dense_sft_texts(dense_paths, text_field=args.text_field, include_all=True)
+                else:
+                    dense_texts = filter_dense_sft_texts(sft_files, text_field=args.text_field, include_all=False)
+                if dense_texts:
+                    dense_flat = np.asarray(
+                        build_token_stream(iter(dense_texts), tokenizer, bos_id=cfg.bos_token_id,
+                                           eos_id=cfg.eos_token_id, show_progress=False),
+                        dtype=np.int32)
+                    if dense_flat.size >= args.seq_len + 3:
+                        sft_dense_sampler = CorpusSampler(dense_flat, args.seq_len, seed=args.seed + 900 + rank,
+                                                          device=device, gpu_sampler="off",
+                                                          repetition_aware=rep_aware)
+                        sft_dense_desc = {"docs": len(dense_texts), "tokens": int(dense_flat.size),
+                                          "ratio": float(args.sft_dense_ratio),
+                                          "final_frac": float(args.sft_final_frac)}
+                        log(f"  sft-dense     : {len(dense_texts):,} docs ({dense_flat.size:,} tokens) "
+                            f"ラスト {args.sft_final_frac:.0%} でバッチの {args.sft_dense_ratio:.0%}")
+                    else:
+                        log(f"  [sft-dense] トークン不足 ({dense_flat.size:,}) のため無効化")
+                else:
+                    log("  [sft-dense] 高密度コア SFT が見つからないため無効化")
+            except Exception as e:  # noqa: BLE001
+                log(f"  [sft-dense] 準備に失敗したため無効化: {e}")
+                sft_dense_sampler = None
 
         # ---- torch.compile (v6: 失敗時は安全に eager へ自動フォールバック) ----
         forward_model = model
@@ -1543,6 +1651,8 @@ def main(argv=None):
                 "gpu_sampler": sampler.mode, "compile": bool(compile_used),
                 "fused_optimizer": bool(getattr(optimizer, "_kouun_fused", False)),
                 "optimizer": args.optimizer, "beta1": args.beta1, "beta2": args.beta2,
+                "optimizer_bits": int(args.optimizer_bits),
+                "grad_checkpoint": bool(use_grad_checkpoint),
                 "muon_lr": args.muon_lr, "muon_momentum": args.muon_momentum,
                 "lr_schedule": args.lr_schedule, "wsd_decay_frac": args.wsd_decay_frac,
                 "min_lr": args.min_lr, "ema": bool(args.ema), "ema_decay": args.ema_decay,
@@ -1561,6 +1671,10 @@ def main(argv=None):
                 "final_mix": args.final_mix, "final_mix_info": boost_desc,
                 "sft_data": args.sft_data, "sft_dir": args.sft_dir,
                 "sft_frac": args.sft_frac, "sft_ratio": args.sft_ratio, "sft_info": sft_desc,
+                "sft_final_frac": float(args.sft_final_frac),
+                "sft_dense_ratio": float(args.sft_dense_ratio),
+                "sft_dense_data": args.sft_dense_data,
+                "sft_dense_info": sft_dense_desc,
                 # ---- v5 ----
                 "preset": cfg.name,
                 "boundary_mask": bool(boundary_mask_on),
@@ -1619,6 +1733,7 @@ def main(argv=None):
         t_start = time.time()
         actual_steps = 0
         sft_steps = 0
+        dense_sft_steps = 0
         stopped_early = False
         skipped_steps = 0
         nonfinite_loss_count = 0
@@ -1844,6 +1959,9 @@ def main(argv=None):
             step_tokens = 0
             tokens_seen_step_start = tokens_seen
             sft_phase = bool(sft_sampler is not None and progress_now >= (1.0 - args.sft_frac))
+            dense_phase = bool(sft_phase and sft_dense_sampler is not None
+                               and args.sft_final_frac > 0
+                               and progress_now >= (1.0 - args.sft_final_frac))
             final_phase = bool(boost_sampler is not None and not sft_phase
                                and progress_now >= (1.0 - args.final_mix_frac))
             # v5 ① Adaptive Data Curriculum: 進行度に応じてロール配分をステージ進行
@@ -1857,7 +1975,22 @@ def main(argv=None):
 
             for micro in range(args.grad_accum):
                 primary_n = mb_now
-                if sft_phase and sft_sampler is not None:
+                if sft_phase and sft_sampler is not None and dense_phase:
+                    # v8 2 段仕上げ: バッチの sft_dense_ratio を高密度コアから、残りを通常 SFT から
+                    nd = max(0, min(mb_now, int(round(mb_now * float(args.sft_dense_ratio)))))
+                    if nd >= mb_now:
+                        ids, labels = sft_dense_sampler.sample(mb_now, device)
+                        primary_n = 0
+                    elif nd > 0:
+                        ids_d, labels_d = sft_dense_sampler.sample(nd, device)
+                        ids_s, labels_s = sft_sampler.sample(mb_now - nd, device)
+                        ids = torch.cat([ids_d, ids_s], dim=0)
+                        labels = torch.cat([labels_d, labels_s], dim=0)
+                        primary_n = 0
+                    else:
+                        ids, labels = sft_sampler.sample(mb_now, device)
+                        primary_n = 0
+                elif sft_phase and sft_sampler is not None:
                     sft_ratio_eff = args.sft_ratio
                     if mixer is not None and getattr(mixer, "curriculum", False):
                         sft_ratio_eff = max(sft_ratio_eff, 0.8)   # 後半は SFT 80%
@@ -1916,7 +2049,7 @@ def main(argv=None):
                 with ctx:
                     if use_hidden_path:
                         with autocast_ctx(device, compute_dtype):
-                            h, mtp_h = _call_forward(ids, grad_checkpoint=bool(args.checkpoint),
+                            h, mtp_h = _call_forward(ids, grad_checkpoint=use_grad_checkpoint,
                                                      output_hidden_states=True, doc_ids=doc_ids)
                             loss, metrics = compute_kouun_loss_hidden_tensors(
                                 h, mtp_h, base_model.lm_head, labels, w,
@@ -1928,7 +2061,7 @@ def main(argv=None):
                         logits = mtp_logits = None
                     else:
                         with autocast_ctx(device, compute_dtype):
-                            logits, mtp_logits = _call_forward(ids, grad_checkpoint=bool(args.checkpoint),
+                            logits, mtp_logits = _call_forward(ids, grad_checkpoint=use_grad_checkpoint,
                                                                doc_ids=doc_ids)
                         loss, metrics = compute_kouun_loss_tensors(
                             logits, mtp_logits, labels, w, z_loss=args.z_loss,
@@ -2074,6 +2207,8 @@ def main(argv=None):
             actual_steps = step + 1
             if sft_phase:
                 sft_steps += 1
+            if dense_phase:
+                dense_sft_steps += 1
             row = dict(step_metrics or {})
             row.update({
                 "step": step,
@@ -2086,6 +2221,7 @@ def main(argv=None):
                 "elapsed_sec": time.time() - t_start,
                 "final_boost": bool(final_phase),
                 "sft_phase": bool(sft_phase),
+                "dense_sft_phase": bool(dense_phase),
                 "seq_len": int(cur_seq_len),
                 "unlikelihood_weight_now": float(ul_weight_now),
                 "curriculum_stage": (mixer.last_stage if (mixer is not None and getattr(mixer, "curriculum", False)) else None),
@@ -2239,6 +2375,10 @@ def main(argv=None):
                             "curriculum": (mixer.curriculum_info() if (mixer is not None and getattr(mixer, "curriculum", False)) else None),
                             "sft_used": bool(sft_sampler is not None and sft_steps > 0),
                             "sft_steps": sft_steps,
+                            "sft_dense_used": bool(sft_dense_sampler is not None and dense_sft_steps > 0),
+                            "sft_dense_steps": dense_sft_steps,
+                            "grad_checkpoint": bool(use_grad_checkpoint),
+                            "optimizer_bits": int(args.optimizer_bits),
                             "resumed_state_loaded": resumed_state_loaded,
                             "resumed_from_weights_only": resumed_from_weights_only,
                             "lr_schedule_unit": args.lr_schedule_unit,

@@ -456,6 +456,35 @@ def token_stream_from_args(args, tokenizer, bos_id: int = 0, eos_id: int = 1,
     )
 
 
+def token_shards_from_paths(paths: Sequence[str]) -> Optional[np.ndarray]:
+    """v8: ``--data`` が .npy トークンシャード（または .npy だけのディレクトリ）なら連結して返す。
+
+    stream_shards.py が書き出したシャードを train.py に直接渡すためのローダー。
+    対象外のパスが混ざっている・.npy が見つからない場合は None を返す。
+    """
+    files: List[str] = []
+    for raw in paths or []:
+        p = os.path.expanduser(str(raw).strip())
+        if not p:
+            continue
+        if os.path.isdir(p):
+            npy = sorted(os.path.join(p, n) for n in os.listdir(p) if n.lower().endswith(".npy"))
+            if not npy:
+                return None
+            files.extend(npy)
+        elif os.path.isfile(p) and p.lower().endswith(".npy"):
+            files.append(p)
+        else:
+            return None
+    if not files:
+        return None
+    arrays = []
+    for f in files:
+        arr = np.load(f)
+        arrays.append(np.asarray(arr).reshape(-1).astype(np.int32, copy=False))
+    return np.concatenate(arrays) if len(arrays) > 1 else arrays[0]
+
+
 # ---------------------------------------------------------------------------
 # データ比率キャップ (--mix) とブロックサブサンプリング
 # ---------------------------------------------------------------------------

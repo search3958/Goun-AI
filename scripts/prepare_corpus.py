@@ -278,7 +278,18 @@ PROFILES: Dict[str, Dict[str, Any]] = {
     "starter": {"target_mib": 150.0, "note": "Mac / 短時間 T4×2 向け (~150MB)"},
     "standard": {"target_mib": 750.0, "note": "本格 0.05B〜0.1B 向け (~500MB〜1GB)"},
     "large": {"target_mib": 2200.0, "note": "Kaggle 長時間向け (2GB+)"},
+    "scale30g": {"target_mib": 30.0 * 1024.0,
+                 "note": "v8: 30GB 級。ストリーミング/ローリングシャード (scripts/stream_shards.py) 推奨"},
 }
+
+#: v8: 0.25B/0.5B の性能重視の高品質バランス (ノイズの多い Web を減らし、wiki_ja・QA・厳選対話・数学を厚く)
+V8_QUALITY_WEIGHTS: Dict[str, float] = {
+    "wiki_ja": 30.0, "fineweb_ja": 12.0, "fineweb_edu": 12.0, "wiki_en": 10.0,
+    "tinystories": 1.0, "stack_python": 4.0, "code_ja": 5.0, "oasst_ja": 14.0,
+    "dolly_ja": 8.0, "oasst_en": 4.0, "dolly_en": 3.0, "alpaca_en": 4.0, "code_en": 2.0,
+    "jp_qa_reasoning": 14.0, "jp_curated_chat": 14.0, "smol_smoltalk": 12.0, "gsm8k_en": 4.0,
+}
+V8_QUALITY_WEIGHTS_STR = "wiki_ja=30,fineweb_ja=12,fineweb_edu=12,wiki_en=10,tinystories=1,stack_python=4,code_ja=5,oasst_ja=14,dolly_ja=8,oasst_en=4,dolly_en=3,alpaca_en=4,code_en=2,jp_qa_reasoning=14,jp_curated_chat=14,smol_smoltalk=12,gsm8k_en=4"
 MIB = 1024 * 1024
 
 
@@ -582,12 +593,20 @@ def parse_max_docs(max_docs_arg: Optional[str]) -> Tuple[Optional[int], Dict[str
 
 
 def build_plan(profile: str, selected: List[str], scale: float = 1.0,
-               weights_override: Optional[Dict[str, float]] = None) -> List[Dict[str, Any]]:
-    """選択ソースごとの目標バイト数（予算）を比率から計算する。"""
+               weights_override: Optional[Dict[str, float]] = None,
+               weights_profile: Optional[str] = None) -> List[Dict[str, Any]]:
+    """選択ソースごとの目標バイト数（予算）を比率から計算する。
+
+    v8: profile="scale30g" または weights_profile="v8" のとき V8_QUALITY_WEIGHTS を使う。
+    weights_override (--weights) は常に最優先。
+    """
     if profile not in PROFILES:
         raise SystemExit(f"エラー: 未知の profile: {profile!r} (利用可能: {list(PROFILES)})")
     total_bytes = int(PROFILES[profile]["target_mib"] * MIB * float(scale))
-    weights = {name: float(SOURCES[name]["weight"]) for name in selected}
+    if weights_profile == "v8" or (weights_profile is None and profile == "scale30g"):
+        weights = {name: float(V8_QUALITY_WEIGHTS.get(name, SOURCES[name]["weight"])) for name in selected}
+    else:
+        weights = {name: float(SOURCES[name]["weight"]) for name in selected}
     if weights_override:
         for k, v in weights_override.items():
             if k in weights:
@@ -753,13 +772,16 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
                    weights: Optional[str] = None, min_chars: int = 20,
                    dry_run: bool = False, retries: int = 1, verbose: bool = True,
                    dedup: bool = True, near_dup: bool = True,
-                   v7_clean: bool = True, v7_max_chars: int = 12000) -> Dict[str, Any]:
+                   v7_clean: bool = True, v7_max_chars: int = 12000,
+                   weights_profile: Optional[str] = None) -> Dict[str, Any]:
     """多ソースコーパスを取得して manifest.json を書く。manifest dict を返す。
 
     v5: ``dedup=True`` (既定) で全ソース共通の完全重複 + MinHash 近重複 + 壊れ文フィルタを通す。
+    v8: write_profile / profile="scale30g" で高品質バランス (V8_QUALITY_WEIGHTS) を使う。
     """
     selected = parse_sources(sources)
-    plan = build_plan(profile, selected, scale=scale, weights_override=parse_weights(weights))
+    plan = build_plan(profile, selected, scale=scale, weights_override=parse_weights(weights),
+                      weights_profile=weights_profile)
     max_docs_all, max_docs_per = parse_max_docs(max_docs)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -805,6 +827,7 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "profile": profile,
         "profile_target_mib": PROFILES[profile]["target_mib"],
+        "weights_profile": weights_profile or ("v8" if profile == "scale30g" else "default"),
         "scale": scale,
         "min_chars": min_chars,
         "max_docs": max_docs,
@@ -839,7 +862,9 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="多ソース学習データ取得（HF datasets streaming, 非 gated 13 ソース）")
     p.add_argument("--profile", default="starter", choices=list(PROFILES.keys()),
-                   help="starter (~150MB) | standard (~750MB) | large (~2200MB)")
+                   help="starter (~150MB) | standard (~750MB) | large (~2200MB) | scale30g (30GB, rolling shards)")
+    p.add_argument("--weights-profile", default=None, choices=["default", "v8"],
+                   help="v8: 高品質バランス (v8) を選択。未指定でも scale30g なら v8")
     p.add_argument("--out-dir", default=os.path.join("data", "corpus"),
                    help="出力先ディレクトリ (既定: data/corpus)")
     p.add_argument("--sources", default=None,
@@ -871,6 +896,7 @@ def main(argv=None) -> int:
         dry_run=args.dry_run, retries=args.retries, verbose=not args.quiet,
         dedup=args.dedup, near_dup=args.near_dup,
         v7_clean=args.v7_clean, v7_max_chars=args.v7_max_chars,
+        weights_profile=args.weights_profile,
     )
     return 0
 

@@ -71,18 +71,22 @@ cd "$SCRIPT_DIR/.."
 SET_KEYS=" "
 mark_set() { SET_KEYS="$SET_KEYS$1 "; }
 is_set() { [[ "$SET_KEYS" == *" $1 "* ]]; }
-for _k in PROFILE PRESET STEPS TIME_LIMIT FINAL_SAVE_DTYPE VOCAB_SIZE MICRO_BATCH GRAD_ACCUM SEQ_LEN SAVE_EVERY; do
+for _k in PROFILE PRESET MODEL_SIZE STEPS TIME_LIMIT FINAL_SAVE_DTYPE VOCAB_SIZE MICRO_BATCH GRAD_ACCUM SEQ_LEN SAVE_EVERY; do
   [[ -n "${!_k+x}" ]] && mark_set "$_k"
 done
 for _k in LR LR_SCHEDULE WSD_DECAY_FRAC WARMUP_FRAC EMA_DECAY EMA_EVERY EMA_START_FRAC MTP_WEIGHT_END PROGRESSIVE_SEQLEN SELECTIVE_LOSS_ALPHA DIFFICULTY_SAMPLING SFT_FRAC SFT_RATIO SFT_MAX_PER_SOURCE SFT_SOURCES CORPUS_WEIGHTS COMPILE; do
   [[ -n "${!_k+x}" ]] && mark_set "$_k"
 done
-for _k in DYNAMIC_BATCH ROUTER_BIAS_SCHEDULE MTP_STEPS EVAL_FILE SAVE_EVAL_WINDOWS INCLUDE_V7_DENSE; do
+for _k in DYNAMIC_BATCH DYNAMIC_BATCH_FIRST DYNAMIC_BATCH_SWITCH_FRAC ROUTER_BIAS_SCHEDULE MTP_STEPS EVAL_FILE SAVE_EVAL_WINDOWS INCLUDE_V7_DENSE; do
+  [[ -n "${!_k+x}" ]] && mark_set "$_k"
+done
+for _k in TWENTY_MIN GRAD_CHECKPOINT OPTIMIZER_BITS SFT_FINAL_FRAC SFT_DENSE_RATIO SFT_DENSE_DATA V8_DENSE_WEIGHT INCLUDE_V8_DENSE; do
   [[ -n "${!_k+x}" ]] && mark_set "$_k"
 done
 
 PROFILE="${PROFILE:-starter}"
 PRESET="${PRESET:-0.1b}"
+MODEL_SIZE="${MODEL_SIZE:-}"
 STEPS="${STEPS:-6000}"
 TIME_LIMIT="${TIME_LIMIT:-2400}"
 FINAL_SAVE_DTYPE="${FINAL_SAVE_DTYPE:-float16}"
@@ -162,7 +166,7 @@ NPROC="${NPROC:-auto}"
 # ---- v7 ----
 DYNAMIC_BATCH="${DYNAMIC_BATCH:-0}"
 DYNAMIC_BATCH_FIRST="${DYNAMIC_BATCH_FIRST:-16}"
-DYNAMIC_BATCH_SWITCH_FRAC="${DYNAMIC_BATCH_SWITCH_FRAC:-0.55}"
+DYNAMIC_BATCH_SWITCH_FRAC="${DYNAMIC_BATCH_SWITCH_FRAC:-0.25}"
 ROUTER_BIAS_SCHEDULE="${ROUTER_BIAS_SCHEDULE:-off}"
 ROUTER_BIAS_START_MULT="${ROUTER_BIAS_START_MULT:-2.5}"
 ROUTER_BIAS_END_MULT="${ROUTER_BIAS_END_MULT:-0.35}"
@@ -173,6 +177,15 @@ CACHE_LINK=0
 EVAL_FILE="${EVAL_FILE:-}"
 SAVE_EVAL_WINDOWS="${SAVE_EVAL_WINDOWS:-}"
 INCLUDE_V7_DENSE="${INCLUDE_V7_DENSE:-1}"
+# ---- v8 (0.25b / 0.5b / 2 段仕上げ SFT / 省メモリ最適化) ----
+TWENTY_MIN="${TWENTY_MIN:-0}"
+GRAD_CHECKPOINT="${GRAD_CHECKPOINT:-0}"
+OPTIMIZER_BITS="${OPTIMIZER_BITS:-32}"
+SFT_FINAL_FRAC="${SFT_FINAL_FRAC:-0}"
+SFT_DENSE_RATIO="${SFT_DENSE_RATIO:-0.8}"
+SFT_DENSE_DATA="${SFT_DENSE_DATA:-}"
+V8_DENSE_WEIGHT="${V8_DENSE_WEIGHT:-1.0}"
+INCLUDE_V8_DENSE="${INCLUDE_V8_DENSE:-1}"
 DRY_RUN=0
 
 CORPUS_DIR="data/corpus"
@@ -307,6 +320,22 @@ v7 オプション (--ten-min で dynamic-batch と router-bias linear が既定
   --save-eval-windows <path>  評価用トークン窓を固定保存し、この実行からその窓で評価
   --no-v7-dense           prepare_sft の v7 超高密度合成 SFT 統合を無効化
 
+v8 オプション (0.25b / 0.5b を MODEL_SIZE で指定すると推奨既定を自動設定):
+  --model-size <p>        モデル規模を指定 (--preset の別名。例: 0.25b / 0.5b)
+                          MODEL_SIZE=0.25b の環境変数でも可
+  --twenty-min            20 分プリセット (TIME_LIMIT=1200, STEPS=0, 10分と同じ高密度設定)
+  --grad-checkpoint       ブロック単位 gradient checkpointing (use_reentrant=False) 0.25b/0.5b 推奨
+  --optimizer-bits <n>    AdamW 状態のビット数 32(既定) | 16(BF16) | 8(ブロック int8)。0.25b/0.5b 推奨 8
+  --sft-final-frac <f>    2 段仕上げ SFT の最終フェーズ割合 (例 0.08)
+  --sft-dense-ratio <r>   最終 SFT フェーズで高密度コア (priority) を使うバッチ割合 (既定 0.8)
+  --sft-dense-data <p>    高密度コア専用 SFT データ (省略時は sft.jsonl から自動抽出)
+  --v8-dense-weight <w>   v8 高密度 SFT の priority 例のオーバーサンプリング倍率 (既定 1.0)
+  --no-v8-dense           prepare_sft の v8 超高密度合成 SFT 統合を無効化
+  ※ 0.25b 推奨: micro_batch=16, seq_len=512, grad-checkpoint, optimizer-bits 8, LR 8e-4,
+     dynamic-batch 8→16 (switch=0.25), router-bias linear, SFT_FINAL_FRAC=0.08, OOM 降格 8→4→2
+  ※ 0.5b 推奨: micro_batch=8, seq_len=512, grad-checkpoint, optimizer-bits 8, LR 6e-4,
+     dynamic-batch 4→8 (switch=0.25), router-bias linear, SFT_FINAL_FRAC=0.08, OOM 降格 8→4→2
+
 例:
   ./scripts/kaggle_train_t4x2.sh
   ./scripts/kaggle_train_t4x2.sh --ten-min
@@ -337,6 +366,8 @@ while [[ $# -gt 0 ]]; do
     --profile=*)        PROFILE="${1#*=}" ; mark_set PROFILE ;;
     --preset)           need_value "$1" "$#"; PRESET="$2"; shift ; mark_set PRESET ;;
     --preset=*)         PRESET="${1#*=}" ; mark_set PRESET ;;
+    --model-size)       need_value "$1" "$#"; MODEL_SIZE="$2"; PRESET="$2"; shift ; mark_set MODEL_SIZE ; mark_set PRESET ;;
+    --model-size=*)     MODEL_SIZE="${1#*=}"; PRESET="$MODEL_SIZE" ; mark_set MODEL_SIZE ; mark_set PRESET ;;
     --steps)            need_value "$1" "$#"; STEPS="$2"; shift ; mark_set STEPS ;;
     --steps=*)          STEPS="${1#*=}" ; mark_set STEPS ;;
     --time-limit)       need_value "$1" "$#"; TIME_LIMIT="$2"; shift ; mark_set TIME_LIMIT ;;
@@ -436,10 +467,10 @@ while [[ $# -gt 0 ]]; do
     --export-cache-dir=*) EXPORT_CACHE_DIR="${1#*=}"; SAVE_CACHE_DIR="$EXPORT_CACHE_DIR" ;;
     --dynamic-batch)    DYNAMIC_BATCH=1 ; mark_set DYNAMIC_BATCH ;;
     --no-dynamic-batch) DYNAMIC_BATCH=0 ; mark_set DYNAMIC_BATCH ;;
-    --dynamic-batch-first) need_value "$1" "$#"; DYNAMIC_BATCH_FIRST="$2"; shift ;;
-    --dynamic-batch-first=*) DYNAMIC_BATCH_FIRST="${1#*=}" ;;
-    --dynamic-batch-switch-frac) need_value "$1" "$#"; DYNAMIC_BATCH_SWITCH_FRAC="$2"; shift ;;
-    --dynamic-batch-switch-frac=*) DYNAMIC_BATCH_SWITCH_FRAC="${1#*=}" ;;
+    --dynamic-batch-first) need_value "$1" "$#"; DYNAMIC_BATCH_FIRST="$2"; mark_set DYNAMIC_BATCH_FIRST; shift ;;
+    --dynamic-batch-first=*) DYNAMIC_BATCH_FIRST="${1#*=}"; mark_set DYNAMIC_BATCH_FIRST ;;
+    --dynamic-batch-switch-frac) need_value "$1" "$#"; DYNAMIC_BATCH_SWITCH_FRAC="$2"; mark_set DYNAMIC_BATCH_SWITCH_FRAC; shift ;;
+    --dynamic-batch-switch-frac=*) DYNAMIC_BATCH_SWITCH_FRAC="${1#*=}"; mark_set DYNAMIC_BATCH_SWITCH_FRAC ;;
     --router-bias-schedule) need_value "$1" "$#"; ROUTER_BIAS_SCHEDULE="$2"; mark_set ROUTER_BIAS_SCHEDULE; shift ;;
     --router-bias-schedule=*) ROUTER_BIAS_SCHEDULE="${1#*=}"; mark_set ROUTER_BIAS_SCHEDULE ;;
     --mtp-steps)        need_value "$1" "$#"; MTP_STEPS="$2"; shift ;;
@@ -450,6 +481,21 @@ while [[ $# -gt 0 ]]; do
     --save-eval-windows=*) SAVE_EVAL_WINDOWS="${1#*=}" ;;
     --no-v7-dense)      INCLUDE_V7_DENSE=0 ;;
     --include-v7-dense) INCLUDE_V7_DENSE=1 ;;
+    --no-v8-dense)      INCLUDE_V8_DENSE=0 ; mark_set INCLUDE_V8_DENSE ;;
+    --include-v8-dense) INCLUDE_V8_DENSE=1 ; mark_set INCLUDE_V8_DENSE ;;
+    --v8-dense-weight)  need_value "$1" "$#"; V8_DENSE_WEIGHT="$2"; mark_set V8_DENSE_WEIGHT; shift ;;
+    --v8-dense-weight=*) V8_DENSE_WEIGHT="${1#*=}"; mark_set V8_DENSE_WEIGHT ;;
+    --grad-checkpoint)  GRAD_CHECKPOINT=1 ; mark_set GRAD_CHECKPOINT ;;
+    --no-grad-checkpoint) GRAD_CHECKPOINT=0 ; mark_set GRAD_CHECKPOINT ;;
+    --optimizer-bits)   need_value "$1" "$#"; OPTIMIZER_BITS="$2"; mark_set OPTIMIZER_BITS; shift ;;
+    --optimizer-bits=*) OPTIMIZER_BITS="${1#*=}"; mark_set OPTIMIZER_BITS ;;
+    --sft-final-frac)   need_value "$1" "$#"; SFT_FINAL_FRAC="$2"; mark_set SFT_FINAL_FRAC; shift ;;
+    --sft-final-frac=*) SFT_FINAL_FRAC="${1#*=}"; mark_set SFT_FINAL_FRAC ;;
+    --sft-dense-ratio)  need_value "$1" "$#"; SFT_DENSE_RATIO="$2"; mark_set SFT_DENSE_RATIO; shift ;;
+    --sft-dense-ratio=*) SFT_DENSE_RATIO="${1#*=}"; mark_set SFT_DENSE_RATIO ;;
+    --sft-dense-data)   need_value "$1" "$#"; SFT_DENSE_DATA="$2"; shift ;;
+    --sft-dense-data=*) SFT_DENSE_DATA="${1#*=}" ;;
+    --twenty-min)       TWENTY_MIN=1 ;;
     --dry-run)          DRY_RUN=1 ;;
     *) die "未知のオプション: $1" ;;
   esac
@@ -457,6 +503,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 # 値の検証
+# v8: MODEL_SIZE=0.25b などの環境変数を PRESET に反映 (--preset 明示が優先)
+if [[ -n "$MODEL_SIZE" ]] && ! is_set PRESET; then PRESET="$MODEL_SIZE"; fi
+case "$OPTIMIZER_BITS" in 32|16|8) ;; *) die "未知の --optimizer-bits: $OPTIMIZER_BITS (32|16|8)" ;; esac
 case "$PROFILE" in starter|standard|large) ;; *) die "未知の profile: $PROFILE (starter|standard|large)" ;; esac
 case "$FINAL_SAVE_DTYPE" in float16|bfloat16|float32) ;; *) die "未知の --final-save-dtype: $FINAL_SAVE_DTYPE (float16|bfloat16|float32)" ;; esac
 case "$OPTIMIZER" in adamw|muon) ;; *) die "未知の --optimizer: $OPTIMIZER (adamw|muon)" ;; esac
@@ -468,10 +517,13 @@ case "$REPETITION_AWARE" in auto|on|off) ;; *) die "未知の --repetition-aware
 case "$SAVE_STATE" in auto|on|off) ;; *) die "未知の --save-state: $SAVE_STATE (auto|on|off)" ;; esac
 
 # ===========================================================================
-# v6: 10分プリセット (明示指定されていない項目だけ上書き)
+# v6: 10分プリセット / v8: 20分プリセット (明示指定されていない項目だけ上書き)
 # ===========================================================================
+if [[ "$TWENTY_MIN" == "1" ]]; then TEN_MIN=1; fi
 if [[ "$TEN_MIN" == "1" ]]; then
-  is_set TIME_LIMIT || TIME_LIMIT=600
+  if ! is_set TIME_LIMIT; then
+    if [[ "$TWENTY_MIN" == "1" ]]; then TIME_LIMIT=1200; else TIME_LIMIT=600; fi
+  fi
   # v6.1: 予定ステップなし (elapsed/time_limit を唯一の進捗基準にする。誤解を招く /6000 分母をやめる)
   is_set STEPS || STEPS=0
   # v6.1: SEQ_LEN=256 固定 & PROGRESSIVE_SEQLEN=off — 前回実走で seq64 区間 (steps 0-605) が
@@ -499,7 +551,7 @@ if [[ "$TEN_MIN" == "1" ]]; then
   is_set SFT_RATIO || SFT_RATIO=0.7
   is_set SFT_MAX_PER_SOURCE || SFT_MAX_PER_SOURCE=4000
   is_set SFT_SOURCES || SFT_SOURCES="jp_curated_chat,jp_qa_reasoning,smol_smoltalk,dolly_ja,oasst_ja,code_ja,gsm8k_en"
-  is_set CORPUS_WEIGHTS || CORPUS_WEIGHTS="wiki_ja=36,fineweb_ja=28,oasst_ja=18,jp_qa_reasoning=12,jp_curated_chat=10,dolly_ja=8,wiki_en=8,fineweb_edu=10,code_ja=5,stack_python=3,code_en=2,oasst_en=6,dolly_en=4,alpaca_en=5,smol_smoltalk=6,gsm8k_en=2,tinystories=1"
+  is_set CORPUS_WEIGHTS || CORPUS_WEIGHTS="wiki_ja=30,fineweb_ja=12,fineweb_edu=12,wiki_en=10,tinystories=1,stack_python=4,code_ja=5,oasst_ja=14,dolly_ja=8,oasst_en=4,dolly_en=3,alpaca_en=4,code_en=2,jp_qa_reasoning=14,jp_curated_chat=14,smol_smoltalk=12,gsm8k_en=4"
   # 10分予算で optimizer step 数を稼ぐため、前半 16 → 後半 32 の動的バッチを既定 on。
   # aux-free router bias は序盤強め→終盤減衰 (短ランでも一部 Expert が遊ばないように)。
   is_set DYNAMIC_BATCH || DYNAMIC_BATCH=1
@@ -507,6 +559,46 @@ if [[ "$TEN_MIN" == "1" ]]; then
   is_set VOCAB_SIZE || VOCAB_SIZE=16384
   echo "[ten-min] TIME_LIMIT=$TIME_LIMIT STEPS=$STEPS SEQ_LEN=$SEQ_LEN LR=$LR warmup_frac=$WARMUP_FRAC ema_decay=$EMA_DECAY ema_every=$EMA_EVERY mtp_weight_end=$MTP_WEIGHT_END progressive=$PROGRESSIVE_SEQLEN selective=$SELECTIVE_LOSS_ALPHA difficulty=$DIFFICULTY_SAMPLING dynamic_batch=$DYNAMIC_BATCH router_bias=$ROUTER_BIAS_SCHEDULE"
 fi
+
+# ===========================================================================
+# v8: 0.25b / 0.5b 向けの T4×2 推奨既定 (未指定項目だけ上書き)
+# ===========================================================================
+case "$PRESET" in
+  0.25b)
+    is_set MICRO_BATCH || MICRO_BATCH=16
+    is_set SEQ_LEN || SEQ_LEN=512
+    is_set GRAD_CHECKPOINT || GRAD_CHECKPOINT=1
+    is_set OPTIMIZER_BITS || OPTIMIZER_BITS=8
+    is_set LR || LR=8e-4
+    is_set DYNAMIC_BATCH || DYNAMIC_BATCH=1
+    is_set DYNAMIC_BATCH_FIRST || DYNAMIC_BATCH_FIRST=8
+    is_set DYNAMIC_BATCH_SWITCH_FRAC || DYNAMIC_BATCH_SWITCH_FRAC=0.25
+    is_set ROUTER_BIAS_SCHEDULE || ROUTER_BIAS_SCHEDULE=linear
+    is_set SFT_FRAC || SFT_FRAC=0.22
+    is_set SFT_FINAL_FRAC || SFT_FINAL_FRAC=0.08
+    is_set SFT_DENSE_RATIO || SFT_DENSE_RATIO=0.8
+    is_set SAVE_EVERY || SAVE_EVERY=100
+    echo "[v8 0.25b] micro_batch=$MICRO_BATCH seq_len=$SEQ_LEN grad_checkpoint=$GRAD_CHECKPOINT optimizer_bits=$OPTIMIZER_BITS dynamic_batch=$DYNAMIC_BATCH(first=$DYNAMIC_BATCH_FIRST,switch=$DYNAMIC_BATCH_SWITCH_FRAC) lr=$LR sft_final_frac=$SFT_FINAL_FRAC dense_ratio=$SFT_DENSE_RATIO"
+    ;;
+  0.5b)
+    is_set MICRO_BATCH || MICRO_BATCH=8
+    is_set SEQ_LEN || SEQ_LEN=512
+    is_set GRAD_CHECKPOINT || GRAD_CHECKPOINT=1
+    is_set OPTIMIZER_BITS || OPTIMIZER_BITS=8
+    is_set LR || LR=6e-4
+    is_set DYNAMIC_BATCH || DYNAMIC_BATCH=1
+    is_set DYNAMIC_BATCH_FIRST || DYNAMIC_BATCH_FIRST=4
+    is_set DYNAMIC_BATCH_SWITCH_FRAC || DYNAMIC_BATCH_SWITCH_FRAC=0.25
+    is_set ROUTER_BIAS_SCHEDULE || ROUTER_BIAS_SCHEDULE=linear
+    is_set SFT_FRAC || SFT_FRAC=0.22
+    is_set SFT_FINAL_FRAC || SFT_FINAL_FRAC=0.08
+    is_set SFT_DENSE_RATIO || SFT_DENSE_RATIO=0.8
+    is_set SAVE_EVERY || SAVE_EVERY=100
+    echo "[v8 0.5b] micro_batch=$MICRO_BATCH seq_len=$SEQ_LEN grad_checkpoint=$GRAD_CHECKPOINT optimizer_bits=$OPTIMIZER_BITS dynamic_batch=$DYNAMIC_BATCH(first=$DYNAMIC_BATCH_FIRST,switch=$DYNAMIC_BATCH_SWITCH_FRAC) lr=$LR sft_final_frac=$SFT_FINAL_FRAC dense_ratio=$SFT_DENSE_RATIO"
+    ;;
+  *)
+    ;;
+esac
 
 # ===========================================================================
 # v6: 前処理キャッシュの自動検出 (CACHE_DIR)
@@ -582,6 +674,7 @@ echo "  v6               : ten_min=$TEN_MIN warmup_frac=${WARMUP_FRAC:-off} wsd_
 echo "  v6 sft/corpus    : sft_sources=${SFT_SOURCES:-all} practical=$INCLUDE_PRACTICAL corpus_weights=${CORPUS_WEIGHTS:-default}"
 echo "  v6 cache         : cache_dir=${CACHE_DIR:-auto-detect} save_cache=${SAVE_CACHE_DIR:-off}"
 echo "  v7               : dynamic_batch=$DYNAMIC_BATCH(first=$DYNAMIC_BATCH_FIRST,switch=$DYNAMIC_BATCH_SWITCH_FRAC) router_bias_schedule=$ROUTER_BIAS_SCHEDULE mtp_steps=${MTP_STEPS:-cfg} eval_file=${EVAL_FILE:-none} save_eval_windows=${SAVE_EVAL_WINDOWS:-off} v7_dense=$INCLUDE_V7_DENSE"
+echo "  v8               : grad_checkpoint=$GRAD_CHECKPOINT optimizer_bits=$OPTIMIZER_BITS sft_final_frac=$SFT_FINAL_FRAC sft_dense_ratio=$SFT_DENSE_RATIO v8_dense=$INCLUDE_V8_DENSE(weight=$V8_DENSE_WEIGHT) twenty_min=$TWENTY_MIN"
 echo "  save-every       : $SAVE_EVERY"
 echo "  out              : $OUT_DIR"
 echo "  dry-run          : $DRY_RUN"
@@ -697,6 +790,8 @@ if [[ "$SFT_ENABLE" == "1" ]]; then
     if [[ -n "$SFT_SOURCES" ]]; then SFT_EXTRA+=(--sources "$SFT_SOURCES"); fi
     if [[ "$INCLUDE_PRACTICAL" == "1" ]]; then SFT_EXTRA+=(--include-practical); else SFT_EXTRA+=(--no-practical); fi
     if [[ "$INCLUDE_V7_DENSE" == "1" ]]; then SFT_EXTRA+=(--include-v7-dense); else SFT_EXTRA+=(--no-v7-dense); fi
+    if [[ "$INCLUDE_V8_DENSE" == "1" ]]; then SFT_EXTRA+=(--include-v8-dense); else SFT_EXTRA+=(--no-v8-dense); fi
+    if [[ "$V8_DENSE_WEIGHT" != "1.0" && "$V8_DENSE_WEIGHT" != "1" ]]; then SFT_EXTRA+=(--v8-dense-weight "$V8_DENSE_WEIGHT"); fi
     run "$PY" scripts/prepare_sft.py "${SFT_EXTRA[@]}"
   fi
 else
@@ -846,6 +941,13 @@ fi
 if [[ -n "$MTP_STEPS" ]]; then EXTRA_ARGS+=(--mtp-steps "$MTP_STEPS"); fi
 if [[ -n "$EVAL_FILE" ]]; then EXTRA_ARGS+=(--eval-file "$EVAL_FILE"); fi
 if [[ -n "$SAVE_EVAL_WINDOWS" && -z "$EVAL_FILE" ]]; then EXTRA_ARGS+=(--save-eval-windows "$SAVE_EVAL_WINDOWS"); fi
+# ---- v8 ----
+if [[ "$GRAD_CHECKPOINT" == "1" ]]; then EXTRA_ARGS+=(--grad-checkpoint); fi
+if [[ "$OPTIMIZER_BITS" != "32" ]]; then EXTRA_ARGS+=(--optimizer-bits "$OPTIMIZER_BITS"); fi
+if [[ "$SFT_ENABLE" == "1" && "$SFT_FINAL_FRAC" != "0" && "$SFT_FINAL_FRAC" != "0.0" ]]; then
+  EXTRA_ARGS+=(--sft-final-frac "$SFT_FINAL_FRAC" --sft-dense-ratio "$SFT_DENSE_RATIO")
+  if [[ -n "$SFT_DENSE_DATA" ]]; then EXTRA_ARGS+=(--sft-dense-data "$SFT_DENSE_DATA"); fi
+fi
 
 BASE_TRAIN_ARGS=(
   "${TORCHRUN_CMD[@]}" --standalone --nproc_per_node="$NPROC" scripts/train.py
@@ -870,13 +972,23 @@ else
   echo "[情報] 最初から学習します（既存の重みなし）"
 fi
 
-# OOM 自動フォールバック: MICRO_BATCH -> 24 -> 16 (OOM_FALLBACK=1 のとき)
+# OOM 自動フォールバック: MICRO_BATCH -> 24 -> 16 (大きい場合) / 16以下は 8 -> 4 -> 2 へ半減 (v8)
 MB_CANDIDATES=("$MICRO_BATCH")
-if [[ "$OOM_FALLBACK" == "1" && "$MICRO_BATCH" -gt 24 ]]; then
-  MB_CANDIDATES+=("24")
-fi
-if [[ "$OOM_FALLBACK" == "1" && "$MICRO_BATCH" -gt 16 ]]; then
-  MB_CANDIDATES+=("16")
+if [[ "$OOM_FALLBACK" == "1" ]]; then
+  if [[ "$MICRO_BATCH" -gt 24 ]]; then
+    MB_CANDIDATES+=("24" "16")
+  elif [[ "$MICRO_BATCH" -gt 16 ]]; then
+    MB_CANDIDATES+=("16")
+  fi
+  if [[ "$MICRO_BATCH" -le 16 && "$MICRO_BATCH" -gt 2 ]]; then
+    _cur="$MICRO_BATCH"
+    while [[ "$_cur" -gt 2 ]]; do
+      _nxt=$(( _cur / 2 ))
+      [[ "$_nxt" -lt 2 ]] && _nxt=2
+      MB_CANDIDATES+=("$_nxt")
+      _cur="$_nxt"
+    done
+  fi
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then

@@ -1,7 +1,8 @@
 """孤雲LLM (Kouun LLM) の単一 config と全規模プリセット。
 
 既定は ``0.05b``（動作確認用）。
-``KouunConfig.from_preset("0.1b")`` などで 0.05b / 0.1b / 0.5b / 1.5b / 3b / 6b / 7b を切替できる。
+``KouunConfig.from_preset("0.1b")`` などで 0.05b / 0.1b / 0.25b / 0.5b / 1.5b / 3b / 6b / 7b を切替できる。
+| v8 では ``0.25b``（総 254M / active 121M / vocab 16,384 tied）を T4×2 の主役に追加。
 """
 from __future__ import annotations
 
@@ -362,11 +363,19 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         n_routed_experts=12, top_k=2, expert_ff=192, n_expert_groups=4, top_k_groups=2,
         max_seq_len=4096,
     ),
-    # 0.5B（設計書）: 24 層 / 1024 / 16-4 / 12 experts top2 / ff384
+    # v8 主役 0.25B: 20 層 [SSM 15 → Attn 5] / 768 / 12-3 / 12 experts top2 / ff288 / vocab 16,384
+    #   総 ~254M / active ~121M（T4 15.36 GiB × 2 枚で余裕をもって収まり 10〜20 分ランの主役）
+    "0.25b": dict(
+        n_layers=20, d_model=768, n_q_heads=12, n_kv_heads=3, head_dim=64,
+        n_routed_experts=12, top_k=2, expert_ff=288, n_expert_groups=4, top_k_groups=2,
+        max_seq_len=4096, vocab_size=16384,
+    ),
+    # 0.5B（v8 調整）: 20 層 / 1024 / 16-4 / 12 experts top2 / ff448 / vocab 16,384（tied）
+    #   総 ~496M / active ~221M。24 層 ff384 から VRAM を抑えつつ 0.5B 級の容量を維持
     "0.5b": dict(
-        n_layers=24, d_model=1024, n_q_heads=16, n_kv_heads=4, head_dim=64,
-        n_routed_experts=12, top_k=2, expert_ff=384, n_expert_groups=4, top_k_groups=2,
-        max_seq_len=8192,
+        n_layers=20, d_model=1024, n_q_heads=16, n_kv_heads=4, head_dim=64,
+        n_routed_experts=12, top_k=2, expert_ff=448, n_expert_groups=4, top_k_groups=2,
+        max_seq_len=8192, vocab_size=16384,
     ),
     # 1.5B: 28 層 / 1536 / 24-6 / 24 experts top4 / ff384
     "1.5b": dict(

@@ -4,6 +4,9 @@ GPU メーカー固有 API (CUDA / Metal / cuBLAS) に一切頼らない、**純
 4 層周期 `[Mamba-2 SSD ×3 → GQA Attention ×1]` + 全層 DeepSeekMoE + weight-tied `lm_head` を
 `mmap` した 1 個の `.goun` ファイルから直接推論します。
 
+> v8 メモ: `0.25b` (20 層 d=768 Q12/KV3 vocab 16,384) と調整後の `0.5b` (20 層 d=1024 ff448 vocab 16,384) は
+> すべて config.json の一般パラメータで表現できるため、kouun-rs 側の変更は無くそのまま互換です。
+
 - 依存クレートは **`memmap2` と `serde_json` の 2 つだけ** (どちらも tiny)。BLAS / ndarray / tokio 等は無し。
 - トークナイザ (Byte-level BPE) も依存クレートなしの自前実装 (`tokenizer.json` を `.goun` に埋め込み)。
 - x86_64 では実行時 CPU 機能検出で AVX2/FMA/F16C カーネルへ自動ディスパッチ (非対応 CPU はポータブルなスカラーループにフォールバック)。

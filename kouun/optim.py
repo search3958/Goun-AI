@@ -188,3 +188,154 @@ class MuonAdamW(torch.optim.Optimizer):
 
 class HybridMuonAdamW(MuonAdamW):
     """互換用エイリアス。"""
+
+
+# ---------------------------------------------------------------------------
+# v8: 省メモリ AdamW（optimizer states を FP16/BF16 または 8-bit ブロック量子化で保持）
+# ---------------------------------------------------------------------------
+def quantize_state_int8(t: torch.Tensor, block_size: int = 256):
+    """テンソルをブロック単位の対称 int8 量子化で (q int8, scales float32) にする。"""
+    flat = t.detach().reshape(-1).float()
+    n = flat.numel()
+    bs = max(1, int(block_size))
+    nblocks = (n + bs - 1) // bs
+    pad = nblocks * bs - n
+    if pad:
+        flat = torch.cat([flat, flat.new_zeros(pad)])
+    blocks = flat.view(nblocks, bs)
+    absmax = blocks.abs().amax(dim=1).clamp(min=1e-12)
+    scales = (absmax / 127.0).to(torch.float32)
+    q = torch.round(blocks / scales.unsqueeze(1)).clamp(-127.0, 127.0).to(torch.int8)
+    q = q.reshape(-1)[:n].reshape(t.shape)
+    return q.contiguous(), scales.to(t.device).contiguous()
+
+
+def dequantize_state_int8(q: torch.Tensor, scales: torch.Tensor, block_size: int = 256,
+                          dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """quantize_state_int8 の逆変換 (元の形状に戻す)。"""
+    shape = q.shape
+    flat = q.reshape(-1)
+    n = flat.numel()
+    bs = max(1, int(block_size))
+    nblocks = (n + bs - 1) // bs
+    pad = nblocks * bs - n
+    if pad:
+        flat = torch.cat([flat, flat.new_zeros(pad, dtype=flat.dtype)])
+    blocks = flat.view(nblocks, bs).float()
+    out = blocks * scales.to(device=flat.device, dtype=torch.float32).unsqueeze(1)
+    out = out.reshape(-1)[:n].reshape(shape)
+    return out.to(dtype)
+
+
+class LowMemoryAdamW(torch.optim.Optimizer):
+    """v8: optimizer states (exp_avg / exp_avg_sq) を軽量に保持する AdamW。
+
+    - bits=16: exp_avg / exp_avg_sq を bfloat16 で保存（範囲が広く underflow しにくい）
+    - bits=8 : ブロック (既定 256 要素) ごとの対称 int8 量子化 + FP32 scale で保存
+      （bitsandbytes 互換の発想の自前実装。追加依存なし・CPU/CUDA 共通）
+    更新計算は FP32 で行い、更新後に軽量形式へ書き戻す。
+    FP32 の標準 AdamW (8 bytes/param) に対し 16bit=4 bytes/param, 8bit≈2.05 bytes/param。
+
+    0.25B (254M params) の例: 状態 2.03GB → 8bit で約 0.52GB (1.5GB 節約)。
+    """
+
+    def __init__(self, params, lr: float = 1e-3, betas=(0.9, 0.999), eps: float = 1e-8,
+                 weight_decay: float = 0.0, bits: int = 8, block_size: int = 256):
+        if int(bits) not in (8, 16):
+            raise ValueError(f"LowMemoryAdamW bits must be 8 or 16 (got {bits!r})")
+        self.bits = int(bits)
+        self.block_size = int(block_size)
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        super().__init__(params, defaults)
+
+    def _init_state(self, p: torch.Tensor) -> dict:
+        st = self.state[p]
+        if len(st) == 0:
+            st["step"] = 0
+            z = torch.zeros_like(p, dtype=torch.float32)
+            if self.bits == 8:
+                q, scales = quantize_state_int8(z, self.block_size)
+                st["exp_avg"] = q
+                st["exp_avg_scale"] = scales
+                st["exp_avg_sq"] = q.clone()
+                st["exp_avg_sq_scale"] = scales.clone()
+            else:
+                st["exp_avg"] = z.to(torch.bfloat16)
+                st["exp_avg_sq"] = z.to(torch.bfloat16)
+        return st
+
+    def _load_exp(self, st: dict, key: str, scale_key: str) -> torch.Tensor:
+        t = st[key]
+        if self.bits == 8:
+            out = dequantize_state_int8(t, st[scale_key], self.block_size, dtype=torch.float32)
+            # exp_avg_sq は sqrt (RMS) で量子化保存しているので二乗して戻す
+            # (v を直接 int8 にすると小さい値が 0 に丸められ sqrt(v) の逆数で発散しやすい)
+            if key == "exp_avg_sq":
+                out = out.clamp(min=0.0) ** 2
+            return out
+        return t.to(torch.float32)
+
+    def _store_exp(self, st: dict, key: str, scale_key: str, t: torch.Tensor) -> None:
+        if self.bits == 8:
+            src = t.clamp(min=0.0).sqrt() if key == "exp_avg_sq" else t
+            q, scales = quantize_state_int8(src, self.block_size)
+            st[key] = q
+            st[scale_key] = scales
+        else:
+            st[key] = t.to(torch.bfloat16)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            beta1, beta2 = group["betas"]
+            eps = float(group["eps"])
+            wd = float(group.get("weight_decay", 0.0))
+            for p in group["params"]:
+                g = p.grad
+                if g is None:
+                    continue
+                if g.is_sparse:
+                    g = g.to_dense()
+                st = self._init_state(p)
+                st["step"] += 1
+                step = int(st["step"])
+                bc1 = 1.0 - beta1 ** step
+                bc2 = 1.0 - beta2 ** step
+                g32 = g.float()
+                m = self._load_exp(st, "exp_avg", "exp_avg_scale")
+                v = self._load_exp(st, "exp_avg_sq", "exp_avg_sq_scale")
+                m.mul_(beta1).add_(g32, alpha=1.0 - beta1)
+                v.mul_(beta2).addcmul_(g32, g32, value=1.0 - beta2)
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
+                denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
+                p.addcdiv_(m, denom, value=-lr / bc1)
+                self._store_exp(st, "exp_avg", "exp_avg_scale", m)
+                self._store_exp(st, "exp_avg_sq", "exp_avg_sq_scale", v)
+        return loss
+
+    def state_bytes(self) -> dict:
+        """現在の optimizer state のメモリ量 (bytes) と tensor 数を返す。"""
+        total = 0
+        n_tensors = 0
+        for st in self.state.values():
+            for k, v in st.items():
+                if torch.is_tensor(v):
+                    total += v.numel() * v.element_size()
+                    n_tensors += 1
+        return {"bytes": int(total), "tensors": n_tensors, "bits": self.bits}
+
+    @staticmethod
+    def bytes_per_param(bits: int, block_size: int = 256) -> float:
+        """1 パラメータあたりの optimizer state バイト数 (exp_avg + exp_avg_sq)。"""
+        if int(bits) == 32:
+            return 8.0
+        if int(bits) == 16:
+            return 4.0
+        # int8 ×2 + 各ブロックの fp32 scale ×2 (block_size 要素ごと)
+        return 2.0 + 2.0 * 4.0 / max(1, int(block_size))

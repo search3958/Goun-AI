@@ -4,7 +4,7 @@ Mamba-2 (SSD) + GQA Attention (RoPE / QK-Norm / attention sink) + DeepSeekMoE + 
 ハイブリッド言語モデル「孤雲LLM」の学習・推論リポジトリです。
 **Mac (Apple Silicon の MPS / Intel の CPU)** と **Kaggle の GPU T4×2 (DDP で 2 枚同時使用)** の両方に対応しています。
 
-- モデル規模プリセット: `0.1b`（v5 既定: 12 層, vocab 16,384 で総 ~74M / active ~39M） / `0.05b` / `0.5b` / `1.5b` / `3b` / `6b` / `7b`
+- モデル規模プリセット: `0.1b`（v5 既定: 12 層, vocab 16,384 で総 ~74M / active ~39M） / `0.05b` / `0.25b`（v8 主役: 20 層, d=768, vocab 16,384 で総 ~254M / active ~121M） / `0.5b`（v8 調整: 20 層, d=1024, ff=448, vocab 16,384 で総 ~496M / active ~221M） / `1.5b` / `3b` / `6b` / `7b`
 - 学習データ: ローカルファイル (`.txt` / `.jsonl` / `.csv` / `.parquet` ...) と Hugging Face `datasets` のストリーミングに両対応
 - 精度: T4 では FP16 autocast + GradScaler、BF16 対応 GPU は BF16、Mac は FP32（router / norm / sink / SSM 統計は常に FP32）
 - 高速化: GPU 常駐トークンサンプラー / fused AdamW / MoE `capacity` 固定 shape dispatch (`--moe-mode capacity`) / `--compile` / `--mix` 比率上限
@@ -578,17 +578,19 @@ Goun-AI/
 
 ## 5. モデル規模プリセット
 
-全規模共通: `vocab=65,536`（weight tying）/ 層周期 `[SSM×3 → Attention×1]` / shared expert 1 / expert groups 4・top_k_groups 2 / MTP 1 段 / GQA + RoPE + QK-Norm + attention sink 1 token。
+全規模共通: 層周期 `[SSM×3 → Attention×1]` / shared expert 1 / expert groups 4・top_k_groups 2 / MTP 1 段 / GQA + RoPE + QK-Norm + attention sink 1 token / weight tying。
+語彙は `0.05b`・`0.1b` が 65,536、v8 の `0.25b`・`0.5b` は 16,384（tied、`--vocab-size auto` でトークナイザ実測に合わせる）。
 
-| preset | 層数 | d_model | Q/KV heads | routed experts | top_k | expert_ff | max_seq_len | 総パラメータ | active |
-|---|---|---|---|---|---|---|---|---|---|
-| `0.05b` (既定) | 4 | 512 | 8/2 | 12 | 2 | 128 | 4,096 | 51.4M | 43.5M |
-| `0.1b` | 12 | 512 | 8/2 | 12 | 2 | 192 | 4,096 | 99.2M | 63.8M |
-| `0.5b` | 24 | 1024 | 16/4 | 12 | 2 | 384 | 8,192 | 578.3M | 295.2M |
-| `1.5b` | 28 | 1536 | 24/6 | 24 | 4 | 384 | 32,768 | 1,708.7M | 717.8M |
-| `3b` | 32 | 2048 | 32/8 | 24 | 4 | 512 | 32,768 | 3,391.3M | 1,378.1M |
-| `6b` | 36 | 2560 | 40/10 | 48 | 6 | 384 | 131,072 | 6,658.0M | 2,198.9M |
-| `7b` | 40 | 2560 | 40/10 | 64 | 6 | 320 | 131,072 | 7,981.3M | 2,279.6M |
+| preset | 層数 | d_model | Q/KV heads | routed experts | top_k | expert_ff | max_seq_len | vocab | 総パラメータ | active |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `0.05b` (既定) | 4 | 512 | 8/2 | 12 | 2 | 128 | 4,096 | 65,536 | 51.4M | 43.5M |
+| `0.1b` | 12 | 512 | 8/2 | 12 | 2 | 192 | 4,096 | 65,536 | 99.2M | 63.8M |
+| **`0.25b` (v8 主役)** | 20 | 768 | 12/3 | 12 | 2 | 288 | 4,096 | 16,384 | 253.8M | 121.1M |
+| `0.5b` (v8 調整) | 20 | 1024 | 16/4 | 12 | 2 | 448 | 8,192 | 16,384 | 495.9M | 220.6M |
+| `1.5b` | 28 | 1536 | 24/6 | 24 | 4 | 384 | 32,768 | 65,536 | 1,708.7M | 717.8M |
+| `3b` | 32 | 2048 | 32/8 | 24 | 4 | 512 | 32,768 | 65,536 | 3,391.3M | 1,378.1M |
+| `6b` | 36 | 2560 | 40/10 | 48 | 6 | 384 | 131,072 | 65,536 | 6,658.0M | 2,198.9M |
+| `7b` | 40 | 2560 | 40/10 | 64 | 6 | 320 | 131,072 | 65,536 | 7,981.3M | 2,279.6M |
 
 - 学習時は capacity factor 1.25 で expert 容量を制限（超過分はドロップ）、推論時はトークンドロップなし
 - 推論生成ではトークナイザ語彙外の ID と `<|bos|>` / `<|pad|>` / `<|unk|>` を `-inf` マスク、`<|eos|>` で停止
@@ -1088,3 +1090,135 @@ python scripts/bench_v7.py --out eval/bench_v7_cpu.json
 
 `tests/test_v7_features.py`（30 テスト）: 高密度データ・掃除・固定 eval 窓・動的バッチ・bias スケジュール・Prompt Lookup 一致・
 2 段 lm_head 精度/速度・Early Exit/MoD・Router Reuse・k=0/1/2・多段 MTP・kaggle スクリプトの v7 フラグ。
+
+---
+
+## 11. v8 アップデート（0.25B 主役・学習データ強化・grad-checkpoint・省メモリ optimizer・30GB ストリーミング）
+
+### 11-1. 0.25b プリセット（v8 の主役）と 0.5b の調整
+
+| preset | 層数 | d_model | Q/KV | experts | ff | vocab | 総パラメータ | active |
+|---|---|---|---|---|---|---|---|---|
+| **`0.25b`（新規・主役）** | 20 (SSM 15 / Attn 5) | 768 | 12/3 | 12+1 top2 | 288 | 16,384 (tied) | 253.8M | 121.1M |
+| `0.5b`（v8 調整） | 20 (SSM 15 / Attn 5) | 1024 | 16/4 | 12+1 top2 | 448 | 16,384 (tied) | 495.9M | 220.6M |
+
+既存 `0.05b` / `0.1b` / `1.5b`〜`7b` はそのまま維持（後方互換）。
+
+### 11-2. 0.25B 向け T4×2 理論 VRAM 試算と推奨設定
+
+`python scripts/vram_estimate.py`（実測ではなく設計値。重み FP32・勾配 FP32・optimizer 状態・
+活性キャッシュ・workspace の合算。T4 15.36 GiB/枚、安全域 90% = 13.8 GiB 以下を推奨）:
+
+| preset | mb | seq | grad-checkpoint | optimizer-bits | 重み | 勾配 | optim | 活性 | 合計 | T4 収容 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0.25b | 8 | 256 | off | 8 | 0.95 | 0.95 | 0.48 | 5.62 | **8.41 GiB** | YES |
+| 0.25b | 16 | 256 | off | 8 | 0.95 | 0.95 | 0.48 | 11.25 | 14.03 GiB | hard (余裕なし) |
+| 0.25b | 16 | 512 | **on** | **8** | 0.95 | 0.95 | 0.48 | 1.59 | **4.38 GiB** | YES（推奨） |
+| 0.25b | 24 | 256 | on | 8 | 0.95 | 0.95 | 0.48 | 1.20 | 3.98 GiB | YES |
+| 0.5b | 8 | 512 | **on** | **8** | 1.85 | 1.85 | 0.94 | 1.06 | **6.11 GiB** | YES（推奨） |
+| 0.5b | 4 | 256 | off | 8 | 1.85 | 1.85 | 0.94 | 3.75 | 8.79 GiB | YES |
+
+- **0.25b 推奨**: `micro_batch=16`, `seq_len=512`, `--grad-checkpoint`（ブロック単位、
+  `torch.utils.checkpoint(..., use_reentrant=False)`）, `--optimizer-bits 8`, `LR=8e-4`,
+  `--dynamic-batch`（前半 8 → 後半 16、切替 `0.25`）, `--router-bias-schedule linear`。
+  勾配チェックポイントなしなら `mb=8, seq=256` が安全上限（`mb=16, seq=256` は 14.0 GiB で余裕なし）。
+- **0.5b 推奨**: `micro_batch=8`, `seq_len=512`, `--grad-checkpoint`, `--optimizer-bits 8`, `LR=6e-4`,
+  動的バッチ 前半 4 → 後半 8（切替 `0.25`）, OOM 時 8→4→2。参考までに `0.5b` の理論 VRAM は上表の 1 行。
+- **省メモリ optimizer** (`--optimizer-bits 8|16`、`kouun/optim.py LowMemoryAdamW`): AdamW の
+  optimizer states を 16=BF16 (4 B/param) / 8=ブロック int8 量子化 + FP32 scale (≈2.05 B/param) で保持。
+  0.25B では状態 2.03GB → 約 0.52GB（1.5GB 節約）。int8 は exp_avg_sq を sqrt (RMS) 保存にして
+  小さい値の量子化誤差による発散を防ぐ。
+- `torch.compile` / fused AdamW / packed MoE は 0.25B の大きい行列演算で効きやすい（DDP 時は
+  compile スキップ）。`kaggle_train_t4x2.sh` は DDP 前提で fused AdamW 自動・sparse 既定・`--optimizer-bits 8` 推奨。
+
+### 11-3. 学習データ v8（`scripts/build_v8_dense_sft.py`）
+
+`prepare_sft.py --include-v8-dense`（既定 on）で自動統合。`--v8-dense-weight` で priority 例を
+オーバーサンプリング（2.0 で priority が 2 倍）。合計 6,536 件（unique）:
+
+| category | 件数 | 内容 |
+|---|---|---|
+| knowledge_qa | 1,622 | 国・首都（逆引き/地域含む）・都道府県/地方・化学式・元素・物理/生物/地学・日本史/世界史・IT 用語 |
+| math_step | 3,032 | **短い式 `1+2=` `3*4=`** 1,252 件 + **文章 `15 + 27 はいくつですか？`** 789 件 + 括弧/分数/小数/割合/一次方程式/数列/文章題 |
+| logic_puzzle | 492 | 曜日計算・大小比較・条件推論・正誤判定 |
+| dialogue | 250 | 1〜2 文の雑談・相槌・聞き返し・自己認識 |
+| abstention | 786 | 存在しない概念（`猫の品種ギンガムキャット` 等）・未来予測（`2027年ノーベル賞` 等）・個人/リアルタイム情報 |
+| explain_vs_code | 178 | **説明 105（コードを含まない簡潔な日本語）** + **コード 71（```...``` で返す）** の対比ペア（Python/HTML/CSS/JavaScript/SQL/JSON/API/Git 等） |
+| format/translation | 176 | 要約・言い換え・日英対訳の追加 |
+
+priority=True の 5,588 件は 2 段仕上げ SFT の最終フェーズ (`--sft-final-frac` / `--sft-dense-ratio`)
+で優先的に繰り返され、10〜20 分ランでも `日本の首都は東京です` / `1+2=3` / `分かりません` が定着しやすくなる。
+
+### 11-4. 2 段仕上げ SFT と動的バッチ
+
+- `--sft-frac 0.22 --sft-final-frac 0.08 --sft-dense-ratio 0.8`:
+  終盤 SFT フェーズのさらに最後 8% で、バッチの 80% を高密度コア（priority または
+  `knowledge_qa/math_step/abstention/explain_vs_code/logic_puzzle`）から供給する。
+  `--sft-dense-data` で専用ファイル指定も可。
+- `--dynamic-batch-switch-frac` の v8 既定を `0.55` → **`0.25`** に前倒し（前半の小バッチ区間を短くし、
+  大バッチ収束区間を長く取る）。関数 `dynamic_micro_batch_at` の既定 0.55 は既存テスト互換のため維持。
+
+### 11-5. 30GB 級 `scale30g` とストリーミング / ローリングシャード
+
+`prepare_corpus.py --profile scale30g`（30 GiB 目標、V8 品質バランス `V8_QUALITY_WEIGHTS`:
+wiki_ja=30, jp_qa_reasoning=14, jp_curated_chat=14, smol_smoltalk=12, fineweb_ja=12, ... で
+ノイズの多い Web を抑え QA・厳選対話・数学を厚く）。ただし小さい HF データセットは上限に達すると
+枯渇するため、実 30GiB は主に wiki_ja / wiki_en / fineweb 系が埋める点に注意。
+
+**ディスクに 30GB 全部置かない**ために `scripts/stream_shards.py` を使う:
+
+```bash
+# 計画だけ確認
+python scripts/stream_shards.py --profile scale30g --max-disk-gb 4 --shard-mb 512 --dry-run
+
+# 実取り込み: シャードごとに 取得 → トークン化 → 生テキスト即削除 → 学習 → 古い .npy 削除
+python scripts/stream_shards.py --profile scale30g --max-disk-gb 4 --shard-mb 512 \
+  --tokenizer outputs/kouun-0.25b/tokenizer.json \
+  --train-cmd "python scripts/train.py --data {shard} --tokenizer outputs/kouun-0.25b/tokenizer.json --preset 0.25b --out outputs/kouun-0.25b --resume outputs/kouun-0.25b"
+```
+
+- シャードは `tokens/shard_000001.npy`（int32）。`train.py --data` に `.npy` を直接渡せる
+  （`kouun.data.token_shards_from_paths`）。
+- 状態は `<out-dir>/state.json` に保存し、`--resume`（既定で自動）・`docs_done` スキップで継続可能。
+- `--simulate-consume` で学習なしにローリング削除を確認できる。テストは `tests/test_v8_05b.py`。
+
+### 11-6. 30GB（≈7〜10B トークン）を T4×2 で 1 周する現実的な所要時間試算（正直な幅）
+
+前提: 30 GB × 10^9 / 3.2 B/token ≈ **9.4B トークン**。tok/s は 0.1b 実測（AdamW 約 31k tok/s）からの概算で、
+0.25b は active 2.8×・総容量 3.4×、0.5b はさらに大きいため実測は下振れし得る。
+
+| preset | 想定 tok/s | 30GB 1 周の時間 | 日数 | Kaggle 9h セッション数 | 無料枠 30h/週 での期間 |
+|---|---|---|---|---|---|
+| **0.25b** | 11k–15k | **174–237 時間** | **7.2–9.9 日** | 19–26 回 | 5.8–7.9 週間 |
+| `0.5b` | 6k–8k | 326–434 時間 | 13.6–18.1 日 | 36–48 回 | 10.9–14.5 週間 |
+
+- つまり 30GB を 1 周するのは T4×2 の連続計算で **1〜2 週間規模**、Kaggle の 30h/週枠では
+  **1〜3 か月規模**の長期プロジェクト。まず 10〜20 分ランで賢さを確認し、`--resume` でシャードを
+  足していく運用を推奨。数字は `python scripts/vram_estimate.py --gb 30` で再計算できる（すべて概算・未実走）。
+
+### 11-7. Kaggle スクリプト v8 の使い方
+
+```bash
+# 0.25b 主役（推奨既定が自動適用: mb16, seq512, grad-checkpoint, optimizer-bits 8,
+#                dynamic-batch 8→16 switch=0.25, router-bias linear, 2 段 SFT, v8 dense）
+MODEL_SIZE=0.25b ./scripts/kaggle_train_t4x2.sh --ten-min      # または --twenty-min
+
+# 0.5b（mb8, seq512, grad-checkpoint, bits8, dynamic 4→8, LR 6e-4, OOM 8→4→2）
+MODEL_SIZE=0.5b ./scripts/kaggle_train_t4x2.sh --ten-min
+
+# 既定の 0.05b / 0.1b / 既存 dry-run は従来どおり（--preset 0.1b / mb32 / LR 8e-4）
+./scripts/kaggle_train_t4x2.sh --dry-run
+```
+
+### 11-8. v8 テスト
+
+`tests/test_v8_05b.py`（20 テスト）: 0.25b config/params、理論 VRAM 推定、eval 窓互換、
+grad-checkpoint の forward/backward/loss 一致、省メモリ optimizer の精度・メモリ、2 段 SFT + grad-checkpoint +
+optimizer-bits 8 の tiny train、v8 データ件数・`1+2=`・対比ペア・Abstention、オーバーサンプリング、
+scale30g 品質重み、ローリングシャード削除・resume のモック、kaggle スクリプト 0.25b/0.5b/20分/互換 dry-run。
+合計 **240 テスト全合格**（既存 220 + 新規 20）。
+
+### 11-9. 未検証
+
+- Kaggle T4×2 実走（0.25b / 0.5b の実 tok/s、実 VRAM ピーク、8-bit optimizer の loss 安定性、
+  30GB ストリーミングの実 HF ダウンロード）は未実施（本環境は CPU のみ）。理論値・CPU 検証のみ。
