@@ -20,6 +20,9 @@
 生成の既定値: temperature=0.6, top_p=0.9, top_k=40, repetition_penalty=1.15。
 qa_ja / qa_en / qa_code では「\\n## 指示」「\\n## Instruction」「\\n## 回答」「\\n## Response」を
 停止文字列として自動適用し（--no-stop で無効化）、出力が別の質問形式に混線するのを防ぎます。
+
+v6.1: KV/Mamba キャッシュは既定で OFF (--cache を明示指定したときだけ有効。
+--no-cache も互換のため受け付けます)。対話モードはトークン生成ごとに逐次表示します。
 """
 from __future__ import annotations
 
@@ -43,7 +46,7 @@ from kouun.generate import (  # noqa: E402
     generate_speculative,
     load_tokenizer,
 )
-from kouun.io_utils import detect_device, dtype_from_str, load_bundle, prepare_for_inference  # noqa: E402
+from kouun.io_utils import detect_device, dtype_from_str, enable_cuda_fast_paths, load_bundle, prepare_for_inference  # noqa: E402
 from kouun.model import supports_cached_decode  # noqa: E402
 from kouun.vocab import check_tokenizer_vocab  # noqa: E402
 
@@ -102,8 +105,11 @@ def main(argv=None):
     p.add_argument("--dtype", default="auto", choices=["auto", "float32", "bfloat16", "float16"],
                    help="推論 dtype。auto は Mac MPS / CUDA → float16 (帯域半減)、CPU → float32。"
                         "問題があれば --dtype float32 でフォールバック")
+    p.add_argument("--cache", action="store_true",
+                   help="v6.1: KV+Mamba 状態キャッシュ (ChatSession の prefix cache 含む) を有効にする。"
+                        "既定はキャッシュ OFF (毎トークン全系列 forward)")
     p.add_argument("--no-cache", action="store_true",
-                   help="KV+Mamba 状態キャッシュを使わず、毎トークン全系列 forward の従来経路で生成する")
+                   help="キャッシュを使わない (既定と同じ。互換のため残している)")
     p.add_argument("--speculative", action="store_true",
                    help="MTP ヘッドによる自己投機デコード（greedy で 1 forward 2 トークン）を使う")
     p.add_argument("--prompt", type=str, default=None,
@@ -121,6 +127,8 @@ def main(argv=None):
         sys.exit(1)
 
     device = detect_device(args.device)
+    if device.type == "cuda":
+        enable_cuda_fast_paths(device)
     if args.dtype == "auto":
         # MPS / CUDA は既定で float16（推論メモリ帯域を半減）。CPU は float32。
         dtype = torch.float16 if device.type in ("mps", "cuda") else torch.float32
@@ -146,10 +154,17 @@ def main(argv=None):
                                       bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id,
                                       pad_id=cfg.pad_token_id)
     cache_supported = supports_cached_decode(model)
-    use_cache = cache_supported and not args.no_cache
+    # v6.1: キャッシュは既定 OFF。--cache を明示したときだけ有効 (--no-cache は明示 OFF)
+    use_cache = cache_supported and args.cache and not args.no_cache
     use_spec = args.speculative and use_cache and getattr(model, "mtp", None) is not None
-    cache_label = "on (KV+Mamba state)" if use_cache else (
-        "off (--no-cache)" if cache_supported else "off (unsupported)")
+    if use_cache:
+        cache_label = "on (KV+Mamba state)"
+    elif args.no_cache:
+        cache_label = "off (--no-cache)"
+    elif cache_supported:
+        cache_label = "off (default; --cache で有効)"
+    else:
+        cache_label = "off (unsupported)"
     if use_spec:
         cache_label += " + speculative(MTP)"
     print(f"孤雲LLM 読込完了: bundle={args.bundle} config={cfg.name} weights={info['format']} "
@@ -171,7 +186,7 @@ def main(argv=None):
         session = ChatSession(model, tok, device=device, allowed_mask=allowed_mask,
                               bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id)
 
-    def ask(text: str, raw: bool = False):
+    def ask(text: str, raw: bool = False, on_text=None):
         mode = "raw" if raw else resolve_mode(state["mode"], text)
         prompt = text if raw else format_prompt(text, mode)
         stops = STOP_STRINGS if (state["use_stop"] and mode in ("qa_ja", "qa_en", "qa_code")) else None
@@ -184,22 +199,22 @@ def main(argv=None):
             bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id,
         )
         t0 = time.time()
-        if use_spec:
+        if use_spec and on_text is None:
             try:
                 out = generate_speculative(model, tok, prompt, **kwargs)
             except Exception as e:  # noqa: BLE001
                 print(f"[warn] 投機生成に失敗したためキャッシュ生成へフォールバックします: {e}",
                       file=sys.stderr, flush=True)
-                out = generate_cached(model, tok, prompt, **kwargs)
+                out = generate_cached(model, tok, prompt, on_text=on_text, **kwargs)
         elif use_cache:
             try:
-                out = generate_cached(model, tok, prompt, **kwargs)
+                out = generate_cached(model, tok, prompt, on_text=on_text, **kwargs)
             except Exception as e:  # noqa: BLE001
                 print(f"[warn] キャッシュ生成に失敗したため通常生成へフォールバックします: {e}",
                       file=sys.stderr, flush=True)
-                out = generate(model, tok, prompt, **kwargs)
+                out = generate(model, tok, prompt, on_text=on_text, **kwargs)
         else:
-            out = generate(model, tok, prompt, **kwargs)
+            out = generate(model, tok, prompt, on_text=on_text, **kwargs)
         dt = time.time() - t0
         return out, dt
 
@@ -213,12 +228,12 @@ def main(argv=None):
         print(f"\n[{out['generated_token_count']} tokens, stop={out['stop_reason']}, {dt:.1f}s{extra}]", file=sys.stderr)
         return
 
-    def ask_session(text: str):
+    def ask_session(text: str, on_text=None):
         """v6: ChatSession で 1 ターン生成 (履歴 + キャッシュ再利用)。raw や失敗時は従来経路。"""
         mode = resolve_mode(state["mode"], text)
         stops = STOP_STRINGS if (state["use_stop"] and mode in ("qa_ja", "qa_en", "qa_code")) else None
         if session is None or mode == "raw":
-            return ask(text, raw=(mode == "raw"))
+            return ask(text, raw=(mode == "raw"), on_text=on_text)
         turn_text = format_prompt(text, mode)
         t0 = time.time()
         try:
@@ -226,12 +241,12 @@ def main(argv=None):
                 turn_text, max_new_tokens=state["max_new_tokens"],
                 temperature=state["temperature"], top_p=state["top_p"],
                 top_k=state["top_k"], repetition_penalty=state["repetition_penalty"],
-                stop_strings=stops, seed=state["seed"])
+                stop_strings=stops, seed=state["seed"], on_text=on_text)
         except Exception as e:  # noqa: BLE001
             print(f"[warn] 会話キャッシュ生成に失敗したため通常経路へフォールバックします: {e}",
                   file=sys.stderr, flush=True)
             session.reset()
-            return ask(text)
+            return ask(text, on_text=on_text)
         return out, time.time() - t0
 
     # ---- 標準入力がパイプ/リダイレクトなら行ごとに答える ----
@@ -255,6 +270,30 @@ def main(argv=None):
         return (f"モード={state['mode']}  temp={state['temperature']}  top_p={state['top_p']}  "
                 f"top_k={state['top_k']}  rep={state['repetition_penalty']}  "
                 f"max_new={state['max_new_tokens']}  stop={'on' if state['use_stop'] else 'off'}")
+
+    def stream_answer(ask_fn):
+        """v6.1: 「孤雲LLM> 」に続けてトークン生成ごとに逐次表示し、最後に計測行を出す。"""
+        printed = {"text": ""}
+
+        def on_text(delta: str):
+            if not delta:
+                return
+            sys.stdout.write(delta)
+            sys.stdout.flush()
+            printed["text"] += delta
+
+        sys.stdout.write("\n孤雲LLM> ")
+        sys.stdout.flush()
+        out, dt = ask_fn(on_text)
+        final_text = out.get("generated_text", "")
+        if len(printed["text"]) < len(final_text) and final_text.startswith(printed["text"]):
+            rest = final_text[len(printed["text"]):]
+            sys.stdout.write(rest)
+            sys.stdout.flush()
+            printed["text"] += rest
+        reuse = out.get("cache_reused_tokens")
+        tag = f", reuse={reuse}tok" if reuse else ""
+        print(f"\n[{out['generated_token_count']} tokens, stop={out['stop_reason']}, {dt:.1f}s{tag}]", flush=True)
 
     print(f"{config_line()}  (/help でコマンド一覧, /quit で終了)", flush=True)
     while True:
@@ -312,19 +351,13 @@ def main(argv=None):
                 state["seed"] = None if rest.lower() in ("none", "") else int(rest)
                 print(f"seed = {state['seed']}")
             elif cmd == "/raw":
-                out, dt = ask(rest, raw=True)
-                print(f"\n孤雲LLM> {out['generated_text']}\n[{out['generated_token_count']} tokens, "
-                      f"stop={out['stop_reason']}, {dt:.1f}s]", flush=True)
+                stream_answer(lambda cb: ask(rest, raw=True, on_text=cb))
             else:
                 print("不明なコマンドです。/help を確認してください。")
             continue
         if state["mode"] != "raw":
             print(f"[生成中 ({state['mode']}, max {state['max_new_tokens']} tokens) ...]", flush=True)
-        out, dt = ask_session(line)
-        reuse = out.get("cache_reused_tokens")
-        tag = f", reuse={reuse}tok" if reuse else ""
-        print(f"\n孤雲LLM> {out['generated_text']}\n[{out['generated_token_count']} tokens, "
-              f"stop={out['stop_reason']}, {dt:.1f}s{tag}]", flush=True)
+        stream_answer(lambda cb: ask_session(line, on_text=cb))
 
 
 if __name__ == "__main__":

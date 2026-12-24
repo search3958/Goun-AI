@@ -91,6 +91,22 @@ try:
 except (TypeError, ValueError):  # pragma: no cover
     _SDPA_SUPPORTS_GQA = False
 
+# v6.1: 融合 RMSNorm (F.rms_norm) の可用性と、層をまたいで共有する表キャッシュ
+_HAS_F_RMSNORM = hasattr(F, "rms_norm")
+_ROPE_TABLE_CACHE: dict = {}
+_SINK_BASE_MASK_CACHE: dict = {}
+# doc_ids は 1 回の forward で全 Attention 層 (+ MTP) に同じテンソルが渡されるので、
+# オブジェクト同一性 (is) で判定して Boundary Mask の再構築をスキップする (同期ゼロ)。
+_SINK_DOC_MASK_CACHE: dict = {"ids": None, "dtype": None, "mask": None}
+
+
+def _normal_tensor_ctx():
+    """推論 (inference_mode) 中に作ったキャッシュ表を学習の autograd でも使える普通のテンソルにする。"""
+    try:
+        return torch.inference_mode(False)
+    except Exception:  # noqa: BLE001
+        return contextlib.nullcontext()
+
 try:
     import safetensors  # noqa: F401
     SAFETENSORS_AVAILABLE = True
@@ -108,7 +124,11 @@ def _sdpa_call(q, k, v, mask, scale, gqa: bool):
 
 
 class RMSNorm(nn.Module):
-    """RMSNorm: 統計と重みを FP32 で計算し、出力を入力 dtype に戻す。"""
+    """RMSNorm: 統計と重みを FP32 で計算し、出力を入力 dtype に戻す。
+
+    v6.1: ``F.rms_norm`` (PyTorch >= 2.4 の融合カーネル) が使えるなら自動で使う
+    (pow/mean/rsqrt/mul の中間テンソルを削減)。使えない環境では従来の手書き式へ fallback。
+    """
 
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -116,11 +136,22 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
+    @staticmethod
+    def uses_fused_norm() -> bool:
+        return bool(_HAS_F_RMSNORM)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight
+        if _HAS_F_RMSNORM:
+            if x.dtype == torch.float32 and w.dtype == torch.float32:
+                return F.rms_norm(x, (self.dim,), w, self.eps)
+            xf = x if x.dtype == torch.float32 else x.float()
+            y = F.rms_norm(xf, (self.dim,), w, self.eps)
+            return y if y.dtype == x.dtype else y.to(x.dtype)
         xf = x if x.dtype == torch.float32 else x.float()
         rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         # 小さい weight [D] 側を先に掛けて、大きい中間テンソルを 1 枚減らす
-        y = xf * (rms * self.weight)  # FP32
+        y = xf * (rms * w)  # FP32
         return y if y.dtype == x.dtype else y.to(x.dtype)
 
     def extra_repr(self) -> str:
@@ -136,7 +167,11 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 class RotaryEmbedding(nn.Module):
-    """RoPE (half-split 回転)。cos/sin は FP32 で計算し、(device, dtype) ごとに表をキャッシュする。"""
+    """RoPE (half-split 回転)。cos/sin は FP32 で計算し、(device, dtype) ごとに表をキャッシュする。
+
+    v6.1: 表のキャッシュをモジュール全体で共有する (同じ head_dim/theta の層は同一テンソルを
+    使うので、4 層分の重複構築をゼロにし、毎 forward の再計算も起きない)。
+    """
 
     def __init__(self, head_dim: int, theta: float = 10000.0):
         super().__init__()
@@ -144,8 +179,6 @@ class RotaryEmbedding(nn.Module):
         self.theta = theta
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        # (device_str, dtype) -> (cos [L, D], sin [L, D])。上限は 2 の冪に切り上げて作り直しを減らす。
-        self._tables = {}
 
     def _build_table(self, length: int, device: torch.device, dtype: torch.dtype):
         t = torch.arange(length, device=device, dtype=torch.float32)
@@ -160,17 +193,18 @@ class RotaryEmbedding(nn.Module):
     def cos_sin(self, seq_len: int, device: torch.device, offset: int = 0, dtype: torch.dtype = torch.float32
                 ) -> Tuple[torch.Tensor, torch.Tensor]:
         need = int(offset) + int(seq_len)
-        key = (str(device), dtype)
-        entry = self._tables.get(key)
+        key = (int(self.head_dim), float(self.theta), str(device), str(dtype))
+        entry = _ROPE_TABLE_CACHE.get(key)
         if entry is None or entry[2] < need:
             length = 256
             while length < need:
                 length *= 2
-            cos, sin = self._build_table(length, device, dtype)
+            with _normal_tensor_ctx():
+                cos, sin = self._build_table(length, device, dtype)
             entry = (cos, sin, length)
-            if len(self._tables) > 8:
-                self._tables.clear()
-            self._tables[key] = entry
+            if len(_ROPE_TABLE_CACHE) > 32:
+                _ROPE_TABLE_CACHE.clear()
+            _ROPE_TABLE_CACHE[key] = entry
         cos, sin = entry[0], entry[1]
         return cos[offset:offset + seq_len], sin[offset:offset + seq_len]
 
@@ -248,24 +282,28 @@ class KouunAttention(nn.Module):
 
     # ------------------------------------------------------------------ mask
     def _sink_base_mask(self, T: int, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-        """[1, 1, T, T+1]: キー 0..T-1 は causal、最後の列 T は sink 用に常に 0。"""
-        key = (T, str(device), dtype)
-        cached = self._sink_mask_cache.get(key)
+        """[1, 1, T, T+1]: キー 0..T-1 は causal、最後の列 T は sink 用に常に 0。
+
+        v6.1: キャッシュをモジュール全体で共有し、同じ T の層をまたいでマスク生成を 1 回にする。
+        """
+        key = (int(T), str(device), str(dtype))
+        cached = _SINK_BASE_MASK_CACHE.get(key)
         if cached is not None:
             return cached
-        neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
-        bias = torch.full((T, T + 1), float("-inf"), dtype=torch.float32, device=device)
-        rows = torch.arange(T, device=device).unsqueeze(1)
-        cols = torch.arange(T, device=device).unsqueeze(0)
-        causal_ok = cols <= rows  # [T, T]
-        bias[:, :T] = torch.where(causal_ok, torch.zeros((), dtype=torch.float32, device=device), neg_inf)
-        bias[:, T] = 0.0
-        mask = bias.view(1, 1, T, T + 1)
-        if dtype != torch.float32:
-            mask = mask.to(dtype)
-        if len(self._sink_mask_cache) > 4:
-            self._sink_mask_cache.clear()
-        self._sink_mask_cache[key] = mask
+        with _normal_tensor_ctx():
+            neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
+            bias = torch.full((T, T + 1), float("-inf"), dtype=torch.float32, device=device)
+            rows = torch.arange(T, device=device).unsqueeze(1)
+            cols = torch.arange(T, device=device).unsqueeze(0)
+            causal_ok = cols <= rows  # [T, T]
+            bias[:, :T] = torch.where(causal_ok, torch.zeros((), dtype=torch.float32, device=device), neg_inf)
+            bias[:, T] = 0.0
+            mask = bias.view(1, 1, T, T + 1)
+            if dtype != torch.float32:
+                mask = mask.to(dtype)
+        if len(_SINK_BASE_MASK_CACHE) > 16:
+            _SINK_BASE_MASK_CACHE.clear()
+        _SINK_BASE_MASK_CACHE[key] = mask
         return mask
 
     def _gqa_kv(self, k: torch.Tensor, v: torch.Tensor):
@@ -280,23 +318,36 @@ class KouunAttention(nn.Module):
     def _sink_doc_mask(self, doc_ids: torch.Tensor, device: torch.device,
                        dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """v5 ⑥ Boundary Mask: [B,1,T,T+1]。同一文書 (doc_id が同じ) かつ causal の位置だけ許可し、
-        最後の sink 列は常に許可する (ブロック対角 + causal + sink 維持)。
+        最後の列 T は sink 用に常に許可する (ブロック対角 + causal + sink 維持)。
 
         doc_ids: [T] または [B,T] の int テンソル。
+        v6.1: 同じ doc_ids テンソル (オブジェクト同一性) が層をまたいで渡されたら前回のマスクを
+        再利用する (train の 1 forward で Attention 3 層 + MTP が同じ doc_ids を受け取る)。
         """
+        cached_ids = _SINK_DOC_MASK_CACHE.get("ids")
+        if cached_ids is doc_ids and _SINK_DOC_MASK_CACHE.get("dtype") == dtype \
+                and _SINK_DOC_MASK_CACHE.get("mask") is not None:
+            return _SINK_DOC_MASK_CACHE["mask"]
+        orig_ids = doc_ids
         if doc_ids.dim() == 1:
             doc_ids = doc_ids.unsqueeze(0)
-        B, T = int(doc_ids.shape[0]), int(doc_ids.shape[1])
-        same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)          # [B,T,T] (i, j) = doc_i == doc_j
-        rows = torch.arange(T, device=device).view(1, T, 1)
-        cols = torch.arange(T, device=device).view(1, 1, T)
-        allowed = same_doc & (cols <= rows)
-        neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
-        bias = torch.full((B, T, T + 1), float("-inf"), dtype=torch.float32, device=device)
-        bias[:, :, :T] = torch.where(allowed, torch.zeros((), dtype=torch.float32, device=device), neg_inf)
-        bias[:, :, T] = 0.0
-        mask = bias.view(B, 1, T, T + 1)
-        return mask.to(dtype) if dtype != torch.float32 else mask
+        with _normal_tensor_ctx():
+            B, T = int(doc_ids.shape[0]), int(doc_ids.shape[1])
+            same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)          # [B,T,T] (i, j) = doc_i == doc_j
+            rows = torch.arange(T, device=device).view(1, T, 1)
+            cols = torch.arange(T, device=device).view(1, 1, T)
+            allowed = same_doc & (cols <= rows)
+            neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
+            bias = torch.full((B, T, T + 1), float("-inf"), dtype=torch.float32, device=device)
+            bias[:, :, :T] = torch.where(allowed, torch.zeros((), dtype=torch.float32, device=device), neg_inf)
+            bias[:, :, T] = 0.0
+            mask = bias.view(B, 1, T, T + 1)
+            if dtype != torch.float32:
+                mask = mask.to(dtype)
+        _SINK_DOC_MASK_CACHE["ids"] = orig_ids
+        _SINK_DOC_MASK_CACHE["dtype"] = dtype
+        _SINK_DOC_MASK_CACHE["mask"] = mask
+        return mask
 
     def _attend_sdpa_sink(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                           doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -471,7 +522,10 @@ class RMSNormGated(nn.Module):
         in_dtype = y.dtype
         yf = y if y.dtype == torch.float32 else y.float()
         zf = z if z.dtype == torch.float32 else z.float()
-        yf = yf * (torch.rsqrt(yf.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.weight)
+        if _HAS_F_RMSNORM:
+            yf = F.rms_norm(yf, (self.dim,), self.weight, self.eps)
+        else:
+            yf = yf * (torch.rsqrt(yf.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.weight)
         yf = yf * F.silu(zf)
         return yf if yf.dtype == in_dtype else yf.to(in_dtype)
 
@@ -511,8 +565,9 @@ def _ssd_masks(Q: int, nc: int, device: torch.device):
     cached = _SSD_MASK_CACHE.get(key)
     if cached is not None:
         return cached
-    tril = torch.tril(torch.ones(Q, Q, dtype=torch.bool, device=device))
-    cmask = torch.tril(torch.ones(nc, nc, dtype=torch.bool, device=device), diagonal=-1)
+    with _normal_tensor_ctx():
+        tril = torch.tril(torch.ones(Q, Q, dtype=torch.bool, device=device))
+        cmask = torch.tril(torch.ones(nc, nc, dtype=torch.bool, device=device), diagonal=-1)
     if len(_SSD_MASK_CACHE) > 16:
         _SSD_MASK_CACHE.clear()
     _SSD_MASK_CACHE[key] = (tril, cmask)

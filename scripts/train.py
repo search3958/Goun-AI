@@ -55,6 +55,7 @@ from kouun.data import (  # noqa: E402
 from kouun.io_utils import (  # noqa: E402
     autocast_ctx,
     detect_device,
+    enable_cuda_fast_paths,
     is_fp32_kept_param,
     resolve_compute_dtype,
     save_bundle,
@@ -405,10 +406,13 @@ def lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int,
       最初 warmup_frac (例 0.03 = 3%) で warmup し、残りを schedule に使う (10 分プリセット用)。
     """
     floor = base_lr * min_lr_ratio if min_lr is None else float(min_lr)
+    time_driven = (total_steps is None) or (int(total_steps) <= 0)   # v6.1: --steps 0 (時間主導)
     if warmup_frac and float(warmup_frac) > 0.0:
-        p = step / max(1, total_steps - 1)
+        p = 0.0 if time_driven else step / max(1, total_steps - 1)
         if elapsed_frac is not None:
             p = max(p, min(max(float(elapsed_frac), 0.0), 1.0))
+        elif time_driven:
+            p = 1.0
         p = min(max(p, 0.0), 1.0)
         wf = min(max(float(warmup_frac), 1e-6), 0.95)
         if p < wf:
@@ -424,8 +428,11 @@ def lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int,
         return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
     if step < warmup_steps:
         return base_lr * (step + 1) / max(1, warmup_steps)
-    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-    progress = min(max(progress, 0.0), 1.0)
+    if time_driven:
+        progress = (min(max(float(elapsed_frac), 0.0), 1.0) if elapsed_frac is not None else 1.0)
+    else:
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        progress = min(max(progress, 0.0), 1.0)
     if schedule == "wsd":
         if elapsed_frac is not None:
             progress = max(progress, min(max(elapsed_frac, 0.0), 1.0))
@@ -449,6 +456,11 @@ def lr_at_tokens(tokens_seen: float, total_tokens: float, tokens_per_step: int,
     tokens_per_step = steps × tokens_per_step のとき step 基準と完全に同じ値になる。
     Reset 後も tokens_seen を復元すれば LR が初期値 (5e-4/8e-4) に戻り直さない。
     """
+    if float(total_tokens) <= 0.0:
+        # v6.1: 予定トークン数なし (--steps 0 + --time-limit): 経過時間割合だけを進捗にする
+        return lr_at(0, 0, base_lr, warmup_steps, min_lr_ratio=min_lr_ratio,
+                     schedule=schedule, decay_frac=decay_frac, min_lr=min_lr,
+                     elapsed_frac=elapsed_frac, warmup_frac=warmup_frac)
     tps = max(1, int(tokens_per_step))
     eff_step = float(tokens_seen) / float(tps)
     eff_total = max(1.0, float(total_tokens) / float(tps))
@@ -506,7 +518,7 @@ def evaluate_loss(model: KouunLLM, eval_ids: torch.Tensor, eval_labels: torch.Te
         bos_id = int(getattr(getattr(model, "cfg", None), "bos_token_id", 0))
         doc_ids = doc_ids_from_tokens(eval_ids, bos_id=bos_id)
     if adaptive:
-        with torch.no_grad(), autocast_ctx(device, compute_dtype):
+        with torch.inference_mode(), autocast_ctx(device, compute_dtype):
             h, mtp_h = model(eval_ids, output_hidden_states=True, doc_ids=doc_ids)
             loss, _ = compute_kouun_loss_hidden(h, mtp_h, model.lm_head, eval_labels, mtp_weight,
                                                z_loss=z_loss, chunk_size=chunk_size or 512)
@@ -520,23 +532,22 @@ def evaluate_loss(model: KouunLLM, eval_ids: torch.Tensor, eval_labels: torch.Te
             met = {"loss": float(loss.detach().cpu()), "lm_loss": float(lm_loss.detach().cpu()),
                    "mtp_loss": float(mtp_loss.detach().cpu()), "mtp_weight": float(mtp_weight),
                    "z_loss": 0.0}
-            with torch.no_grad():
-                logits = model._project(h)
-                lm_pred = logits[:, :-1].argmax(-1)
-                met["lm_top1_acc"] = float((lm_pred == eval_labels[:, 1:]).float().mean().cpu())
-                if mtp_h is not None and eval_labels.size(1) > 2:
-                    mlogits = model._project(mtp_h)
-                    mtp_pred = mlogits[:, :-2].argmax(-1)
-                    met["mtp_top1_acc"] = float((mtp_pred == eval_labels[:, 2:]).float().mean().cpu())
-                else:
-                    met["mtp_top1_acc"] = 0.0
+            logits = model._project(h)
+            lm_pred = logits[:, :-1].argmax(-1)
+            met["lm_top1_acc"] = float((lm_pred == eval_labels[:, 1:]).float().mean().cpu())
+            if mtp_h is not None and eval_labels.size(1) > 2:
+                mlogits = model._project(mtp_h)
+                mtp_pred = mlogits[:, :-2].argmax(-1)
+                met["mtp_top1_acc"] = float((mtp_pred == eval_labels[:, 2:]).float().mean().cpu())
+            else:
+                met["mtp_top1_acc"] = 0.0
         if was_training:
             model.train()
         return met
-    with torch.no_grad(), autocast_ctx(device, compute_dtype):
+    with torch.inference_mode(), autocast_ctx(device, compute_dtype):
         logits, mtp_logits = model(eval_ids, doc_ids=doc_ids)
     _, met = compute_kouun_loss(logits, mtp_logits, eval_labels, mtp_weight, z_loss=z_loss)
-    with torch.no_grad():
+    with torch.inference_mode():
         lm_pred = logits[:, :-1].argmax(-1)
         met["lm_top1_acc"] = float((lm_pred == eval_labels[:, 1:]).float().mean().cpu())
         if mtp_logits is not None and eval_labels.size(1) > 2:
@@ -620,7 +631,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="埋め込み語彙サイズ。数値 / auto (トークナイザ実測に合わせる) / 既定 65536")
     p.add_argument("--tokenizer", default=None, help="tokenizer.json のパス (既定: <out>/tokenizer.json)")
     p.add_argument("--out", default=None, help="保存先フォルダ (既定: outputs/kouun-<preset>)")
-    p.add_argument("--steps", type=int, default=600, help="学習 step 数 (既定 600)")
+    p.add_argument("--steps", type=int, default=600,
+                   help="学習 step 数 (既定 600)。0 以下で「予定ステップなし」の時間主導 (--time-limit 必須): "
+                        "LR/WSD/SFT/EMA/MTP/curriculum の進捗を経過時間割合 elapsed/time_limit だけで取る (v6.1)")
     p.add_argument("--seq-len", type=int, default=256, help="系列長 (既定 256)")
     p.add_argument("--micro-batch", type=int, default=8, help="1 回の forward のバッチ (既定 8)")
     p.add_argument("--grad-accum", type=int, default=1, help="勾配蓄積数 (既定 1)")
@@ -795,6 +808,8 @@ def build_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if int(args.steps) <= 0 and not args.time_limit:
+        raise SystemExit("--steps 0 (時間主導) は --time-limit > 0 と併用してください")
 
     # ---------------- 分散学習の検出 (torchrun) / backend 解決 ----------------
     env_world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -842,6 +857,14 @@ def main(argv=None):
     def log(*a):
         if is_main:
             print(*a, flush=True)
+
+    # v6.1: CUDA なら TF32 / cudnn.benchmark / fp32 matmul precision を有効化
+    cuda_fast = enable_cuda_fast_paths(device if device.type == "cuda" else None)
+    if cuda_fast.get("enabled"):
+        log(f"  cuda fastpaths   : tf32={cuda_fast.get('allow_tf32')} cudnn_benchmark={cuda_fast.get('cudnn_benchmark')} "
+            f"matmul_precision={cuda_fast.get('fp32_matmul_precision')}")
+    time_driven = int(args.steps) <= 0
+    steps_cap = int(args.steps) if not time_driven else (1 << 60)
 
     prefetch = None
     try:
@@ -1210,7 +1233,8 @@ def main(argv=None):
             log(f"  progressive   : seq_len stages = {prog_stages} (base {args.seq_len})")
         avg_seq = (sum(prog_stages) / len(prog_stages)) if prog_stages else float(args.seq_len)
         tokens_per_step = int(round(args.micro_batch * avg_seq * args.grad_accum * world_size))
-        total_tokens_plan = int(args.total_tokens) if int(args.total_tokens) > 0 else int(args.steps) * tokens_per_step
+        total_tokens_plan = (int(args.total_tokens) if int(args.total_tokens) > 0
+                             else (int(args.steps) * tokens_per_step if not time_driven else 0))
 
         def _primary_sample(n, dev):
             """通常経路のサンプリング (mixer / difficulty / prefetch / 基本サンプラーの順に選択)。"""
@@ -1376,7 +1400,8 @@ def main(argv=None):
             },
             "config_name": cfg.name,
             "hyperparameters": {
-                "total_steps_planned": args.steps, "seq_len": args.seq_len, "micro_batch": args.micro_batch,
+                "total_steps_planned": args.steps, "time_driven": bool(time_driven), "time_limit": args.time_limit,
+                "seq_len": args.seq_len, "micro_batch": args.micro_batch,
                 "grad_accum": args.grad_accum, "world_size": world_size,
                 "tokens_per_step": tokens_per_step,
                 "base_lr": args.lr, "warmup_steps": args.warmup_steps, "min_lr_ratio": args.min_lr_ratio,
@@ -1538,7 +1563,9 @@ def main(argv=None):
         else:
             resumed_from_weights_only = False
 
-        log(f"[train] 開始 steps={args.steps} (start_step={start_step}) seq_len={args.seq_len} "
+        log(f"[train] 開始 " + (f"steps={args.steps}" if not time_driven
+                                 else f"steps=time-driven (time_limit={args.time_limit:.0f}s)")
+            + f" (start_step={start_step}) seq_len={args.seq_len} "
             f"micro_batch={args.micro_batch} grad_accum={args.grad_accum} world_size={world_size} "
             f"tokens/step={tokens_per_step:,} tokens_seen={tokens_seen:,}")
 
@@ -1593,7 +1620,7 @@ def main(argv=None):
                 logger.materialize()
             s = {
                 "status": status,
-                "steps_planned": args.steps, "steps_completed": actual_steps,
+                "steps_planned": args.steps, "time_driven": bool(time_driven), "steps_completed": actual_steps,
                 "stopped_early_by_time_limit": stopped_early,
                 "skipped_steps": skipped_steps,
                 "nonfinite_loss_count": nonfinite_loss_count,
@@ -1628,11 +1655,15 @@ def main(argv=None):
                 f"z_loss={args.z_loss} head={cfg.head_mode} router={cfg.moe_router}")
 
         active_seq_len = int(args.seq_len)
-        for step in range(start_step, args.steps):
+        for step in range(start_step, steps_cap):
             optimizer.zero_grad(set_to_none=True)
             elapsed_now = time.time() - t_start
             elapsed_frac = (elapsed_now / args.time_limit) if args.time_limit else None
-            progress_now = max(step / max(1, args.steps - 1), elapsed_frac or 0.0)
+            # v6.1: --steps 0 は経過時間割合 (elapsed / time_limit) を唯一の進捗基準にする
+            if time_driven:
+                progress_now = elapsed_frac if elapsed_frac is not None else 1.0
+            else:
+                progress_now = max(step / max(1, args.steps - 1), elapsed_frac or 0.0)
             progress_now = min(max(progress_now, 0.0), 1.0)
             w = mtp_loss_weight(step, args.steps, cfg.mtp_loss_weight_initial, w_end, progress=progress_now)
             # ---- v6 Progressive SeqLen: 進行度に応じて窓長を段階的に伸ばす ----
@@ -1766,17 +1797,18 @@ def main(argv=None):
                 elif diff_sampler is not None:
                     diff_sampler.sync_dist(device=device)
 
-            # --- clip + 唯一のホスト読み出し: [grad_norm, loss_finite] ---
+            # --- clip + 最小限のホスト読み出し: スキップ判定は bool 1 個だけ。grad_norm の数値はログ step のみ ---
             if scaler.is_enabled():
                 scaler.unscale_(optimizer)
             grad_norm_t = _clip_grad_norm(model.parameters(), args.max_grad_norm, device)
-            check = torch.stack([grad_norm_t.detach().float(), loss_finite_t.to(torch.float32)]).tolist()
-            grad_norm = float(check[0])
-            loss_ok = bool(check[1] > 0.5)
+            ok_t = loss_finite_t.to(torch.bool) & torch.isfinite(grad_norm_t)
+            loss_ok = bool(ok_t.item())
+            is_log_step = (step % args.log_every == 0) or (not time_driven and step == args.steps - 1)
+            grad_norm = float(grad_norm_t.item()) if is_log_step else grad_norm_t.detach().float()
             # DDP では all_reduce 済みの同一勾配から全 rank が同じ grad_norm を計算するので判断は一致する
-            if not loss_ok or not math.isfinite(grad_norm):
+            if not loss_ok:
                 skipped_steps += 1
-                if loss_ok:
+                if bool(loss_finite_t.item()):
                     nonfinite_grad_count += 1
                 else:
                     nonfinite_loss_count += 1
@@ -1825,7 +1857,13 @@ def main(argv=None):
 
             # --- step ---
             elapsed_frac = ((time.time() - t_start) / args.time_limit) if args.time_limit else None
-            if args.lr_schedule_unit == "tokens":
+            if time_driven:
+                # v6.1: 予定ステップなし → 経過時間割合のみで LR を引く (tokens 単位でも同じ)
+                lr = lr_at(0, 0, args.lr, args.warmup_steps, args.min_lr_ratio,
+                           schedule=args.lr_schedule, decay_frac=args.wsd_decay_frac,
+                           min_lr=args.min_lr, elapsed_frac=elapsed_frac,
+                           warmup_frac=args.warmup_frac)
+            elif args.lr_schedule_unit == "tokens":
                 # v5 ⑨ Token-Based LR: 累計トークン数から引く (Resume 後も同じ位置から続く)
                 lr = lr_at_tokens(tokens_seen_step_start, total_tokens_plan, tokens_per_step,
                                   args.lr, args.warmup_steps, args.min_lr_ratio,
@@ -1858,7 +1896,7 @@ def main(argv=None):
 
             # --- EMA / SWA (--ema): 終盤だけ重み平均を保持 (v6: --ema-every N で更新を間引く) ---
             if args.ema and stepped:
-                progress_after = max((step + 1) / max(1, args.steps), elapsed_frac or 0.0)
+                progress_after = (elapsed_frac or 0.0) if time_driven else max((step + 1) / max(1, args.steps), elapsed_frac or 0.0)
                 if progress_after >= args.ema_start_frac:
                     if ema_state is None:
                         ema_state = {n: p.detach().clone().float() for n, p in base_model.named_parameters()}
@@ -1893,10 +1931,16 @@ def main(argv=None):
             })
             if is_main and logger is not None:
                 logger.log(row)
-                if step % args.log_every == 0 or step == args.steps - 1:
+                if is_log_step:
                     logger.flush()       # ここでだけテンソルを .item() する (ログ出力 step のみ同期)
                     r = logger.data["rows"][-1]
-                    print(f"step {step:5d} | loss {r['loss']:.4f} (lm {r['lm_loss']:.4f}, "
+                    if time_driven and args.time_limit:
+                        el = time.time() - t_start
+                        pct = min(100.0, 100.0 * el / float(args.time_limit))
+                        head = f"step {step:5d} | elapsed {el:.0f}s/{args.time_limit:.0f}s ({pct:.0f}%)"
+                    else:
+                        head = f"step {step:5d}"
+                    print(f"{head} | loss {r['loss']:.4f} (lm {r['lm_loss']:.4f}, "
                           f"mtp {r['mtp_loss']:.4f} x {r['mtp_weight']:.3f}) | lr {lr:.2e} | "
                           f"gnorm {grad_norm:.2f} | load_ratio {r['router_load_max_ratio']:.2f} | "
                           f"tokens {tokens_seen:,} | {row['elapsed_sec']:.1f}s", flush=True)
@@ -1947,20 +1991,21 @@ def main(argv=None):
                     mixer.set_weights_from_vector(w_t)
 
             # --- 定期チェックポイント (rank 0 のみ保存) ---
-            if args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps:
+            if args.save_every > 0 and (step + 1) % args.save_every == 0 and (time_driven or (step + 1) < args.steps):
                 _save_checkpoint(_summary("checkpoint", {"checkpoint_step": step + 1}),
                                  stage=f"checkpoint_step_{step + 1}")
 
             # --- 時間上限 (全 rank で同じ判断になるよう all_reduce。10 step ごとに確認) ---
-            if args.time_limit and ((step % 10 == 0) or (step == args.steps - 1)):
-                over = (time.time() - t_start) > args.time_limit and step >= min(20, args.steps - 1)
+            if args.time_limit and ((step % 10 == 0) or (not time_driven and step == args.steps - 1)):
+                over = ((time.time() - t_start) > args.time_limit
+                        and step >= (min(20, args.steps - 1) if not time_driven else 20))
                 stop = torch.tensor(1 if over else 0, device=device)
                 if is_dist:
                     dist.all_reduce(stop, op=dist.ReduceOp.MAX)
                 if stop.item() > 0:
                     stopped_early = True
                     log(f"[時間上限] {args.time_limit:.0f}s に達したため step {step} で打ち切り "
-                        f"(planned {args.steps}, 完了 {actual_steps} steps)")
+                        f"(planned {args.steps if not time_driven else 'time-driven'}, 完了 {actual_steps} steps)")
                     break
 
         # ---------------- 最終 eval: raw vs EMA を同じ固定 eval で比較し良い方を採用 (v5 ⑦) ----------------
@@ -2014,7 +2059,8 @@ def main(argv=None):
             print(f"[eval] 学習後: lm={final_eval['lm_loss']:.4f} mtp={final_eval['mtp_loss']:.4f} "
                   f"(lm_top1={final_eval['lm_top1_acc']:.3f}, mtp_top1={final_eval['mtp_top1_acc']:.3f}) "
                   f"selected={selected_weights}", flush=True)
-            print(f"[train] 完了 step={actual_steps}/{args.steps} tokens={tokens_seen:,} elapsed={elapsed:.1f}s "
+            print(f"[train] 完了 step={actual_steps}" + (f"/{args.steps}" if not time_driven else " (time-driven)")
+                  + f" tokens={tokens_seen:,} elapsed={elapsed:.1f}s "
                   f"dtype={compute_dtype} device={device} skipped={skipped_steps}", flush=True)
         last_eval = final_eval
 
@@ -2034,6 +2080,7 @@ def main(argv=None):
                             "resumed_from_weights_only": resumed_from_weights_only,
                             "lr_schedule_unit": args.lr_schedule_unit,
                             "total_tokens_planned": total_tokens_plan,
+                            "time_driven": bool(time_driven),
                             "warmup_frac": float(args.warmup_frac),
                             "ema_every": int(args.ema_every),
                             "mtp_weight_end": float(w_end),

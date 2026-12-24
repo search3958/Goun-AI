@@ -35,6 +35,13 @@ _APOLOGY_START_RE = re.compile(
     r"I am sorry, but I (?:don't|cannot|can't)|Sorry,? but I (?:cannot|can't))", re.I)
 _BACKCHANNEL_START_RE = re.compile(r"^(?:確かに[！!。、]|Absolutely[!,]|Certainly[!,]|Of course[!,])")
 _ANSWER_SPLIT_RE = re.compile("(?:## 回答|## Response)" + chr(10))
+# ---- v6.1: 低情報量の定型先頭句 (「もちろんです。」「もちろん、」「はい、もちろんです」等) ----
+# 回答本文が続く場合は定型句だけ外し、定型句だけで終わる回答は filler として除外する。
+_ANSWER_HEAD_RE = re.compile(r"^(.*?(?:## 回答|## Response)" + chr(10) + r")(.*)$", re.S)
+_FILLER_PREFIX_RE = re.compile(
+    r"^(?:はい[、,。・\s]*)?もちろん(?:です|でございます|ですよ)?(?:[！!。、,・.\s]+|$)")
+_FILLER_ONLY_RE = re.compile(
+    r"^(?:はい[、,。・\s]*)?もちろん(?:です|でございます|ですよ)?[！!。、,・.\s]*$")
 
 # コードの先頭ヘッダ / ライセンス / コーディング宣言 (行単位で除去)
 _HSPACE = " " + chr(9)
@@ -59,6 +66,7 @@ def dialogue_noise_reason(text: str):
     - ``ai_identity`` : 「オープンアシスタントです」「OpenAssistant」「As an AI language model」等の他 AI 自己紹介
     - ``over_apology``: 回答冒頭の過剰謝罪（「申し訳ありませんが」「I'm sorry, but I don't have」等） / 連発
     - ``backchannel`` : 「確かに！」「Absolutely!」など翻訳相槌だけの冒頭
+    - ``filler`` (v6.1) : 「もちろんです。」「もちろん、」「はい、もちろんです」など低情報量の定型句だけの回答
     回答部分（``## 回答`` / ``## Response`` の後）があればそこだけ、なければ全体を見る。
     """
     if not isinstance(text, str) or not text.strip():
@@ -75,7 +83,44 @@ def dialogue_noise_reason(text: str):
         return "over_apology"
     if _BACKCHANNEL_START_RE.match(ans):
         return "backchannel"
+    if _FILLER_ONLY_RE.match(ans):
+        return "filler"
     return None
+
+
+def is_filler_only_answer(text: str) -> bool:
+    """v6.1: 回答部分が「もちろんです。」等の定型句だけ (低情報量) かどうか。
+
+    構造化テキスト (``## 回答`` / ``## Response``) は回答部分だけを見る。
+    """
+    if not isinstance(text, str) or not text.strip():
+        return False
+    parts = _ANSWER_SPLIT_RE.split(text)
+    ans = parts[-1].strip() if len(parts) > 1 else text.strip()
+    return bool(ans) and _FILLER_ONLY_RE.match(ans) is not None
+
+
+def strip_filler_prefix(text: str) -> str:
+    """v6.1: 回答冒頭の低情報量な定型句 (「もちろんです。」「もちろん、」等) を取り除く。
+
+    回答本文が続く場合だけ定型句を外して本文を残す
+    (``## 回答\\nもちろんです。東京です。`` → ``## 回答\\n東京です。``)。
+    定型句だけで終わる回答・回答ヘッダの無い生テキストには触らない。
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    m = _ANSWER_HEAD_RE.match(text)
+    if m is None:
+        return text
+    head, ans = m.group(1), m.group(2)
+    stripped = ans.lstrip()
+    fm = _FILLER_PREFIX_RE.match(stripped)
+    if fm is None:
+        return text
+    rest = stripped[fm.end():].lstrip()
+    if not rest:
+        return text
+    return head + rest
 
 
 def is_code_migration_noise(text: str) -> bool:

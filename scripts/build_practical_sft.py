@@ -59,11 +59,12 @@ def _self_identity() -> List[Dict[str, str]]:
     ]
     out: List[Dict[str, str]] = []
     ja_qs = ["あなたは誰？", "あなたは誰ですか？", "あなたの名前は？", "自己紹介してください。",
-             "あなたは何ができるの？", "どんなAIですか？"]
+             "あなたは何ができるの？", "どんなAIですか？", "あなたは何？", "どんなモデル？"]
     for i, q in enumerate(ja_qs):
         out.append({"text": _ja(q, ja_answers[i % len(ja_answers)]), "category": "self_identity"})
     en_qs = ["Who are you?", "What are you?", "What is your name?", "Please introduce yourself.",
-             "What can you do?", "Explain yourself in one sentence."]
+             "What can you do?", "Explain yourself in one sentence.", "Tell me about yourself.",
+             "What kind of model are you?"]
     for i, q in enumerate(en_qs):
         out.append({"text": _en(q, en_answers[i % len(en_answers)]), "category": "self_identity"})
     return out
@@ -93,6 +94,8 @@ def _clarifying() -> List[Dict[str, str]]:
         ("京都に行きたい", "京都で何をしたいですか？観光、食事、歴史など知りたいことを教えてください。"),
         ("動かないんだけど", "何が動かない状態ですか？詳しく教えてください。"),
         ("もっと詳しく", "どの部分をもっと詳しく知りたいですか？"),
+        ("それはどういうこと？", "何について詳しく知りたいですか？もう少し教えてください。"),
+        ("どちらが好き？", "何と何を比べて選びたいですか？"),
         # English
         ("Where is the capital?", "Which country's capital do you mean?"),
         ("What is it?", "What would you like to know about?"),
@@ -106,6 +109,7 @@ def _clarifying() -> List[Dict[str, str]]:
         ("Can you help me?", "Sure. What would you like help with?"),
         ("What should I eat?", "What kind of food or area do you have in mind?"),
         ("How do I fix it?", "What is broken, and what happens when you try to use it?"),
+        ("Which do you prefer?", "Which options are you choosing between?"),
     ]
     return [{"text": _ja(q, a) if not q.isascii() else _en(q, a), "category": "clarifying"}
             for q, a in pairs]
@@ -179,6 +183,12 @@ _EXPLANATIONS_JA = [
      "電気は、電荷の流れによって生じるエネルギーで、家電や機器を動かすために使われます。"),
     ("日本の四季を説明して",
      "日本には春・夏・秋・冬の四季があります。春は桜、夏は暑さ、秋は紅葉、冬は雪や乾いた空気が特徴です。"),
+    ("Gitとは？",
+     "Gitは、ファイルの変更履歴を記録して管理するバージョン管理システムです。"),
+    ("DNSとは？",
+     "DNSは、ドメイン名をIPアドレスに変換するインターネットの仕組みです。"),
+    ("RAMとは？",
+     "RAMは、コンピュータが作業中のデータを一時的に置く高速な記憶領域です。"),
 ]
 _EXPLANATIONS_EN = [
     ("What is Python?", "Python is a general-purpose programming language known for its readable syntax. It is used for data processing, web applications, automation, and machine learning."),
@@ -191,6 +201,8 @@ _EXPLANATIONS_EN = [
     ("What is machine learning?", "Machine learning is a way of teaching computers to find patterns in examples and make predictions on new data."),
     ("What is the internet?", "The internet is a global network that connects computers so they can exchange data."),
     ("What is a CPU?", "A CPU is the central processing unit that executes instructions and performs calculations."),
+    ("What is RAM?", "RAM is a fast temporary memory a computer uses to hold data while working."),
+    ("What is DNS?", "DNS is the system that translates domain names into IP addresses on the internet."),
 ]
 _CODE_REQUESTS_JA = [
     ("Pythonでコードを書いて。1と2を足して表示するだけでいい。",
@@ -300,6 +312,10 @@ def _translation() -> List[Dict[str, str]]:
         ("水", "Water"), ("猫", "Cat"), ("犬", "Dog"), ("本", "Book"), ("友達", "Friend"),
         ("先生", "Teacher"), ("学校", "School"), ("家族", "Family"), ("天気", "Weather"),
         ("ありがとうございました", "Thank you very much"), ("いただきます", "Thank you for the meal"),
+        ("お金", "Money"), ("時間", "Time"), ("今日", "Today"), ("明日", "Tomorrow"),
+        ("昨日", "Yesterday"), ("朝", "Morning"), ("夜", "Night"), ("食べる", "Eat"),
+        ("飲む", "Drink"), ("行く", "Go"), ("見る", "See"), ("読む", "Read"),
+        ("書く", "Write"), ("聞く", "Listen"), ("話す", "Speak"), ("家", "House"),
     ]
     out: List[Dict[str, str]] = []
     for ja, en in table:
@@ -307,6 +323,10 @@ def _translation() -> List[Dict[str, str]]:
         out.append({"text": _ja(f"「{ja}」を英語で？", en), "category": "translation"})
         out.append({"text": _en(f"What is \"{ja}\" in English?", en), "category": "translation"})
         out.append({"text": _en(f"How do you say \"{en}\" in Japanese?", ja), "category": "translation"})
+    # v6.1: 自然な言い回しのばらつき (翻訳が定型反応に偏らないように)
+    for ja, en in table[:16]:
+        out.append({"text": _ja(f"「{ja}」は英語で何て言う？", en), "category": "translation"})
+        out.append({"text": _en(f"Translate \"{ja}\" into English.", en), "category": "translation"})
     # 代表例
     head = [
         ("Hello を日本語で？", "こんにちは"),

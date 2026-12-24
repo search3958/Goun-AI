@@ -241,13 +241,26 @@ def _format_messages_pairs(record: Any, max_pairs: int = 4) -> List[str]:
     return out
 
 
-_GSM_ANNOT_RE = re.compile(r"<<([^<>]+)>>")
+_GSM_ANNOT_RE = re.compile(r"<<([^<>]+)>>(\d[\d.,]*)?")
 
 
 def _gsm_annot(inner: str) -> str:
     if "=" in inner:
         expr, val = inner.rsplit("=", 1)
         return f"{expr.strip()} = {val.strip()}"
+    return inner.strip()
+
+
+def _gsm_annot_sub(m) -> str:
+    """v6.1: ``<<式=値>>値`` の値を重複させない (prepare_corpus と共通の整形)。"""
+    inner = m.group(1)
+    tail = m.group(2)
+    if "=" in inner:
+        expr, val = inner.rsplit("=", 1)
+        val_s = val.strip()
+        if tail is not None and tail.strip() == val_s:
+            return val_s
+        return f"{expr.strip()} = {val_s}"
     return inner.strip()
 
 
@@ -261,7 +274,7 @@ def _format_gsm8k(record: Any) -> List[str]:
     a = record.get("answer")
     if not isinstance(q, str) or not isinstance(a, str) or not q.strip() or not a.strip():
         return []
-    a = _GSM_ANNOT_RE.sub(lambda m: _gsm_annot(m.group(1)), a)
+    a = _GSM_ANNOT_RE.sub(_gsm_annot_sub, a)
     a = a.replace("####", "The answer is").strip()
     return [format_qa(q.strip(), a)]
 
@@ -343,7 +356,7 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
     os.makedirs(out_dir, exist_ok=True)
     manifest_path = os.path.join(out_dir, "sft_manifest.json")
 
-    from kouun.dedup import NearDuplicateFilter, clean_code_text
+    from kouun.dedup import NearDuplicateFilter, clean_code_text, is_filler_only_answer, strip_filler_prefix
     dedup_filter = NearDuplicateFilter(enabled=bool(dedup), near_dup=bool(near_dup),
                                        min_chars=min_chars)
     stats_rows: List[Dict[str, Any]] = []
@@ -382,6 +395,11 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                     text = (text or "").strip()
                     if n in _CODE_SFT_SOURCES:
                         text = clean_code_text(text)
+                    # v6.1: 「もちろんです。」等の定型先頭句は外し、定型句だけの回答は除外
+                    text = strip_filler_prefix(text)
+                    if is_filler_only_answer(text):
+                        row["skipped"] += 1
+                        continue
                     if len(text) < min_chars or len(text) > max_chars:
                         row["skipped"] += 1
                         continue

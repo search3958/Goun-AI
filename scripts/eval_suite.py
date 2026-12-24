@@ -99,6 +99,9 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
     if not os.path.exists(tok_path):
         raise FileNotFoundError(f"トークナイザが見つかりません: {tok_path}")
     device = detect_device(device_arg)
+    if device.type == "cuda":
+        from kouun.io_utils import enable_cuda_fast_paths
+        enable_cuda_fast_paths(device)
     if dtype_arg == "auto":
         dtype = torch.float16 if device.type in ("mps", "cuda") else torch.float32
     else:

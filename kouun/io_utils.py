@@ -102,6 +102,46 @@ def scaler_enabled(device: torch.device, compute_dtype: torch.dtype) -> bool:
     return device.type == "cuda" and compute_dtype == torch.float16
 
 
+def enable_cuda_fast_paths(device: Optional[torch.device] = None,
+                           force: bool = False) -> Dict[str, Any]:
+    """v6.1: CUDA 環境で安全な高速化フラグを一括有効化する。
+
+    - ``torch.backends.cuda.matmul.allow_tf32 = True`` (TF32 行列積; T4/A100 で FP32 行列積が速い)
+    - ``torch.backends.cudnn.allow_tf32 = True`` / ``torch.backends.cudnn.benchmark = True``
+      (depthwise conv の入力形は固定なのでベンチマーク選択が効く)
+    - ``torch.set_float32_matmul_precision('high')``
+    CUDA が使えない (CPU/MPS) 環境では何もしない。戻り値は適用後の状態。
+    """
+    state: Dict[str, Any] = {
+        "enabled": False, "allow_tf32": None, "cudnn_allow_tf32": None,
+        "cudnn_benchmark": None, "fp32_matmul_precision": None,
+    }
+    use_cuda = bool(force) or (device is not None and getattr(device, "type", None) == "cuda") \
+        or torch.cuda.is_available()
+    if not use_cuda:
+        return state
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        state["allow_tf32"] = bool(torch.backends.cuda.matmul.allow_tf32)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+            state["cudnn_allow_tf32"] = bool(getattr(torch.backends.cudnn, "allow_tf32", False))
+            state["cudnn_benchmark"] = bool(getattr(torch.backends.cudnn, "benchmark", False))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        torch.set_float32_matmul_precision("high")
+        state["fp32_matmul_precision"] = torch.get_float32_matmul_precision()
+    except Exception:  # noqa: BLE001
+        pass
+    state["enabled"] = bool(state["allow_tf32"] or state["cudnn_benchmark"] or state["fp32_matmul_precision"])
+    return state
+
+
 # ---------------------------------------------------------------------------
 # FP32 固定パラメータ (router / norm / sink / SSM 統計)
 # ---------------------------------------------------------------------------

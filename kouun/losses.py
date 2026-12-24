@@ -207,12 +207,16 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
         wden = lf.new_zeros(())
         if weighted or ul_on:
             if weighted:
-                w_eff = torch.ones_like(raw) if ws is None else ws
                 if sel_on:
-                    sel_w = 1.0 - sel_alpha * torch.exp(-raw.detach().clamp(max=30.0))
-                    sel_w = torch.where(vs, sel_w, torch.zeros_like(sel_w))
-                    w_eff = sel_w if ws is None else (ws * sel_w)
-                ce_s = (raw * w_eff).sum()
+                    w_eff = 1.0 - sel_alpha * torch.exp(-raw.detach().clamp(max=30.0))
+                    w_eff = torch.where(vs, w_eff, torch.zeros_like(w_eff))
+                    if ws is not None:
+                        w_eff.mul_(ws)          # 追加テンソルを増やさない
+                elif ws is not None:
+                    w_eff = ws
+                else:
+                    w_eff = torch.ones_like(raw)
+                ce_s = raw.mul_(w_eff).sum()    # raw はこの後使わないので in-place (省メモリ)
                 wden = w_eff.sum()
             else:
                 ce_s = ce_tok.sum()

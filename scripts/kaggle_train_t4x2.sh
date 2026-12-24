@@ -2,12 +2,14 @@
 # =============================================================================
 # 孤雲LLM (Goun-AI) — Kaggle T4×2 節約 DDP 学習スクリプト
 #
-#   v6: 10分プリセット (--ten-min / TEN_MIN=1) を追加。前処理 (コーパス/SFT/トークナイザ) は
+#   v6.1: 10分プリセット (--ten-min / TEN_MIN=1) を追加。前処理 (コーパス/SFT/トークナイザ) は、
 #   別枠で、学習ループだけを TIME_LIMIT=600 秒に収める設計です。
-#     TIME_LIMIT=600 / LR=1.0e-3 / LR_SCHEDULE=wsd (終盤 cooldown WSD_DECAY_FRAC=0.35) /
-#     WARMUP_FRAC=0.03 (短い warmup) / EMA_DECAY=0.985・EMA_EVERY=4 (軽量 EMA) /
-#     MTP_WEIGHT_END=0.05 (MTP 重み早期減衰) / PROGRESSIVE_SEQLEN=64,128,256 /
-#     SELECTIVE_LOSS_ALPHA=0.2 / DIFFICULTY_SAMPLING=auto / DATA_PREFETCH=auto /
+#     STEPS=0 (予定ステップなし・経過時間割合 elapsed/time_limit を唯一の進捗基準にし、
+#               時間の 100% を LR/WSD/SFT/EMA/MTP のスケジュールに使い切る)
+#     SEQ_LEN=256 固定 / PROGRESSIVE_SEQLEN=off (seq64 区間の tok/s 低下を回避)
+#     LR=1.2e-3 / WSD_DECAY_FRAC=0.35 / WARMUP_FRAC=0.02 / MTP_WEIGHT_END=0.02
+#     EMA_DECAY=0.985 / EMA_EVERY=4 / EMA_START_FRAC=0.70 / MICRO_BATCH=32 (T4 15GB の安全上限)
+#     SELECTIVE_LOSS_ALPHA=0.2 / DIFFICULTY_SAMPLING=auto / DATA_PREFETCH=auto
 #     SFT は知識解説・自然日本語対話・実用コード説明に寄せたソースと比率を使用
 #
 #   キャッシュ (--cache-dir / CACHE_DIR): 前処理結果 (corpus / sft / tokenizer) を Kaggle Dataset に
@@ -170,7 +172,7 @@ usage() {
 既定値（環境変数でも指定可・コマンドライン引数が優先）:
   PROFILE=starter       多ソースコーパスの量 (starter ~150MB | standard ~750MB | large ~2.2GB)
   PRESET=0.1b           モデル規模プリセット (v5 既定 0.1b。0.05b も利用可)
-  STEPS=6000            この実行での最大 step 数（TIME_LIMIT で早く止まることもあり）
+  STEPS=6000            この実行での最大 step 数（0 で予定ステップなし: TIME_LIMIT まで経過時間割合だけで進捗）
   TIME_LIMIT=2400       学習ループの壁時計上限 秒（既定 40 分。到達したら安全停止して保存）
   FINAL_SAVE_DTYPE=float16  保存時の重み dtype
   VOCAB_SIZE=16384      トークナイザ語彙サイズ上限
@@ -221,7 +223,7 @@ usage() {
 オプション:
   --profile <p>          starter | standard | large
   --preset <p>           モデル規模 (既定 0.1b)
-  --steps <N>            この実行での最大 step 数 (既定 6000)
+  --steps <N>            この実行での最大 step 数 (既定 6000; 0 で時間主導・--time-limit 必須)
   --time-limit <sec>     壁時計上限 秒 (既定 2400 = 40 分; 0 で無制限)
   --final-save-dtype <d> float16 (既定) | bfloat16 | float32
   --vocab-size <N>       トークナイザ語彙サイズ上限 (既定 16384)
@@ -253,10 +255,10 @@ usage() {
   -h, --help             このヘルプ
 
 v6 オプション (--ten-min で一括設定可):
-  --ten-min              10分プリセット: TIME_LIMIT=600, LR=1.0e-3, warmup_frac=0.03,
-                         終盤 cooldown (wsd_decay_frac=0.35), ema_decay=0.985 / ema_every=4,
-                         mtp_weight_end=0.05, progressive_seqlen=64,128,256,
-                         selective_loss_alpha=0.2, difficulty_sampling=auto,
+  --ten-min              10分プリセット: TIME_LIMIT=600, STEPS=0 (時間主導・予定ステップなし), SEQ_LEN=256 固定,
+                         PROGRESSIVE_SEQLEN=off, LR=1.2e-3, warmup_frac=0.02, wsd_decay_frac=0.35,
+                         ema_decay=0.985 / ema_every=4, mtp_weight_end=0.02,
+                         selective_loss_alpha=0.2, difficulty_sampling=auto, MICRO_BATCH=32,
                          SFT/corpus 比率を知識解説・自然日本語対話・実用コード説明寄りに調整
   --cache-dir <dir>      前処理キャッシュのフォルダ。レイアウト:
                            <dir>/corpus/manifest.json, <dir>/sft/sft.jsonl, <dir>/tokenizer.json
@@ -302,30 +304,30 @@ need_value() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --profile)          need_value "$1" "$#"; PROFILE="$2"; shift ;;
-    --profile=*)        PROFILE="${1#*=}" ;;
-    --preset)           need_value "$1" "$#"; PRESET="$2"; shift ;;
-    --preset=*)         PRESET="${1#*=}" ;;
-    --steps)            need_value "$1" "$#"; STEPS="$2"; shift ;;
-    --steps=*)          STEPS="${1#*=}" ;;
-    --time-limit)       need_value "$1" "$#"; TIME_LIMIT="$2"; shift ;;
-    --time-limit=*)     TIME_LIMIT="${1#*=}" ;;
-    --final-save-dtype) need_value "$1" "$#"; FINAL_SAVE_DTYPE="$2"; shift ;;
-    --final-save-dtype=*) FINAL_SAVE_DTYPE="${1#*=}" ;;
-    --vocab-size)       need_value "$1" "$#"; VOCAB_SIZE="$2"; shift ;;
-    --vocab-size=*)     VOCAB_SIZE="${1#*=}" ;;
-    --micro-batch)      need_value "$1" "$#"; MICRO_BATCH="$2"; shift ;;
-    --micro-batch=*)    MICRO_BATCH="${1#*=}" ;;
-    --grad-accum)       need_value "$1" "$#"; GRAD_ACCUM="$2"; shift ;;
-    --grad-accum=*)     GRAD_ACCUM="${1#*=}" ;;
-    --seq-len)          need_value "$1" "$#"; SEQ_LEN="$2"; shift ;;
-    --seq-len=*)        SEQ_LEN="${1#*=}" ;;
-    --save-every)       need_value "$1" "$#"; SAVE_EVERY="$2"; shift ;;
-    --save-every=*)     SAVE_EVERY="${1#*=}" ;;
+    --profile)          need_value "$1" "$#"; PROFILE="$2"; shift ; mark_set PROFILE ;;
+    --profile=*)        PROFILE="${1#*=}" ; mark_set PROFILE ;;
+    --preset)           need_value "$1" "$#"; PRESET="$2"; shift ; mark_set PRESET ;;
+    --preset=*)         PRESET="${1#*=}" ; mark_set PRESET ;;
+    --steps)            need_value "$1" "$#"; STEPS="$2"; shift ; mark_set STEPS ;;
+    --steps=*)          STEPS="${1#*=}" ; mark_set STEPS ;;
+    --time-limit)       need_value "$1" "$#"; TIME_LIMIT="$2"; shift ; mark_set TIME_LIMIT ;;
+    --time-limit=*)     TIME_LIMIT="${1#*=}" ; mark_set TIME_LIMIT ;;
+    --final-save-dtype) need_value "$1" "$#"; FINAL_SAVE_DTYPE="$2"; shift ; mark_set FINAL_SAVE_DTYPE ;;
+    --final-save-dtype=*) FINAL_SAVE_DTYPE="${1#*=}" ; mark_set FINAL_SAVE_DTYPE ;;
+    --vocab-size)       need_value "$1" "$#"; VOCAB_SIZE="$2"; shift ; mark_set VOCAB_SIZE ;;
+    --vocab-size=*)     VOCAB_SIZE="${1#*=}" ; mark_set VOCAB_SIZE ;;
+    --micro-batch)      need_value "$1" "$#"; MICRO_BATCH="$2"; shift ; mark_set MICRO_BATCH ;;
+    --micro-batch=*)    MICRO_BATCH="${1#*=}" ; mark_set MICRO_BATCH ;;
+    --grad-accum)       need_value "$1" "$#"; GRAD_ACCUM="$2"; shift ; mark_set GRAD_ACCUM ;;
+    --grad-accum=*)     GRAD_ACCUM="${1#*=}" ; mark_set GRAD_ACCUM ;;
+    --seq-len)          need_value "$1" "$#"; SEQ_LEN="$2"; shift ; mark_set SEQ_LEN ;;
+    --seq-len=*)        SEQ_LEN="${1#*=}" ; mark_set SEQ_LEN ;;
+    --save-every)       need_value "$1" "$#"; SAVE_EVERY="$2"; shift ; mark_set SAVE_EVERY ;;
+    --save-every=*)     SAVE_EVERY="${1#*=}" ; mark_set SAVE_EVERY ;;
     --xuexi-ratio)      need_value "$1" "$#"; XUEXI_MAX_RATIO="$2"; shift ;;
     --xuexi-ratio=*)    XUEXI_MAX_RATIO="${1#*=}" ;;
-    --lr)               need_value "$1" "$#"; LR="$2"; shift ;;
-    --lr=*)             LR="${1#*=}" ;;
+    --lr)               need_value "$1" "$#"; LR="$2"; shift ; mark_set LR ;;
+    --lr=*)             LR="${1#*=}" ; mark_set LR ;;
     --lr-schedule-unit) need_value "$1" "$#"; LR_SCHEDULE_UNIT="$2"; shift ;;
     --lr-schedule-unit=*) LR_SCHEDULE_UNIT="${1#*=}" ;;
     --curriculum)       need_value "$1" "$#"; CURRICULUM="$2"; shift ;;
@@ -344,8 +346,8 @@ while [[ $# -gt 0 ]]; do
     --no-eval-suite)    EVAL_SUITE=0 ;;
     --optimizer)        need_value "$1" "$#"; OPTIMIZER="$2"; shift ;;
     --optimizer=*)      OPTIMIZER="${1#*=}" ;;
-    --lr-schedule)      need_value "$1" "$#"; LR_SCHEDULE="$2"; shift ;;
-    --lr-schedule=*)    LR_SCHEDULE="${1#*=}" ;;
+    --lr-schedule)      need_value "$1" "$#"; LR_SCHEDULE="$2"; shift ; mark_set LR_SCHEDULE ;;
+    --lr-schedule=*)    LR_SCHEDULE="${1#*=}" ; mark_set LR_SCHEDULE ;;
     --z-loss)           need_value "$1" "$#"; Z_LOSS="$2"; shift ;;
     --z-loss=*)         Z_LOSS="${1#*=}" ;;
     --ema)              EMA=1 ;;
@@ -421,17 +423,28 @@ case "$SAVE_STATE" in auto|on|off) ;; *) die "未知の --save-state: $SAVE_STAT
 # ===========================================================================
 if [[ "$TEN_MIN" == "1" ]]; then
   is_set TIME_LIMIT || TIME_LIMIT=600
-  is_set LR || LR=1.0e-3
+  # v6.1: 予定ステップなし (elapsed/time_limit を唯一の進捗基準にする。誤解を招く /6000 分母をやめる)
+  is_set STEPS || STEPS=0
+  # v6.1: SEQ_LEN=256 固定 & PROGRESSIVE_SEQLEN=off — 前回実走で seq64 区間 (steps 0-605) が
+  #   tok/s を落とした (9.11M vs v5 10.50M)。seq256 固定で同じ 600s のトークン数を最大化する。
+  is_set SEQ_LEN || SEQ_LEN=256
+  is_set PROGRESSIVE_SEQLEN || PROGRESSIVE_SEQLEN="off"
+  # LR=1.2e-3: v6 実走で LR=1.0e-3 のとき gnorm 0.65-0.70 / skipped=0 と余裕があった。
+  #   10分で学習量を稼ぐため +20%。崩れるようなら 1.0e-3 に戻す。
+  is_set LR || LR=1.2e-3
   is_set LR_SCHEDULE || LR_SCHEDULE=wsd
+  # cooldown 35% は前回実走で loss が順調に落ちたので維持。warmup は 3%→2% に短縮して安定区間を稼ぐ。
   is_set WSD_DECAY_FRAC || WSD_DECAY_FRAC=0.35
-  is_set WARMUP_FRAC || WARMUP_FRAC=0.03
+  is_set WARMUP_FRAC || WARMUP_FRAC=0.02
   is_set EMA_DECAY || EMA_DECAY=0.985
   is_set EMA_EVERY || EMA_EVERY=4
   is_set EMA_START_FRAC || EMA_START_FRAC=0.70
-  is_set MTP_WEIGHT_END || MTP_WEIGHT_END=0.05
-  is_set PROGRESSIVE_SEQLEN || PROGRESSIVE_SEQLEN="64,128,256"
+  # MTP は LM より難しく終盤も loss が高い (実走 mtp 4.11 vs lm 4.20)。0.05→0.02 で最終盤は LM に集中。
+  is_set MTP_WEIGHT_END || MTP_WEIGHT_END=0.02
   is_set SELECTIVE_LOSS_ALPHA || SELECTIVE_LOSS_ALPHA=0.2
   is_set DIFFICULTY_SAMPLING || DIFFICULTY_SAMPLING=auto
+  # MICRO_BATCH は 32 のまま (seq256・mb32 で VRAM peak 10.84GB / T4 15GB を実測済み。
+  #   40 に上げると OOM 時に 24 へ落ちるリスクがあり、32 が安全上限)。
   is_set SAVE_EVERY || SAVE_EVERY=100
   is_set SFT_FRAC || SFT_FRAC=0.20
   is_set SFT_RATIO || SFT_RATIO=0.7
@@ -440,7 +453,7 @@ if [[ "$TEN_MIN" == "1" ]]; then
   is_set CORPUS_WEIGHTS || CORPUS_WEIGHTS="wiki_ja=36,fineweb_ja=28,oasst_ja=18,jp_qa_reasoning=12,jp_curated_chat=10,dolly_ja=8,wiki_en=8,fineweb_edu=10,code_ja=5,stack_python=3,code_en=2,oasst_en=6,dolly_en=4,alpaca_en=5,smol_smoltalk=6,gsm8k_en=2,tinystories=1"
   # 10分プリセットで VOCAB_SIZE は 16384 維持 (scripts/check_vocab_fertility.py の実測根拠)
   is_set VOCAB_SIZE || VOCAB_SIZE=16384
-  echo "[ten-min] TIME_LIMIT=$TIME_LIMIT LR=$LR warmup_frac=$WARMUP_FRAC ema_decay=$EMA_DECAY ema_every=$EMA_EVERY mtp_weight_end=$MTP_WEIGHT_END progressive=$PROGRESSIVE_SEQLEN selective=$SELECTIVE_LOSS_ALPHA difficulty=$DIFFICULTY_SAMPLING"
+  echo "[ten-min] TIME_LIMIT=$TIME_LIMIT STEPS=$STEPS SEQ_LEN=$SEQ_LEN LR=$LR warmup_frac=$WARMUP_FRAC ema_decay=$EMA_DECAY ema_every=$EMA_EVERY mtp_weight_end=$MTP_WEIGHT_END progressive=$PROGRESSIVE_SEQLEN selective=$SELECTIVE_LOSS_ALPHA difficulty=$DIFFICULTY_SAMPLING"
 fi
 
 # ===========================================================================
@@ -474,7 +487,7 @@ command -v "$PY" >/dev/null 2>&1 || die "python が見つかりません"
 echo "===== 孤雲LLM Kaggle T4×2 節約 DDP 学習 ====="
 echo "  profile          : $PROFILE"
 echo "  preset           : $PRESET"
-echo "  steps (この実行) : $STEPS"
+echo "  steps (この実行) : $STEPS $( [[ "$STEPS" -le 0 ]] && echo '(予定なし: time-limit まで毎ステップ最高品質)' || echo '' )"
 echo "  time-limit       : ${TIME_LIMIT}s ($(( TIME_LIMIT / 60 )) 分) ※ 0=無制限"
 echo "  final-save-dtype : $FINAL_SAVE_DTYPE"
 echo "  vocab-size       : $VOCAB_SIZE"

@@ -98,12 +98,18 @@ class TrainOptionsAndE2ETest(unittest.TestCase):
             # corpus だけで 784/2 程度... ここでは xuexi の元トークン数より大幅に少ないことを確認
             self.assertLess(flat.size, 2000)
 
-            # chat.py が自動でキャッシュ経路を使う
+            # v6.1: chat.py は既定でキャッシュ OFF (--cache を明示したときだけ有効)
             res = run([sys.executable, str(ROOT / "scripts" / "chat.py"), "--bundle", str(out),
                        "--prompt", "こんにちは", "--max-new-tokens", "8", "--temperature", "0"])
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("cache=off (default; --cache で有効)", res.stdout + res.stderr)
+            # --cache で KV+Mamba キャッシュ経路
+            res = run([sys.executable, str(ROOT / "scripts" / "chat.py"), "--bundle", str(out),
+                       "--prompt", "こんにちは", "--max-new-tokens", "8", "--temperature", "0",
+                       "--cache"])
+            self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("cache=on (KV+Mamba state)", res.stdout + res.stderr)
-            # --no-cache で従来経路
+            # --no-cache は互換のため明示 OFF として受け付ける
             res = run([sys.executable, str(ROOT / "scripts" / "chat.py"), "--bundle", str(out),
                        "--prompt", "こんにちは", "--max-new-tokens", "8", "--temperature", "0",
                        "--no-cache"])

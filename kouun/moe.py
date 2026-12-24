@@ -77,6 +77,28 @@ def _device_bincount(idx: torch.Tensor, n: int) -> torch.Tensor:
     return torch.zeros(n, dtype=torch.int64, device=idx.device).scatter_add_(0, idx, ones)
 
 
+# v6.1: token 割り当て index [0,0,..,1,1,..] を (N,k,device) ごとにキャッシュして毎 forward の
+# arange + repeat_interleave を省く (読み取り専用テンソル)。
+_TOKEN_ARANGE_CACHE: dict = {}
+
+
+def _token_arange(n_tokens: int, k: int, device: torch.device) -> torch.Tensor:
+    key = (int(n_tokens), int(k), str(device))
+    cached = _TOKEN_ARANGE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        # 推論 (inference_mode) 中に作っても学習の autograd で使える普通のテンソルにする
+        with torch.inference_mode(False):
+            out = torch.arange(int(n_tokens), device=device, dtype=torch.int64).repeat_interleave(int(k))
+    except Exception:  # noqa: BLE001
+        out = torch.arange(int(n_tokens), device=device, dtype=torch.int64).repeat_interleave(int(k))
+    if len(_TOKEN_ARANGE_CACHE) > 64:
+        _TOKEN_ARANGE_CACHE.clear()
+    _TOKEN_ARANGE_CACHE[key] = out
+    return out
+
+
 def _group_sort(flat_e: torch.Tensor, flat_w: torch.Tensor, n_experts: int):
     """割り当て (expert, weight) を expert 昇順・重み降順に並べる。
 
@@ -309,7 +331,7 @@ def _padded_buffers(flat: torch.Tensor, topk_idx: torch.Tensor, topk_weight: tor
     k = top_k
     flat_e = topk_idx.reshape(-1)
     flat_w = topk_weight.reshape(-1).float()
-    tok_ids = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
+    tok_ids = _token_arange(N, k, flat.device)
     order, e_sorted, pos, counts = _group_sort(flat_e, flat_w, n_experts)
     keep = pos < cap
     sel = order[keep]
@@ -566,18 +588,20 @@ class DeepSeekMoE(nn.Module):
         k = self.top_k
         dtype = out.dtype
         if use_cpu_path is None:
-            use_cpu_path = flat.device.type == "cpu"
+            # v6.1: CPU でも top-k gather bmm 経路の方が速い (実測 74us → 60us/層)。
+            # 旧 Python ループは use_cpu_path=True を明示したときだけ使う。
+            use_cpu_path = False
         if use_cpu_path:
             idx_list = topk_idx.reshape(-1).tolist()
             w_all = topk_weight.reshape(-1)
-            tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k).tolist()
+            tok = _token_arange(N, k, flat.device).tolist()
             for j, e in enumerate(idx_list):
                 tj = int(tok[j])
                 y = self.experts.expert_forward(int(e), flat[tj:tj + 1])
                 out = out.index_add(0, torch.tensor([tj], dtype=torch.int64), (y * w_all[j].to(y.dtype)).to(dtype))
             return out
         idx = topk_idx.reshape(-1)                                  # [M]
-        tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
+        tok = _token_arange(N, k, flat.device)
         x_sel = flat.index_select(0, tok).unsqueeze(1)              # [M, 1, D]
         gate_up, down = self._packed_weights(_expert_compute_dtype(flat))
         h = torch.bmm(x_sel, gate_up.index_select(0, idx))          # [M, 1, 2F]
@@ -997,7 +1021,7 @@ class LoRAMoE(nn.Module):
         k = self.top_k
         dtype = out.dtype
         idx = topk_idx.reshape(-1)                                   # [M]
-        tok = torch.arange(N, device=flat.device, dtype=torch.int64).repeat_interleave(k)
+        tok = _token_arange(N, k, flat.device)
         x_sel = flat.index_select(0, tok).unsqueeze(1)               # [M, 1, D]
         dt = _expert_compute_dtype(flat)
         a_param = self._lora_cast(self.lora_A, dt)
@@ -1200,7 +1224,7 @@ class SplitDimMoE(nn.Module):
         cap = max(1, min(int(cap), N * k))
         flat_e = idx.reshape(-1)
         flat_w = w.reshape(-1).float()
-        tok_ids = torch.arange(N, device=xh.device, dtype=torch.int64).repeat_interleave(k)
+        tok_ids = _token_arange(N, k, xh.device)
         order, e_sorted, pos, _counts = _group_sort(flat_e, flat_w, E)
         keep = pos < cap
         sel = order[keep]
@@ -1224,7 +1248,7 @@ class SplitDimMoE(nn.Module):
         N = xh.shape[0]
         k = self.top_k
         flat_i = idx.reshape(-1)
-        tok = torch.arange(N, device=xh.device, dtype=torch.int64).repeat_interleave(k)
+        tok = _token_arange(N, k, xh.device)
         dtype = _expert_compute_dtype(xh)
         gu, dn = _packed_weights_of(self.experts[head], dtype)
         x_sel = xh.index_select(0, tok).unsqueeze(1)

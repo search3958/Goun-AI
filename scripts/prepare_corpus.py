@@ -65,6 +65,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -317,8 +318,13 @@ def _format_oasst_ja(record: Any, text_field: Optional[str] = None) -> Optional[
     return "\n\n".join(blocks) if blocks else None
 
 
-def _format_messages_pairs_text(record: Any) -> Optional[str]:
-    """messages / conversations (user→assistant) を ## 指示/## 回答 の連続に整形する。"""
+def _format_messages_pairs_text(record: Any, text_field: Optional[str] = None) -> Optional[str]:
+    """messages / conversations (user→assistant) を ## 指示/## 回答 の連続に整形する。
+
+    v6.1: ``text_field`` は extractor 共通シグネチャ (record, text_field) を満たすためだけの引数
+    (未使用)。v6 ではこの引数が無く、extract_record_text の 2 引数呼び出しが TypeError になって
+    ``exhausted: 0 docs`` になっていた。
+    """
     from kouun.data import format_qa
 
     if not isinstance(record, dict):
@@ -350,8 +356,40 @@ def _format_messages_pairs_text(record: Any) -> Optional[str]:
     return "\n\n".join(blocks) if blocks else None
 
 
-def _format_gsm8k_text(record: Any) -> Optional[str]:
-    """GSM8K の question/answer を整形 (<<...>> 注釈と #### を読みやすく)。"""
+_GSM_ANNOT_RE = re.compile(r"<<([^<>]+)>>(\d[\d.,]*)?")
+
+
+def _gsm_inner(inner: str) -> str:
+    if "=" in inner:
+        expr, val = inner.rsplit("=", 1)
+        return f"{expr.strip()} = {val.strip()}"
+    return inner.strip()
+
+
+def _gsm_annot_sub(m) -> str:
+    """v6.1: GSM8K の <<式=値>>値 注釈を読みやすい形にする。
+
+    標準 GSM8K は ``48/2 = <<48/2=24>>24 clips`` のように注釈の直後に同じ値が続く。
+    ``<<...>>`` を単純に ``式 = 値`` に置換すると ``48/2 = 2424`` と値が重複するため、
+    直後の値が注釈内の値と一致するときは値だけ残す。
+    """
+    inner = m.group(1)
+    tail = m.group(2)
+    if "=" in inner:
+        expr, val = inner.rsplit("=", 1)
+        val_s = val.strip()
+        if tail is not None and tail.strip() == val_s:
+            return val_s
+        return f"{expr.strip()} = {val_s}"
+    return inner.strip()
+
+
+def _format_gsm8k_text(record: Any, text_field: Optional[str] = None) -> Optional[str]:
+    """GSM8K の question/answer を整形 (<<...>> 注釈と #### を読みやすく)。
+
+    v6.1: ``text_field`` は共通シグネチャ (record, text_field) 用の未使用引数
+    (v6 では不足していて prepare_corpus 側だけ 0 docs になっていた)。
+    """
     from kouun.data import format_qa
 
     if not isinstance(record, dict):
@@ -360,17 +398,9 @@ def _format_gsm8k_text(record: Any) -> Optional[str]:
     a = record.get("answer")
     if not isinstance(q, str) or not isinstance(a, str) or not q.strip() or not a.strip():
         return None
-    import re as _re
-    a = _re.sub(r"<<([^<>]+)>>", lambda m: _gsm_inner(m.group(1)), a)
+    a = _GSM_ANNOT_RE.sub(_gsm_annot_sub, a)
     a = a.replace("####", "The answer is").strip()
     return format_qa(q.strip(), a)
-
-
-def _gsm_inner(inner: str) -> str:
-    if "=" in inner:
-        expr, val = inner.rsplit("=", 1)
-        return f"{expr.strip()} = {val.strip()}"
-    return inner.strip()
 
 
 EXTRACTORS: Dict[str, Callable[[Any, Optional[str]], Optional[str]]] = {
@@ -639,11 +669,13 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
         try:
             with open(out_jsonl, "w", encoding="utf-8") as f:
                 last_log = time.time()
-                from kouun.dedup import clean_code_text
+                from kouun.dedup import clean_code_text, strip_filler_prefix
                 clean_code = bool(item.get("clean_code", False))
                 for text in iter_source_texts(ds, item):
                     if clean_code:
                         text = clean_code_text(text)
+                    # v6.1: 「もちろんです。」等の低情報量な定型先頭句を整える (本文が続く場合だけ)
+                    text = strip_filler_prefix(text)
                     if not text or len(text) < min_chars:
                         skipped_short += 1
                         continue
