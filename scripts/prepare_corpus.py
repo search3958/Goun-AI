@@ -143,6 +143,7 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "url": "https://huggingface.co/datasets/ml6team/the-stack-smol-python",
         "description": "Python の実コード (the-stack-smol-python)",
         "weight": 3.0,
+        "clean_code": True,
     },
     "code_ja": {
         "dataset": "ronantakizawa/python-code-instructions-japanese",
@@ -154,6 +155,7 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "url": "https://huggingface.co/datasets/ronantakizawa/python-code-instructions-japanese",
         "description": "日本語のコード指示→回答ペア（## 指示 … ## 回答 に整形）",
         "weight": 3.0,
+        "clean_code": True,
     },
     "oasst_ja": {
         "dataset": "llm-jp/oasst2-33k-ja",
@@ -221,6 +223,52 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         "url": "https://huggingface.co/datasets/sahil2801/CodeAlpaca-20k",
         "description": "英語のコード指示→回答 (CodeAlpaca-20k)",
         "weight": 2.0,
+        "clean_code": True,
+    },
+    # ---- v6: 外部の高品質 JA/EN データセット (非 gated / 配布向きライセンスを HF API・datasets-server で実在確認済み 2026-12-24) ----
+    "jp_qa_reasoning": {
+        "dataset": "hotchpotch/japanese-qa-reasoning-100k",
+        "config": None,
+        "split": "train",
+        "text_field": None,
+        "extractor": "qa",
+        "license": "ODC-By 1.0",
+        "url": "https://huggingface.co/datasets/hotchpotch/japanese-qa-reasoning-100k",
+        "description": "自然な日本語 Q&A 100k (question/answer; ODC-By, gated=false)",
+        "weight": 8.0,
+    },
+    "jp_curated_chat": {
+        "dataset": "Takenoko12345678/Japanese-SFT-Tengentoppa-Curated-12K",
+        "config": None,
+        "split": "train",
+        "text_field": None,
+        "extractor": "messages_pairs",
+        "license": "CC-BY-4.0",
+        "url": "https://huggingface.co/datasets/Takenoko12345678/Japanese-SFT-Tengentoppa-Curated-12K",
+        "description": "厳選された自然な日本語チャット (messages; CC-BY-4.0, gated=false)",
+        "weight": 5.0,
+    },
+    "smol_smoltalk": {
+        "dataset": "HuggingFaceTB/smol-smoltalk",
+        "config": None,
+        "split": "train",
+        "text_field": None,
+        "extractor": "messages_pairs",
+        "license": "Apache-2.0",
+        "url": "https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk",
+        "description": "高品質英語対話 484k (messages; Apache-2.0, gated=false)",
+        "weight": 6.0,
+    },
+    "gsm8k_en": {
+        "dataset": "openai/gsm8k",
+        "config": "main",
+        "split": "train",
+        "text_field": None,
+        "extractor": "gsm8k",
+        "license": "MIT",
+        "url": "https://huggingface.co/datasets/openai/gsm8k",
+        "description": "英語の短い数学文章題 (GSM8K main; MIT, gated=false)",
+        "weight": 1.5,
     },
 }
 
@@ -269,10 +317,68 @@ def _format_oasst_ja(record: Any, text_field: Optional[str] = None) -> Optional[
     return "\n\n".join(blocks) if blocks else None
 
 
+def _format_messages_pairs_text(record: Any) -> Optional[str]:
+    """messages / conversations (user→assistant) を ## 指示/## 回答 の連続に整形する。"""
+    from kouun.data import format_qa
+
+    if not isinstance(record, dict):
+        return None
+    conv = record.get("messages") or record.get("conversations") or []
+    if not isinstance(conv, list):
+        return None
+    blocks: List[str] = []
+    pending: Optional[str] = None
+    for turn in conv:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role", turn.get("from", ""))).lower()
+        content = turn.get("content", turn.get("value", ""))
+        if isinstance(content, list):
+            content = "\n".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in content)
+        if not isinstance(content, str):
+            continue
+        content = content.strip()
+        if not content:
+            continue
+        if role in ("user", "human", "prompter"):
+            pending = content
+        elif role in ("assistant", "gpt", "bot") and pending:
+            blocks.append(format_qa(pending, content))
+            pending = None
+            if len(blocks) >= 4:
+                break
+    return "\n\n".join(blocks) if blocks else None
+
+
+def _format_gsm8k_text(record: Any) -> Optional[str]:
+    """GSM8K の question/answer を整形 (<<...>> 注釈と #### を読みやすく)。"""
+    from kouun.data import format_qa
+
+    if not isinstance(record, dict):
+        return None
+    q = record.get("question")
+    a = record.get("answer")
+    if not isinstance(q, str) or not isinstance(a, str) or not q.strip() or not a.strip():
+        return None
+    import re as _re
+    a = _re.sub(r"<<([^<>]+)>>", lambda m: _gsm_inner(m.group(1)), a)
+    a = a.replace("####", "The answer is").strip()
+    return format_qa(q.strip(), a)
+
+
+def _gsm_inner(inner: str) -> str:
+    if "=" in inner:
+        expr, val = inner.rsplit("=", 1)
+        return f"{expr.strip()} = {val.strip()}"
+    return inner.strip()
+
+
 EXTRACTORS: Dict[str, Callable[[Any, Optional[str]], Optional[str]]] = {
     "text": _extract_qa,
     "qa": _extract_qa,
     "oasst_ja": _format_oasst_ja,
+    "messages_pairs": _format_messages_pairs_text,
+    "gsm8k": _format_gsm8k_text,
 }
 
 
@@ -533,7 +639,11 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
         try:
             with open(out_jsonl, "w", encoding="utf-8") as f:
                 last_log = time.time()
+                from kouun.dedup import clean_code_text
+                clean_code = bool(item.get("clean_code", False))
                 for text in iter_source_texts(ds, item):
+                    if clean_code:
+                        text = clean_code_text(text)
                     if not text or len(text) < min_chars:
                         skipped_short += 1
                         continue

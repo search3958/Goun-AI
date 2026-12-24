@@ -26,6 +26,7 @@ v4 Packed MoE:
 """
 from __future__ import annotations
 
+import copy
 import math
 from typing import TYPE_CHECKING, Optional
 
@@ -349,27 +350,23 @@ class MoERouter(nn.Module):
         self.register_buffer("e_score_correction_bias", torch.zeros(self.n_routed, dtype=torch.float32))
         nn.init.normal_(self.weight, mean=0.0, std=0.02)
 
-    def forward(self, x: torch.Tensor, k: Optional[int] = None):
-        """x: [N, D] (任意の先頭次元で flatten 済み)。
-
-        - softmax モード: (topk_idx [N,k] int64, topk_weight [N,k] fp32)
-        - relu モード (ReMoE): 密ゲート行列 gate [N, E] fp32（0 の専門家は計算スキップ）
-        k を渡すと選択数を top_k の代わりに k にする（Compute Controller 用）。
-        """
-        if self.router_mode == "relu":
-            return self.forward_relu(x)
-        top_k = self.top_k if k is None else int(k)
+    def scores(self, x: torch.Tensor) -> torch.Tensor:
+        """全 expert の sigmoid スコア [N, E] FP32 (bias なし・v6 Momentum Router 用)。"""
         with autocast_disabled(x.device):
             xf = x if x.dtype == torch.float32 else x.float()
             logits = F.linear(xf, self.weight)                       # [N, E] FP32
-            scores = torch.sigmoid(logits)                           # [N, E] FP32
-            scores_for_choice = scores + self.e_score_correction_bias
+            return torch.sigmoid(logits)                             # [N, E] FP32
 
+    def select_from_scores(self, scores: torch.Tensor, k: Optional[int] = None):
+        """スコア行列 [N, E] から group-limited top-k を選ぶ (bias は選択のみに使用)。"""
+        top_k = self.top_k if k is None else int(k)
+        with autocast_disabled(scores.device):
             N = scores.shape[0]
+            scores_for_choice = scores + self.e_score_correction_bias
             g = scores_for_choice.view(N, self.n_groups, self.group_size)
             group_scores = g.topk(2, dim=-1).values.sum(dim=-1)      # [N, G]
             group_idx = group_scores.topk(self.top_k_groups, dim=-1).indices  # [N, Kg]
-            group_mask = torch.zeros(N, self.n_groups, dtype=torch.bool, device=x.device)
+            group_mask = torch.zeros(N, self.n_groups, dtype=torch.bool, device=scores.device)
             group_mask.scatter_(1, group_idx, True)
             expert_mask = group_mask.unsqueeze(-1).expand(N, self.n_groups, self.group_size).reshape(N, self.n_routed)
 
@@ -381,6 +378,18 @@ class MoERouter(nn.Module):
                 topk_weight = topk_weight / (topk_weight.sum(dim=-1, keepdim=True) + 1e-20)
             topk_weight = topk_weight * self.scaling
         return topk_idx, topk_weight
+
+    def forward(self, x: torch.Tensor, k: Optional[int] = None):
+        """x: [N, D] (任意の先頭次元で flatten 済み)。
+
+        - softmax モード: (topk_idx [N,k] int64, topk_weight [N,k] fp32)
+        - relu モード (ReMoE): 密ゲート行列 gate [N, E] fp32（0 の専門家は計算スキップ）
+        k を渡すと選択数を top_k の代わりに k にする（Compute Controller 用）。
+        """
+        if self.router_mode == "relu":
+            return self.forward_relu(x)
+        scores = self.scores(x)
+        return self.select_from_scores(scores, k=k)
 
     def forward_relu(self, x: torch.Tensor) -> torch.Tensor:
         """ReMoE: ReLU ゲート。負のスコアは 0 になり、そのトークンは専門家を呼ばない。
@@ -492,6 +501,11 @@ class DeepSeekMoE(nn.Module):
         self.experts = PackedSwiGLUExperts(self.n_routed, cfg.d_model, cfg.expert_ff)
         self.shared_experts = SwiGLU(cfg.d_model, cfg.expert_ff * cfg.n_shared_experts)
         self.controller = ComputeController(cfg) if getattr(cfg, "compute_controller", False) else None
+        self.dynamic_topk = bool(getattr(cfg, "moe_dynamic_topk", False))
+        self.router_momentum = float(getattr(cfg, "moe_router_momentum", 0.0) or 0.0)
+        self.dynamic_easy_thr = float(getattr(cfg, "moe_dynamic_topk_easy_thr", 0.85))
+        self.dynamic_hard_thr = float(getattr(cfg, "moe_dynamic_topk_hard_thr", 0.62))
+        self.last_dynamic_stats: Optional[dict] = None
         self.last_topk_idx: Optional[torch.Tensor] = None
         self.last_load_counts: Optional[torch.Tensor] = None
         self.last_synced_load_counts: Optional[torch.Tensor] = None
@@ -698,11 +712,119 @@ class DeepSeekMoE(nn.Module):
             out = out.index_add(0, tok, (y * w.unsqueeze(-1)).to(dtype))
         return out, sel_exp
 
+    # ------------------------------------------------------ v6 routing helpers
+    def _route(self, flat: torch.Tensor, B: int, T: int, doc_ids: Optional[torch.Tensor] = None,
+               k: Optional[int] = None):
+        """v6 ⑤ Momentum Router 込みの routing。T==1 (decode) や momentum=0 は通常経路。"""
+        if self.router_momentum > 0.0 and T > 1:
+            scores = self.router.scores(flat).view(B, T, self.n_routed)
+            prev = torch.zeros_like(scores)
+            prev[:, 1:, :] = scores[:, :-1, :].detach()
+            if doc_ids is not None:
+                same = torch.ones_like(doc_ids, dtype=torch.bool)
+                same[:, 1:] = doc_ids[:, 1:] == doc_ids[:, :-1]
+                prev = prev * same.unsqueeze(-1).to(prev.dtype)
+            m = self.router_momentum
+            mixed = (1.0 - m) * scores + m * prev
+            return self.router.select_from_scores(mixed.reshape(B * T, self.n_routed), k=k)
+        return self.router(flat, k=k)
+
+    def _forward_dynamic_topk(self, x: torch.Tensor, flat: torch.Tensor, B: int, T: int, D: int,
+                              doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """v6 ③ Token-Difficulty Dynamic Top-K。
+
+        - 簡単トークン (top-1 重み >= easy_thr): 0 expert（shared expert のみ）
+        - 通常トークン (hard_thr < w < easy_thr): top-1 expert
+        - 難しいトークン (w <= hard_thr): top-2 expert
+        しきい値ゲートは sigmoid で微分可能にして router へ勾配を流す。
+        """
+        N = flat.shape[0]
+        k_max = 2 if self.top_k >= 2 else self.top_k
+        topk_idx, topk_weight = self._route(flat, B, T, doc_ids=doc_ids, k=k_max)
+        w0 = topk_weight[:, 0]
+        conf = w0.detach().float()
+        easy = conf >= self.dynamic_easy_thr
+        hard = conf <= self.dynamic_hard_thr
+        normal = ~(easy | hard)
+        tau = 20.0
+        g_easy = torch.sigmoid((conf - self.dynamic_easy_thr) * tau)
+        g_hard = torch.sigmoid((self.dynamic_hard_thr - conf) * tau)
+        g_normal = (1.0 - g_easy) * (1.0 - g_hard)
+        scale = float(self.router.scaling)
+        w0_eff = topk_weight[:, 0] * g_hard.to(topk_weight.dtype) + scale * g_normal.to(topk_weight.dtype)
+        if k_max >= 2:
+            w1_eff = topk_weight[:, 1] * g_hard.to(topk_weight.dtype)
+        else:
+            w1_eff = torch.zeros_like(w0_eff)
+        keep0 = ~easy
+        keep1 = hard & (k_max >= 2)
+        tok0 = torch.nonzero(keep0, as_tuple=False).squeeze(-1)
+        tok1 = torch.nonzero(keep1, as_tuple=False).squeeze(-1)
+        sel_tok = torch.cat([tok0, tok1], dim=0)
+        sel_exp = torch.cat([topk_idx[tok0, 0], topk_idx[tok1, 1]], dim=0) if tok1.numel() > 0 \
+            else topk_idx[tok0, 0]
+        sel_w = torch.cat([w0_eff[tok0], w1_eff[tok1]], dim=0) if tok1.numel() > 0 else w0_eff[tok0]
+        out = self.shared_experts(flat)
+        if sel_tok.numel() > 0:
+            if self.training and self.capacity_factor is not None:
+                routed = self._dynamic_dispatch_padded(flat, sel_tok, sel_exp, sel_w.float(), N, D)
+            else:
+                routed = self._dynamic_dispatch_assign(flat, sel_tok, sel_exp, sel_w.float(), N, D)
+            out = out + routed
+        if self.training:
+            self.last_topk_idx = None
+            if sel_tok.numel() > 0:
+                self.last_load_counts = _device_bincount(sel_exp.detach(), self.n_routed).to(torch.float32)
+            else:
+                self.last_load_counts = torch.zeros(self.n_routed, dtype=torch.float32, device=flat.device)
+            with torch.no_grad():
+                self.last_dynamic_stats = {
+                    "easy_frac": easy.float().mean(),
+                    "normal_frac": normal.float().mean(),
+                    "hard_frac": hard.float().mean(),
+                    "active_experts_per_token": (keep0.float() + keep1.float()).mean(),
+                }
+        return out.reshape(B, T, D).to(x.dtype)
+
+    def _dynamic_dispatch_padded(self, flat: torch.Tensor, sel_tok: torch.Tensor,
+                                 sel_exp: torch.Tensor, sel_w: torch.Tensor,
+                                 N: int, D: int) -> torch.Tensor:
+        """難易度選択済みの割り当てを [E, cap] の padded バッチで一括実行 (全 expert がグラフに乗る)。"""
+        E = self.n_routed
+        cap = max(1, min(self._capacity_for(N), int(sel_tok.numel())))
+        order, e_sorted, pos, _counts = _group_sort(sel_exp, sel_w, E)
+        keep = pos < cap
+        slot = e_sorted[keep] * cap + pos[keep]
+        buf_tok = torch.zeros(E * cap, dtype=torch.int64, device=flat.device)
+        buf_tok.scatter_(0, slot, sel_tok[keep])
+        buf_w = torch.zeros(E * cap, dtype=torch.float32, device=flat.device)
+        buf_w.scatter_(0, slot, sel_w[keep].float())
+        y = self._padded_dense(flat, buf_tok, buf_w, cap, _expert_compute_dtype(flat))
+        return flat.new_zeros(N, D).index_add(0, buf_tok, y.to(flat.dtype))
+
+    def _dynamic_dispatch_assign(self, flat: torch.Tensor, sel_tok: torch.Tensor,
+                                 sel_exp: torch.Tensor, sel_w: torch.Tensor,
+                                 N: int, D: int) -> torch.Tensor:
+        """eval / capacity 無し用: 選択された expert だけを gather bmm で実行 (落としなし)。"""
+        dtype = _expert_compute_dtype(flat)
+        gate_up, down = self._packed_weights(dtype)
+        x_sel = flat.index_select(0, sel_tok).unsqueeze(1)
+        h = torch.bmm(x_sel, gate_up.index_select(0, sel_exp))
+        g, u = h.chunk(2, dim=-1)
+        y = torch.bmm(F.silu(g) * u, down.index_select(0, sel_exp)).squeeze(1)
+        w = sel_w.to(y.dtype).unsqueeze(-1)
+        return flat.new_zeros(N, D).index_add(0, sel_tok, (y * w).to(flat.dtype))
+
     def forward(self, x: torch.Tensor, use_capacity: Optional[bool] = None,
-                moe_mode: Optional[str] = None) -> torch.Tensor:
+                moe_mode: Optional[str] = None,
+                doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, T, D = x.shape
         N = B * T
         flat = x.reshape(N, D)
+
+        if self.dynamic_topk and getattr(self.router, "router_mode", "softmax") != "relu" \
+                and self.controller is None:
+            return self._forward_dynamic_topk(x, flat, B, T, D, doc_ids=doc_ids)
 
         if getattr(self.router, "router_mode", "softmax") == "relu":
             gate = self.router(flat)                        # [N, E] dense
@@ -748,7 +870,7 @@ class DeepSeekMoE(nn.Module):
                     }
             return out.reshape(B, T, D).to(x.dtype)
 
-        topk_idx, topk_weight = self.router(flat)          # [N,k] int64, [N,k] fp32
+        topk_idx, topk_weight = self._route(flat, B, T, doc_ids=doc_ids)  # [N,k] int64, [N,k] fp32
         out = self.shared_experts(flat)                    # shared expert は常時有効
         mode = moe_mode or self.moe_mode
         if mode not in ("sparse", "capacity"):
@@ -937,7 +1059,8 @@ class LoRAMoE(nn.Module):
         return out
 
     def forward(self, x: torch.Tensor, use_capacity: Optional[bool] = None,
-                moe_mode: Optional[str] = None) -> torch.Tensor:
+                moe_mode: Optional[str] = None,
+                doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, T, D = x.shape
         N = B * T
         flat = x.reshape(N, D)
@@ -976,3 +1099,183 @@ class LoRAMoE(nn.Module):
     def extra_repr(self) -> str:
         return (f"LoRA-MoE n_lora_experts={self.n_routed}, rank={self.rank}, top_k={self.top_k}, "
                 f"base_ff={self.cfg.expert_ff}, shared={self.cfg.n_shared_experts}")
+
+
+# ===========================================================================
+# v6 ① Shared-Trunk + Micro-LoRA Experts
+# ===========================================================================
+class MicroLoRAMoE(LoRAMoE):
+    """共通 SwiGLU 幹 (base_ffn) + 超軽量 LoRA Expert 64〜128 個 (rank 4 既定)。
+
+    LoRAMoE の実装 (packed padded bmm 学習 / gather bmm eval) をそのまま使う。
+    ルーター・負荷統計・aux-loss-free bias は親と同じく DeepSeekMoE 互換。
+    """
+
+    def __init__(self, cfg: "KouunConfig"):
+        sub = copy.copy(cfg)
+        sub.n_lora_experts = int(getattr(cfg, "moe_micro_lora_experts", 64))
+        sub.lora_rank = int(getattr(cfg, "moe_micro_lora_rank", 4))
+        super().__init__(sub)
+        self.cfg = cfg
+        self.trunk = self.base_ffn
+        self.moe_mode = getattr(cfg, "moe_mode", "sparse")
+
+    def extra_repr(self) -> str:
+        return (f"MicroLoRA-MoE experts={self.n_routed}, rank={self.rank}, top_k={self.top_k}, "
+                f"trunk_ff={self.cfg.expert_ff}, shared={self.cfg.n_shared_experts}")
+
+
+# ===========================================================================
+# v6 ② Split-Dim / Multi-Head MoE
+# ===========================================================================
+def _packed_weights_of(experts: PackedSwiGLUExperts, dtype: torch.dtype):
+    gu = experts.gate_up
+    dn = experts.down
+    if gu.dtype != dtype and _current_autocast_dtype(gu.device) == torch.float32:
+        gu = gu.to(dtype)
+        dn = dn.to(dtype)
+    return gu, dn
+
+
+class _SplitRouterProxy:
+    """SplitDimMoE の複数ルーターを model.update_router_bias の 1 router 風に見せる。"""
+
+    def __init__(self, routers):
+        self.routers = routers
+
+    @property
+    def e_score_correction_bias(self) -> torch.Tensor:
+        return torch.cat([r.e_score_correction_bias for r in self.routers])
+
+    @torch.no_grad()
+    def update_bias_from_counts(self, counts: torch.Tensor, update_rate: Optional[float] = None):
+        for r in self.routers:
+            r.update_bias_from_counts(counts, update_rate)
+        return self.e_score_correction_bias
+
+    def _counts_from_topk(self, topk_idx: torch.Tensor) -> torch.Tensor:
+        return self.routers[0]._counts_from_topk(topk_idx)
+
+
+class SplitDimMoE(nn.Module):
+    """v6 ② Split-Dim / Multi-Head MoE。
+
+    隠れ次元 D を H 個のサブベクトル [D/H] に分割し、各サブベクトルが独立に
+    group-limited top-k routing を行う。担当 expert はサブ次元用の [D/H, F] 行列なので、
+    1 トークンあたりの FLOPs (H × k × 3 × (D/H) × F = k × 3DF) とパラメータ数は
+    通常 MoE と同等のままで、routing の組み合わせが E^H 通りに増える。
+    """
+
+    def __init__(self, cfg: "KouunConfig"):
+        super().__init__()
+        self.cfg = cfg
+        self.n_heads = int(cfg.moe_split_heads)
+        self.d_model = int(cfg.d_model)
+        self.d_head = self.d_model // self.n_heads
+        self.n_routed = int(cfg.n_routed_experts)
+        self.top_k = int(cfg.top_k)
+        self.capacity_factor = cfg.capacity_factor
+        self.moe_mode = getattr(cfg, "moe_mode", "sparse")
+        sub = copy.copy(cfg)
+        sub.d_model = self.d_head
+        self.routers = nn.ModuleList([MoERouter(sub) for _ in range(self.n_heads)])
+        self.experts = nn.ModuleList([
+            PackedSwiGLUExperts(self.n_routed, self.d_head, cfg.expert_ff)
+            for _ in range(self.n_heads)
+        ])
+        self.shared_experts = SwiGLU(cfg.d_model, cfg.expert_ff * cfg.n_shared_experts)
+        self.router = _SplitRouterProxy(self.routers)
+        self.last_topk_idx: Optional[torch.Tensor] = None
+        self.last_load_counts: Optional[torch.Tensor] = None
+        self.last_synced_load_counts: Optional[torch.Tensor] = None
+
+    def _capacity_for(self, n_tokens: int) -> int:
+        cf = self.capacity_factor if self.capacity_factor is not None else 1.25
+        return max(1, int(math.ceil(cf * n_tokens * self.top_k / self.n_routed)))
+
+    def _head_padded(self, xh: torch.Tensor, idx: torch.Tensor, w: torch.Tensor,
+                     cap: int, head: int) -> torch.Tensor:
+        N = xh.shape[0]
+        E, k = self.n_routed, self.top_k
+        cap = max(1, min(int(cap), N * k))
+        flat_e = idx.reshape(-1)
+        flat_w = w.reshape(-1).float()
+        tok_ids = torch.arange(N, device=xh.device, dtype=torch.int64).repeat_interleave(k)
+        order, e_sorted, pos, _counts = _group_sort(flat_e, flat_w, E)
+        keep = pos < cap
+        sel = order[keep]
+        slot = e_sorted[keep] * cap + pos[keep]
+        buf_tok = torch.zeros(E * cap, dtype=torch.int64, device=xh.device)
+        buf_tok.scatter_(0, slot, tok_ids[sel])
+        buf_w = torch.zeros(E * cap, dtype=torch.float32, device=xh.device)
+        buf_w.scatter_(0, slot, flat_w[sel])
+        dtype = _expert_compute_dtype(xh)
+        gu, dn = _packed_weights_of(self.experts[head], dtype)
+        gx = xh.index_select(0, buf_tok).view(E, cap, self.d_head)
+        h = torch.bmm(gx, gu)
+        g, u = h.chunk(2, dim=-1)
+        y = torch.bmm(F.silu(g) * u, dn)
+        y = y * buf_w.view(E, cap, 1).to(y.dtype)
+        return xh.new_zeros(N, self.d_head).index_add(
+            0, buf_tok, y.reshape(E * cap, self.d_head).to(xh.dtype))
+
+    def _head_assign(self, xh: torch.Tensor, idx: torch.Tensor, w: torch.Tensor,
+                     head: int) -> torch.Tensor:
+        N = xh.shape[0]
+        k = self.top_k
+        flat_i = idx.reshape(-1)
+        tok = torch.arange(N, device=xh.device, dtype=torch.int64).repeat_interleave(k)
+        dtype = _expert_compute_dtype(xh)
+        gu, dn = _packed_weights_of(self.experts[head], dtype)
+        x_sel = xh.index_select(0, tok).unsqueeze(1)
+        h = torch.bmm(x_sel, gu.index_select(0, flat_i))
+        g, u = h.chunk(2, dim=-1)
+        y = torch.bmm(F.silu(g) * u, dn.index_select(0, flat_i)).squeeze(1)
+        ww = w.reshape(-1, 1).to(y.dtype)
+        return xh.new_zeros(N, self.d_head).index_add(0, tok, (y * ww).to(xh.dtype))
+
+    def forward(self, x: torch.Tensor, use_capacity: Optional[bool] = None,
+                moe_mode: Optional[str] = None,
+                doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        B, T, D = x.shape
+        N = B * T
+        flat = x.reshape(N, D)
+        out = self.shared_experts(flat)
+        parts = []
+        counts_total = flat.new_zeros(self.n_routed, dtype=torch.float32)
+        use_cap = self.training if use_capacity is None else bool(use_capacity)
+        cap = (self._capacity_for(N)
+               if (self.training and use_cap and self.capacity_factor is not None) else None)
+        for h in range(self.n_heads):
+            s = h * self.d_head
+            xh = flat[:, s:s + self.d_head]
+            idx, w = self.routers[h](xh)
+            if self.training and cap is not None:
+                yh = self._head_padded(xh, idx, w, cap, h)
+            else:
+                yh = self._head_assign(xh, idx, w, h)
+            parts.append(yh)
+            if self.training:
+                counts_total = counts_total + _device_bincount(idx.detach(), self.n_routed).to(torch.float32)
+        out = out + torch.cat(parts, dim=-1)
+        if self.training:
+            self.last_topk_idx = None
+            self.last_load_counts = counts_total.detach()
+        return out.reshape(B, T, D).to(x.dtype)
+
+    @torch.no_grad()
+    def update_router_bias(self, update_rate: Optional[float] = None, sync_dist: bool = False):
+        if self.last_load_counts is None:
+            return None
+        counts = self.last_load_counts
+        if sync_dist and _world_size() > 1:
+            counts = counts.clone()
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        self.last_synced_load_counts = counts.detach()
+        bias = self.router.update_bias_from_counts(counts, update_rate)
+        self.last_topk_idx = None
+        return bias
+
+    def extra_repr(self) -> str:
+        return (f"SplitDimMoE heads={self.n_heads} (d_head={self.d_head}), n_routed={self.n_routed}, "
+                f"top_k={self.top_k}, expert_ff={self.cfg.expert_ff}")

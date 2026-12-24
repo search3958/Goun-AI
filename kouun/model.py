@@ -29,7 +29,7 @@ from .config import KouunConfig
 from .engram import EngramLite
 from .head import AdaptiveLMHead
 from .mhc import MHC2
-from .moe import DeepSeekMoE, LoRAMoE, MoERouter
+from .moe import DeepSeekMoE, LoRAMoE, MicroLoRAMoE, MoERouter, SplitDimMoE
 from .ssm_variants import KouunKDA, KouunMamba3SISO
 from .titans import TitansLite
 
@@ -133,6 +133,10 @@ class KouunBlock(nn.Module):
         self.norm2 = RMSNorm(cfg.d_model, cfg.eps)
         if cfg.moe_mode == "lora":
             self.moe = LoRAMoE(cfg)
+        elif getattr(cfg, "moe_micro_lora", False):
+            self.moe = MicroLoRAMoE(cfg)
+        elif int(getattr(cfg, "moe_split_heads", 0) or 0) >= 2:
+            self.moe = SplitDimMoE(cfg)
         else:
             self.moe = DeepSeekMoE(cfg)
         self.mhc = MHC2() if getattr(cfg, "residual_mode", "std") == "mhc2" else None
@@ -150,7 +154,7 @@ class KouunBlock(nn.Module):
             x = self.mhc.combine(s0, s1)
         else:
             x = x + self.mixer(self.norm1(x), doc_ids=doc_ids)
-            x = x + self.moe(self.norm2(x))
+            x = x + self.moe(self.norm2(x), doc_ids=doc_ids)
         if self.titans is not None:
             y, _ = self.titans(self.norm_titans(x))
             x = x + y
@@ -246,9 +250,40 @@ class KouunLLM(nn.Module):
             self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.mtp = MTPHead(cfg) if cfg.mtp_stages >= 1 else None
         self.engram = EngramLite(cfg) if getattr(cfg, "use_engram", False) else None
+        self._share_expert_banks(cfg)
 
         self.post_init()
         self.tie_weights()
+
+    # ------------------------------------------------- v6 ④ Cross-Layer Shared Bank
+    def _share_expert_banks(self, cfg: KouunConfig) -> int:
+        """隣接 moe_shared_bank_size 層で同一 Expert プールを共有する (v6 ④)。
+
+        - DeepSeekMoE : PackedSwiGLUExperts をそのまま共有
+        - SplitDimMoE : 各 head の expert ModuleList を共有
+        - MicroLoRAMoE : LoRA アダプタ (lora_A / lora_B) を共有
+        戻り値: 共有した層数。
+        """
+        bank = int(getattr(cfg, "moe_shared_bank_size", 0) or 0)
+        if bank < 2:
+            return 0
+        shared = 0
+        for i in range(cfg.n_layers):
+            if i % bank == 0:
+                continue
+            src = self.layers[i - (i % bank)].moe
+            dst = self.layers[i].moe
+            if isinstance(dst, DeepSeekMoE) and isinstance(src, DeepSeekMoE):
+                dst.experts = src.experts
+            elif isinstance(dst, SplitDimMoE) and isinstance(src, SplitDimMoE):
+                dst.experts = src.experts
+            elif isinstance(dst, MicroLoRAMoE) and isinstance(src, MicroLoRAMoE):
+                dst.lora_A = src.lora_A
+                dst.lora_B = src.lora_B
+            else:
+                continue
+            shared += 1
+        return shared
 
     # ------------------------------------------------------------------ tying
     def tie_weights(self) -> bool:
@@ -382,7 +417,7 @@ class KouunLLM(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
     def moe_modules(self):
-        return [m for m in self.modules() if isinstance(m, (DeepSeekMoE, LoRAMoE))]
+        return [m for m in self.modules() if isinstance(m, (DeepSeekMoE, LoRAMoE, SplitDimMoE))]
 
     def update_router_bias(self, update_rate: Optional[float] = None, sync_dist: bool = False) -> int:
         """全層 MoE の aux-loss-free bias を更新 (backward 後に呼ぶ)。
@@ -466,20 +501,42 @@ def count_kouun_parameters(cfg: KouunConfig) -> Dict[str, int]:
     )
 
     expert = 3 * d * cfg.expert_ff
+    bank = int(getattr(cfg, "moe_shared_bank_size", 0) or 0)
+    n_banks = cfg.n_layers // bank if bank >= 2 else cfg.n_layers
+    routed_component = 0          # 銀行共有の対象になる expert パラメータ (1 層あたり)
     if cfg.moe_mode == "lora":
         router = cfg.n_lora_experts * d + cfg.n_lora_experts
         adapter = 2 * cfg.n_lora_experts * d * cfg.lora_rank
         moe_total = router + cfg.n_shared_experts * expert + expert + adapter
         moe_active = router + cfg.n_shared_experts * expert + expert + cfg.top_k * 2 * d * cfg.lora_rank
+    elif getattr(cfg, "moe_micro_lora", False):
+        ne = int(cfg.moe_micro_lora_experts)
+        r = int(cfg.moe_micro_lora_rank)
+        router = ne * d + ne
+        adapter = 2 * ne * d * r
+        moe_total = router + cfg.n_shared_experts * expert + expert + adapter
+        moe_active = router + cfg.n_shared_experts * expert + expert + cfg.top_k * 2 * d * r
+        routed_component = adapter
+    elif int(getattr(cfg, "moe_split_heads", 0) or 0) >= 2:
+        h_split = int(cfg.moe_split_heads)
+        dh = d // h_split
+        router = h_split * (cfg.n_routed_experts * dh + cfg.n_routed_experts)
+        moe_total = router + cfg.n_shared_experts * expert + cfg.n_routed_experts * expert
+        moe_active = router + cfg.n_shared_experts * expert + cfg.top_k * expert
+        routed_component = cfg.n_routed_experts * expert
     else:
         router = cfg.n_routed_experts * d + cfg.n_routed_experts   # weight + e_score_correction_bias
         moe_total = router + cfg.n_shared_experts * expert + cfg.n_routed_experts * expert
         moe_active = router + cfg.n_shared_experts * expert + cfg.top_k * expert
+        routed_component = cfg.n_routed_experts * expert
     norm_layer = 2 * d
 
     n_attn = cfg.n_attn_layers
     n_ssm = cfg.n_ssm_layers
-    trunk_total = n_attn * attn + n_ssm * ssm + cfg.n_layers * (moe_total + norm_layer) + d
+    non_routed = moe_total - routed_component
+    trunk_total = (n_attn * attn + n_ssm * ssm
+                   + cfg.n_layers * (non_routed + norm_layer)
+                   + n_banks * routed_component + d)
     trunk_active = n_attn * attn + n_ssm * ssm + cfg.n_layers * (moe_active + norm_layer) + d
 
     mtp_total = 0
@@ -533,6 +590,7 @@ def summarize_parameters(model: KouunLLM, cfg: KouunConfig) -> Dict[str, object]
         "mtp": mtp,
     }
     active_trunk = 0
+    seen_expert_ids: Set[int] = set()
     for layer in model.layers:
         mp = numel(layer.mixer)
         if layer.layer_type == "attn":
@@ -541,21 +599,46 @@ def summarize_parameters(model: KouunLLM, cfg: KouunConfig) -> Dict[str, object]
             breakdown["ssm_mixer"] += mp
         n1, n2 = numel(layer.norm1), numel(layer.norm2)
         breakdown["block_norms"] += n1 + n2
-        rw = numel(layer.moe.router)
+        moe = layer.moe
+        if isinstance(moe, SplitDimMoE):
+            rw = sum(numel(r) for r in moe.routers)
+        else:
+            rw = numel(moe.router)
         breakdown["router_weight"] += rw
-        sh = numel(layer.moe.shared_experts)
+        sh = numel(moe.shared_experts)
         breakdown["shared_experts"] += sh
-        if isinstance(layer.moe, LoRAMoE):
-            base = numel(layer.moe.base_ffn)
-            ad = layer.moe.lora_A.numel() + layer.moe.lora_B.numel()
+        if isinstance(moe, LoRAMoE):
+            base = numel(moe.base_ffn)
             breakdown["lora_base_ffn"] += base
-            breakdown["lora_adapters"] += ad
+            ad = moe.lora_A.numel() + moe.lora_B.numel()
+            if id(moe.lora_A) not in seen_expert_ids:
+                seen_expert_ids.add(id(moe.lora_A))
+                breakdown["lora_adapters"] += ad
+            lora_rank = int(cfg.moe_micro_lora_rank) if isinstance(moe, MicroLoRAMoE) else int(cfg.lora_rank)
             active_trunk += (mp + n1 + n2 + rw + sh + base
-                             + cfg.top_k * 2 * cfg.d_model * cfg.lora_rank)
+                             + cfg.top_k * 2 * cfg.d_model * lora_rank)
             continue
-        e_sizes = [numel(e) for e in layer.moe.experts]
-        breakdown["routed_experts_total"] += sum(e_sizes)
-        # active: mixer + norms + router + shared + top_k routed
+        if isinstance(moe, SplitDimMoE):
+            e_sizes = []
+            total_e = 0
+            for ex in moe.experts:
+                sz = ex.gate_up.numel() + ex.down.numel()
+                e_sizes.append(sz)
+                if id(ex.gate_up) not in seen_expert_ids:
+                    seen_expert_ids.add(id(ex.gate_up))
+                    total_e += sz
+            breakdown["routed_experts_total"] += total_e
+            per_expert_head = e_sizes[0] // max(1, cfg.n_routed_experts)
+            active_trunk += mp + n1 + n2 + rw + sh + moe.n_heads * cfg.top_k * per_expert_head
+            continue
+        # DeepSeekMoE: packed gate_up は 1 expert プール = 1 つの共有テンソル。
+        # 同じテンソルを bank 共有で複数層が参照するので、初出のプールだけ total に計上する。
+        e_sizes = [numel(e) for e in moe.experts]
+        pool_key = id(moe.experts.gate_up)
+        if pool_key not in seen_expert_ids:
+            seen_expert_ids.add(pool_key)
+            breakdown["routed_experts_total"] += sum(e_sizes)
+        # active: mixer + norms + router + shared + top_k routed (毎層計算する)
         active_trunk += mp + n1 + n2 + rw + sh + sum(e_sizes[: cfg.top_k])
 
     active = emb + active_trunk + breakdown["final_norm"] + mtp + routing_buffers

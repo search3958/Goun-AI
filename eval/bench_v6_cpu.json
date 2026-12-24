@@ -1,0 +1,134 @@
+{
+  "device": "cpu",
+  "threads": 4,
+  "repeats": 3,
+  "micro_batch": 2,
+  "step_bench": [
+    {
+      "label": "v5 default (16k, seq256, EMA every1)",
+      "vocab": 16384,
+      "seq_len": 256,
+      "micro_batch": 2,
+      "ema_every": 1,
+      "selective_alpha": 0.0,
+      "warmup_frac": 0.0,
+      "step_ms": 276.2,
+      "tokens_per_step": 512,
+      "tok_per_s": 1853.7,
+      "ema_cost_ms_per_step": 4.26
+    },
+    {
+      "label": "v6 10min (16k, seq128, EMA/4, selective .2)",
+      "vocab": 16384,
+      "seq_len": 128,
+      "micro_batch": 2,
+      "ema_every": 4,
+      "selective_alpha": 0.2,
+      "warmup_frac": 0.03,
+      "step_ms": 135.3,
+      "tokens_per_step": 256,
+      "tok_per_s": 1892.7,
+      "ema_cost_ms_per_step": 0.47
+    },
+    {
+      "label": "v6 10min (16k, seq256, EMA/4, selective .2)",
+      "vocab": 16384,
+      "seq_len": 256,
+      "micro_batch": 2,
+      "ema_every": 4,
+      "selective_alpha": 0.2,
+      "warmup_frac": 0.03,
+      "step_ms": 236.6,
+      "tokens_per_step": 512,
+      "tok_per_s": 2163.7,
+      "ema_cost_ms_per_step": 0.52
+    },
+    {
+      "label": "v6 10min (8k, seq256, EMA/4, selective .2)",
+      "vocab": 8192,
+      "seq_len": 256,
+      "micro_batch": 2,
+      "ema_every": 4,
+      "selective_alpha": 0.2,
+      "warmup_frac": 0.03,
+      "step_ms": 154.9,
+      "tokens_per_step": 512,
+      "tok_per_s": 3304.7,
+      "ema_cost_ms_per_step": 0.41
+    }
+  ],
+  "moe_bench": [
+    {
+      "label": "baseline (DeepSeekMoE)",
+      "total_params": 5687888,
+      "active_params": 3721856,
+      "forward_ms": 12.4,
+      "tokens_per_s": 10326.4,
+      "extra": null
+    },
+    {
+      "label": "①Micro-LoRA (64 experts r4)",
+      "total_params": 4102736,
+      "active_params": 3595088,
+      "forward_ms": 10.8,
+      "tokens_per_s": 11876.1,
+      "extra": null
+    },
+    {
+      "label": "②Split-Dim (heads=2)",
+      "total_params": 5687888,
+      "active_params": 3721904,
+      "forward_ms": 11.6,
+      "tokens_per_s": 11019.8,
+      "extra": null
+    },
+    {
+      "label": "③Dynamic Top-K",
+      "total_params": 5687888,
+      "active_params": 3721856,
+      "forward_ms": 11.2,
+      "tokens_per_s": 11421.2,
+      "extra": {
+        "easy_frac": 0.0,
+        "normal_frac": 0.0,
+        "hard_frac": 1.0,
+        "active_experts_per_token": 2.0
+      }
+    },
+    {
+      "label": "④Shared Bank (size=2)",
+      "total_params": 4508240,
+      "active_params": 3721856,
+      "forward_ms": 14.6,
+      "tokens_per_s": 8765.4,
+      "extra": null
+    },
+    {
+      "label": "⑤Momentum Router (0.5)",
+      "total_params": 5687888,
+      "active_params": 3721856,
+      "forward_ms": 15.2,
+      "tokens_per_s": 8417.0,
+      "extra": null
+    }
+  ],
+  "speculative_bench": {
+    "max_new_tokens": 24,
+    "generated_tokens": 23,
+    "greedy_match": true,
+    "normal": {
+      "elapsed_s": 0.0471,
+      "tok_per_s": 488.2,
+      "backbone_forwards": 24
+    },
+    "speculative": {
+      "elapsed_s": 0.0956,
+      "tok_per_s": 240.7,
+      "backbone_forwards": 19.0,
+      "mtp_forwards": 14.0,
+      "accepted": 10.0,
+      "rejected": 4.0
+    }
+  },
+  "total_elapsed_s": 8.3
+}

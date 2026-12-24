@@ -72,6 +72,22 @@ class KouunConfig:
     router_bias_update_rate: float = 1e-3   # aux-loss-free bias 更新率 γ
     router_z_loss_coef: float = 0.0    # 0.5B で確定するまで 0
 
+    # ---- v6: 5 種 MoE 拡張 (すべて既定 off / 既存互換) ----
+    # ① Shared-Trunk + Micro-LoRA Experts: 共通 SwiGLU 幹 + 超軽量 LoRA アダプタ多数
+    moe_micro_lora: bool = False
+    moe_micro_lora_experts: int = 64
+    moe_micro_lora_rank: int = 4
+    # ② Split-Dim / Multi-Head MoE: 隠れ次元を分割して各サブベクトルを独立 routing
+    moe_split_heads: int = 0            # 0/1 = off, 2 以上で分割数
+    # ③ Token-Difficulty Dynamic Top-K: 簡単=0 expert / 通常=top-1 / 難=top-2
+    moe_dynamic_topk: bool = False
+    moe_dynamic_topk_easy_thr: float = 0.85   # 正規化 top-1 重み >= これで 0 expert
+    moe_dynamic_topk_hard_thr: float = 0.62   # これ以下で top-2 (難トークン)
+    # ④ Cross-Layer Shared Expert Bank: 隣接層で同一 Expert プールを共有 (0/1=off)
+    moe_shared_bank_size: int = 0
+    # ⑤ Momentum Router: 直前トークンの routing 確率を混合 (0=off)
+    moe_router_momentum: float = 0.0
+
     # ---- LM head (full | adaptive=2 段 clustered softmax) ----
     head_mode: str = "full"             # "full" (tied linear) | "adaptive" (core + tail clusters の 2 段)
     adaptive_core_size: int = 2048      # 頻出コア語彙のサイズ (ID 0..core_size-1)
@@ -155,6 +171,49 @@ class KouunConfig:
             errs.append(f"moe_router must be 'softmax' or 'relu' (got {self.moe_router!r})")
         if self.moe_router == "relu" and self.moe_mode != "sparse":
             errs.append("moe_router='relu' (ReMoE) is supported only with moe_mode='sparse'")
+        # ---- v6 MoE 拡張の検証 ----
+        if self.moe_micro_lora:
+            if self.moe_mode == "lora":
+                errs.append("moe_micro_lora cannot be combined with moe_mode='lora'")
+            if self.moe_micro_lora_experts < 1 or self.moe_micro_lora_rank < 1:
+                errs.append("moe_micro_lora_experts and moe_micro_lora_rank must be >= 1")
+            if self.moe_micro_lora_experts % max(1, self.n_expert_groups) != 0:
+                errs.append("moe_micro_lora_experts must be divisible by n_expert_groups")
+            if self.top_k > self.moe_micro_lora_experts:
+                errs.append("top_k must be <= moe_micro_lora_experts")
+        if self.moe_split_heads not in (0, 1) and self.moe_split_heads < 2:
+            errs.append("moe_split_heads must be 0 or >= 2 (1 is treated as off)")
+        if self.moe_split_heads >= 2:
+            if self.d_model % self.moe_split_heads != 0:
+                errs.append("d_model must be divisible by moe_split_heads")
+            if self.d_model // self.moe_split_heads < 1:
+                errs.append("d_model // moe_split_heads must be >= 1")
+            if self.moe_mode == "lora" or self.moe_micro_lora:
+                errs.append("moe_split_heads cannot be combined with lora / moe_micro_lora")
+            if getattr(self, "compute_controller", False) or self.moe_router == "relu":
+                errs.append("moe_split_heads cannot be combined with compute_controller / moe_router='relu'")
+            if self.moe_shared_bank_size and self.moe_shared_bank_size > 1:
+                errs.append("moe_split_heads cannot be combined with moe_shared_bank_size > 1")
+        if self.moe_dynamic_topk:
+            if self.moe_mode != "sparse" or self.moe_router != "softmax":
+                errs.append("moe_dynamic_topk requires moe_mode='sparse' and moe_router='softmax'")
+            if getattr(self, "compute_controller", False):
+                errs.append("moe_dynamic_topk cannot be combined with compute_controller")
+            if not (0.0 < self.moe_dynamic_topk_hard_thr < self.moe_dynamic_topk_easy_thr <= 1.0):
+                errs.append("require 0 < moe_dynamic_topk_hard_thr < moe_dynamic_topk_easy_thr <= 1.0")
+            if self.top_k < 2:
+                errs.append("moe_dynamic_topk requires top_k >= 2")
+        if self.moe_shared_bank_size and self.moe_shared_bank_size != 0:
+            if self.moe_shared_bank_size < 2:
+                errs.append("moe_shared_bank_size must be 0 (off) or >= 2")
+            elif self.n_layers % self.moe_shared_bank_size != 0:
+                errs.append("n_layers must be divisible by moe_shared_bank_size")
+            elif self.moe_mode == "lora":
+                errs.append("moe_shared_bank_size is supported for DeepSeekMoE / micro-lora / split-dim only")
+        if not (0.0 <= float(self.moe_router_momentum) < 1.0):
+            errs.append("moe_router_momentum must be in [0, 1)")
+        if self.moe_router_momentum > 0.0 and self.moe_router == "relu":
+            errs.append("moe_router_momentum cannot be combined with moe_router='relu'")
         if self.moe_mode == "lora":
             if self.moe_router != "softmax":
                 errs.append("moe_mode='lora' supports moe_router='softmax' only")

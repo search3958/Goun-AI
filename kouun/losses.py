@@ -147,13 +147,18 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
                     ignore_index: int = -100, chunk_size: Optional[int] = None,
                     z_loss: float = 0.0, loss_weights: Optional[torch.Tensor] = None,
                     repeat_mask: Optional[torch.Tensor] = None,
-                    unlikelihood_weight: float = 0.0
+                    unlikelihood_weight: float = 0.0,
+                    selective_loss_alpha: float = 0.0,
+                    token_ce_out: Optional[list] = None
                     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """v5: 重み付き CE + z-loss + Unlikelihood をまとめて計算する。
 
     - ``loss_weights`` [N] (任意): トークン別の損失重み (SFT 回答部分重み付け)。None なら全有効トークン 1.0
     - ``repeat_mask`` [N] bool (任意) と ``unlikelihood_weight`` > 0: 直近ウィンドウ内の既出トークンを
       logits ベースで抑制する Unlikelihood 損失 ``-log(1 - p(y))`` を加算する。
+    - ``selective_loss_alpha`` (v6, 0..1): 簡単すぎる低損失トークンを軽く下げる Selective Loss。
+      トークン重み ``1 - alpha * exp(-ce_t)`` (正解確率 p が高いほど小さい) を掛け、重み合計で正規化。
+    - ``token_ce_out`` (v6, list 任意): 渡すと per-token CE (detached, [chunk] の list) を追記する。
     - 戻り値: (total_loss, z_loss_mean, n_valid_tokens, unlikelihood_loss)
 
     すべてデバイス上のテンソルでホスト同期しない。重みも Unlikelihood も無いときは従来の
@@ -164,6 +169,9 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
     # グラフ形状を毎 step 一定に保つ（DDP static_graph 対応）ため、repeat_mask があれば
     # 重みが 0 の step でも Unlikelihood 項を計算し、係数だけスケジュールする。
     ul_on = repeat_mask is not None and float(unlikelihood_weight) >= 0.0
+    sel_alpha = float(selective_loss_alpha or 0.0)
+    sel_on = sel_alpha > 0.0
+    want_tok = token_ce_out is not None
     w_flat = None
     if loss_weights is not None:
         w_flat = loss_weights.reshape(-1).to(dtype=torch.float32, device=hidden.device)
@@ -182,19 +190,30 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
     ul_mask_flat = None
     if ul_on:
         ul_mask_flat = (repeat_mask.reshape(-1).to(device=hidden.device) & valid).to(torch.float32)
-    weighted = w_flat is not None
+    weighted = (w_flat is not None) or sel_on
     safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
 
     def _chunk_terms(lf: torch.Tensor, ys: torch.Tensor, vs: torch.Tensor, ws, um):
-        """1 チャンク分 [n, V] logits → (ce_sum, z_sum, ul_sum, ul_count)。"""
+        """1 チャンク分 [n, V] logits → (ce_sum, z_sum, ul_sum, ul_count, wden, tok_ce)。"""
         logZ = None
-        if weighted or ul_on:
+        raw = None
+        ce_tok = None
+        if weighted or ul_on or want_tok:
             logZ = torch.logsumexp(lf, dim=-1)
             tgt_logit = lf.gather(-1, ys.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-            ce_tok = logZ - tgt_logit
-            ce_tok = torch.where(vs, ce_tok, torch.zeros_like(ce_tok))
+            raw = logZ - tgt_logit
+            ce_tok = torch.where(vs, raw, torch.zeros_like(raw))
+        tok_ce = ce_tok.detach() if want_tok else None
+        wden = lf.new_zeros(())
+        if weighted or ul_on:
             if weighted:
-                ce_s = (ce_tok * ws).sum()
+                w_eff = torch.ones_like(raw) if ws is None else ws
+                if sel_on:
+                    sel_w = 1.0 - sel_alpha * torch.exp(-raw.detach().clamp(max=30.0))
+                    sel_w = torch.where(vs, sel_w, torch.zeros_like(sel_w))
+                    w_eff = sel_w if ws is None else (ws * sel_w)
+                ce_s = (raw * w_eff).sum()
+                wden = w_eff.sum()
             else:
                 ce_s = ce_tok.sum()
         else:
@@ -214,21 +233,25 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
         else:
             ul_s = lf.new_zeros(())
             ul_c = lf.new_zeros(())
-        return ce_s, z_s, ul_s, ul_c
+        return ce_s, z_s, ul_s, ul_c, wden, tok_ce
 
     step = None if (chunk_size is None or chunk_size >= N) else int(chunk_size)
     if step is None:
         logits = F.linear(hidden, weight)
         lf = logits.float()
         ws = None
-        if weighted:
-            ws = torch.where(valid, w_flat.to(lf.dtype), torch.zeros((), dtype=lf.dtype, device=lf.device))
-        ce_sum, z_sum, ul_sum, ul_cnt = _chunk_terms(lf, targets, valid, ws, ul_mask_flat)
+        if weighted or ul_on:
+            ws = torch.where(valid, w_flat.to(lf.dtype), torch.zeros((), dtype=lf.dtype, device=lf.device)) \
+                if w_flat is not None else None
+        ce_sum, z_sum, ul_sum, ul_cnt, wden_t, tok_ce = _chunk_terms(lf, targets, valid, ws, ul_mask_flat)
+        if token_ce_out is not None:
+            token_ce_out.append(tok_ce)
     else:
         ce_sum = hidden.new_zeros((), dtype=torch.float32)
         z_sum = hidden.new_zeros((), dtype=torch.float32)
         ul_sum = hidden.new_zeros((), dtype=torch.float32)
         ul_cnt = hidden.new_zeros((), dtype=torch.float32)
+        wden_t = hidden.new_zeros((), dtype=torch.float32)
         for s in range(0, N, step):
             e = min(N, s + step)
             logits = F.linear(hidden[s:e], weight)
@@ -236,19 +259,21 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
             ys = targets[s:e]
             vs = valid[s:e]
             ws = None
-            if weighted:
-                ws = torch.where(vs, w_flat[s:e].to(lf.dtype),
-                                 torch.zeros((), dtype=lf.dtype, device=lf.device))
+            if weighted or ul_on:
+                if w_flat is not None:
+                    ws = torch.where(vs, w_flat[s:e].to(lf.dtype),
+                                     torch.zeros((), dtype=lf.dtype, device=lf.device))
             um = ul_mask_flat[s:e] if ul_mask_flat is not None else None
-            cs, zs, us, uc = _chunk_terms(lf, ys, vs, ws, um)
+            cs, zs, us, uc, wd, tok_ce = _chunk_terms(lf, ys, vs, ws, um)
             ce_sum = ce_sum + cs
             z_sum = z_sum + zs
             ul_sum = ul_sum + us
             ul_cnt = ul_cnt + uc
+            wden_t = wden_t + wd
+            if token_ce_out is not None:
+                token_ce_out.append(tok_ce)
     if weighted:
-        w_all = torch.where(valid, w_flat, torch.zeros_like(w_flat))
-        wdenom = w_all.sum().clamp(min=1e-8)
-        ce = ce_sum / wdenom
+        ce = ce_sum / wden_t.clamp(min=1e-8)
     else:
         ce = ce_sum / denom
     zl = z_sum / denom

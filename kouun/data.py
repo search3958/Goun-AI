@@ -18,7 +18,10 @@ from __future__ import annotations
 import csv
 import glob
 import json
+import math
 import os
+import queue
+import threading
 import warnings
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 
@@ -795,3 +798,276 @@ class CorpusSampler:
         if self.mode == "cuda_cpu_fallback":
             return f"cuda_cpu_fallback (flat {mib:.1f} MiB CPU → {self.device}){ra}"
         return f"cpu_fallback (flat {self.data_np.size:,} tokens){ra}"
+
+    def set_seq_len(self, seq_len: int) -> None:
+        """v6 Progressive SeqLen 用: 窓長を差し替える (offsets / max_start / repetition ブロックを再構築)。"""
+        seq_len = int(seq_len)
+        if seq_len == self.seq_len:
+            return
+        if self.data_np.size < seq_len + 3:
+            raise ValueError(
+                f"seq_len ({seq_len}) + 3 よりデータ ({self.data_np.size}) が少ないです")
+        self.seq_len = seq_len
+        self.max_start = int(self.data_np.size - self.seq_len)
+        if self.mode == "cuda_resident":
+            self.offsets = torch.arange(seq_len, dtype=torch.int64, device=self.device)
+        else:
+            self.offsets = torch.arange(seq_len, dtype=torch.int64)
+        if self.repetition_aware:
+            self._ra_blocks = np.arange(self.max_start // self.seq_len + 1, dtype=np.int64)
+            self._ra_order = None
+            self._ra_ptr = 0
+            self._ra_epoch = 0
+
+
+# ---------------------------------------------------------------------------
+# v6: オンライン難度ベース・ブロックサンプラー (per-block loss EMA)
+# ---------------------------------------------------------------------------
+def _dist_world_size() -> int:
+    try:
+        import torch.distributed as dist
+        if dist.is_available() and dist.is_initialized():
+            return dist.get_world_size()
+    except Exception:  # noqa: BLE001
+        pass
+    return 1
+
+
+class DifficultyBlockSampler:
+    """v6 オンライン難度ベース・サンプラー。
+
+    コーパスを seq_len ごとのブロックに分け、ブロックごとの loss EMA (観測平均由来) を
+    持つ。抽出確率は難度の高いブロックに傾ける (``exp(gamma * z)``, z は標準化 EMA)。
+    未観測ブロックは重み 1 として探索する。
+
+    - ``repetition_aware=True``: 重み付き非復元抽出 (Gumbel-top-k) で 1 エポックに
+      1 ブロックずつ回す → v5 ⑧ と両立。
+    - ``update(row_losses)``: 直前に ``sample()`` した行の loss で統計を更新。
+    - ``sync_dist()``: DDP 全 rank の (sum, count) を all_reduce(SUM) して同じ EMA を共有。
+    """
+
+    def __init__(self, flat_ids, seq_len: int, seed: int = 0, device=None,
+                 repetition_aware: bool = True, gamma: float = 0.5, ema_decay: float = 0.9):
+        self.data_np = np.asarray(flat_ids, dtype=np.int32)
+        self.seq_len = int(seq_len)
+        if self.data_np.size < self.seq_len + 3:
+            raise ValueError(
+                f"データのトークン数 ({self.data_np.size}) が seq_len ({self.seq_len}) + 3 より少ないです")
+        self.device = torch.device(device) if device is not None else torch.device("cpu")
+        self.repetition_aware = bool(repetition_aware)
+        self.gamma = float(gamma)
+        self.ema_decay = float(ema_decay)
+        self.rng = np.random.default_rng(int(seed) + 4242)
+        self.data_t = torch.from_numpy(self.data_np)
+        self.last_rows = []
+        self.syncs = 0
+        self._setup_blocks()
+
+    def _setup_blocks(self) -> None:
+        self.max_start = int(self.data_np.size - self.seq_len)
+        self.n_blocks = int(self.max_start // self.seq_len + 1)
+        self.offsets = torch.arange(self.seq_len, dtype=torch.int64)
+        self.loss_ema = np.zeros(self.n_blocks, dtype=np.float64)
+        self.obs_count = np.zeros(self.n_blocks, dtype=np.int64)
+        self._sum = np.zeros(self.n_blocks, dtype=np.float64)
+        self._cnt = np.zeros(self.n_blocks, dtype=np.float64)
+        self._prev_sum = np.zeros(self.n_blocks, dtype=np.float64)
+        self._prev_cnt = np.zeros(self.n_blocks, dtype=np.float64)
+        self._order = None
+        self._ptr = 0
+        self._epochs = 0
+        self._weights = np.full(self.n_blocks, 1.0 / max(1, self.n_blocks), dtype=np.float64)
+
+    def set_seq_len(self, seq_len: int) -> None:
+        seq_len = int(seq_len)
+        if seq_len == self.seq_len:
+            return
+        if self.data_np.size < seq_len + 3:
+            raise ValueError(f"seq_len ({seq_len}) + 3 よりデータが少ないです")
+        self.seq_len = seq_len
+        self._setup_blocks()
+
+    def _compute_weights(self) -> np.ndarray:
+        w = np.ones(self.n_blocks, dtype=np.float64)
+        seen = self.obs_count > 0
+        if seen.any():
+            vals = self.loss_ema[seen]
+            mean = float(vals.mean())
+            std = float(vals.std()) + 1e-6
+            z = np.clip((vals - mean) / std, -2.5, 2.5)
+            w[seen] = np.exp(self.gamma * z)
+        w = w / w.sum()
+        self._weights = w
+        return w
+
+    def _new_order(self) -> None:
+        w = self._compute_weights()
+        u = self.rng.random(self.n_blocks)
+        g = -np.log(-np.log(np.clip(u, 1e-12, 1.0 - 1e-12)))
+        keys = np.log(np.maximum(w, 1e-12)) + g
+        self._order = np.argsort(-keys)
+        self._ptr = 0
+        self._epochs += 1
+
+    def _take_blocks(self, batch_size: int) -> np.ndarray:
+        out = np.empty(int(batch_size), dtype=np.int64)
+        filled = 0
+        if self.repetition_aware:
+            while filled < batch_size:
+                if self._order is None or self._ptr >= self._order.size:
+                    self._new_order()
+                take = min(batch_size - filled, self._order.size - self._ptr)
+                out[filled:filled + take] = self._order[self._ptr:self._ptr + take]
+                self._ptr += take
+                filled += take
+        else:
+            w = self._weights if bool((self.obs_count > 0).any()) else self._compute_weights()
+            out[:] = self.rng.choice(self.n_blocks, size=int(batch_size), replace=True, p=w)
+        return out
+
+    def sample(self, batch_size: int, device=None):
+        target = torch.device(device) if device is not None else self.device
+        blocks = self._take_blocks(int(batch_size))
+        offs = self.rng.integers(0, self.seq_len, size=int(batch_size), dtype=np.int64)
+        starts = np.minimum(blocks * self.seq_len + offs, self.max_start)
+        starts_t = torch.from_numpy(starts.astype(np.int64))
+        idx = starts_t.unsqueeze(1) + self.offsets.unsqueeze(0)
+        ids = self.data_t[idx].to(torch.int64)
+        if target.type != "cpu":
+            ids = ids.to(target, non_blocking=False)
+        self.last_rows = blocks.tolist()
+        return ids, ids.clone()
+
+    def update(self, row_losses) -> int:
+        """最後にサンプルした行の loss (list / テンソル) でブロック難度 EMA を更新する。"""
+        if hasattr(row_losses, "detach"):
+            vals = row_losses.detach().float().cpu().tolist()
+        else:
+            vals = [float(x) for x in row_losses]
+        n = min(len(vals), len(self.last_rows))
+        for i in range(n):
+            v = float(vals[i])
+            if not math.isfinite(v):
+                continue
+            b = int(self.last_rows[i])
+            self._sum[b] += v
+            self._cnt[b] += 1.0
+        self._apply_deltas()
+        return n
+
+    def _apply_deltas(self) -> None:
+        d_sum = self._sum - self._prev_sum
+        d_cnt = self._cnt - self._prev_cnt
+        touched = d_cnt > 0
+        if not bool(touched.any()):
+            return
+        step_mean = np.zeros(self.n_blocks, dtype=np.float64)
+        step_mean[touched] = d_sum[touched] / d_cnt[touched]
+        d = self.ema_decay
+        for b in np.nonzero(touched)[0]:
+            if self.obs_count[b] == 0:
+                self.loss_ema[b] = step_mean[b]
+            else:
+                self.loss_ema[b] = d * self.loss_ema[b] + (1.0 - d) * step_mean[b]
+        self.obs_count[touched] += d_cnt[touched].astype(np.int64)
+        self._prev_sum = self._sum.copy()
+        self._prev_cnt = self._cnt.copy()
+        self._compute_weights()
+
+    def sync_dist(self, device=None) -> int:
+        """DDP 全 rank の難度統計を all_reduce(SUM) で同期し、同じ EMA を持つ。"""
+        if _dist_world_size() <= 1:
+            return 0
+        import torch.distributed as dist
+        dev = torch.device(device) if device is not None else self.device
+        try:
+            if dist.get_backend() == "nccl" and dev.type != "cuda":
+                dev = torch.device("cuda")
+        except Exception:  # noqa: BLE001
+            pass
+        pack = torch.from_numpy(np.stack([self._sum, self._cnt]).astype(np.float32)).to(dev)
+        dist.all_reduce(pack, op=dist.ReduceOp.SUM)
+        arr = pack.cpu().numpy().astype(np.float64)
+        self._sum = arr[0].copy()
+        self._cnt = arr[1].copy()
+        self._apply_deltas()
+        self.syncs += 1
+        return self.syncs
+
+    def state_dict(self) -> dict:
+        return {"seq_len": self.seq_len, "loss_ema": self.loss_ema.copy(),
+                "obs_count": self.obs_count.copy(), "sum": self._sum.copy(), "cnt": self._cnt.copy(),
+                "prev_sum": self._prev_sum.copy(), "prev_cnt": self._prev_cnt.copy()}
+
+    def load_state_dict(self, sd: dict) -> None:
+        if not sd:
+            return
+        self.loss_ema = np.asarray(sd.get("loss_ema", self.loss_ema), dtype=np.float64)
+        self.obs_count = np.asarray(sd.get("obs_count", self.obs_count), dtype=np.int64)
+        self._sum = np.asarray(sd.get("sum", self._sum), dtype=np.float64)
+        self._cnt = np.asarray(sd.get("cnt", self._cnt), dtype=np.float64)
+        self._prev_sum = np.asarray(sd.get("prev_sum", self._prev_sum), dtype=np.float64)
+        self._prev_cnt = np.asarray(sd.get("prev_cnt", self._prev_cnt), dtype=np.float64)
+        self._compute_weights()
+
+    def describe(self) -> str:
+        obs = int((self.obs_count > 0).sum())
+        return (f"difficulty_sampling (blocks={self.n_blocks}, observed={obs}, gamma={self.gamma}, "
+                f"ema_decay={self.ema_decay}, repetition_aware={self.repetition_aware})")
+
+
+class PrefetchSampler:
+    """v6 データ読み込み非同期先読み: バックグラウンドスレッドで次バッチを準備する。
+
+    CUDA では CorpusSampler が pinned memory + non_blocking で転送するので、
+    サンプリングと H2D 転送がモデルの計算と重なる。``sample()`` はキューから取り出すだけ。
+    """
+
+    def __init__(self, sampler, batch_size: int, device, depth: int = 2):
+        self.sampler = sampler
+        self.batch_size = int(batch_size)
+        self.device = device
+        self._q: "queue.Queue" = queue.Queue(maxsize=max(1, int(depth)))
+        self._stop = threading.Event()
+        self.error: Optional[BaseException] = None
+        self._thread = threading.Thread(target=self._run, name="kouun-prefetch", daemon=True)
+        self._thread.start()
+
+    def _put(self, item) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self) -> None:
+        try:
+            while not self._stop.is_set():
+                ids, labels = self.sampler.sample(self.batch_size, self.device)
+                if not self._put((ids, labels)):
+                    break
+        except BaseException as e:  # noqa: BLE001
+            self.error = e
+            self._put(None)
+
+    def sample(self, batch_size: Optional[int] = None, device=None):
+        if batch_size is not None and int(batch_size) != self.batch_size:
+            return self.sampler.sample(int(batch_size), device if device is not None else self.device)
+        item = self._q.get()
+        if item is None:
+            raise RuntimeError(f"prefetch sampler failed: {self.error}")
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            while True:
+                self._q.get_nowait()
+        except queue.Empty:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def describe(self) -> str:
+        return f"prefetch(depth={self._q.maxsize}) -> {self.sampler.describe()}"

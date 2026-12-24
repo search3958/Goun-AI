@@ -23,6 +23,80 @@ _TOKEN_RE = re.compile(r"[0-9A-Za-z]+|[ぁ-んァ-ヶー一-龯]")
 # 意味のある文字 (英数・かな・カナ・漢字)
 _MEANINGFUL_RE = re.compile(r"[0-9A-Za-zぁ-んァ-ヶー一-龯]")
 
+# ---- v6: 対話のボイラープレート / コードヘッダ・ライセンス・マイグレーション・ノイズ ----
+_AI_IDENTITY_RE = re.compile(
+    r"(?:オープンアシスタントです|オープンアシスタントとして|Open ?Assistant|OpenAssistant|私はAI(?:アシスタント|言語モデル)?です|"
+    r"AI(?:アシスタント|言語モデル)です|仮想アシスタントです|ChatGPTです|アシスタントAIです|"
+    r"(?:^|[^A-Za-z])As an AI(?: language model)?|[^A-Za-z]I am an AI(?: language model)?|"
+    r"[^A-Za-z]I'm an AI(?: language model)?|[^A-Za-z]AI language model)", re.I)
+_APOLOGY_START_RE = re.compile(
+    r"^(?:申し訳ありませんが|申し訳ございませんが|申し訳ありません|申し訳ございません|"
+    r"すみませんが[、, ]*(?:私|I[^A-Za-z])|I'm sorry, but I (?:don't|cannot|can't|do not|have no|am unable)|"
+    r"I am sorry, but I (?:don't|cannot|can't)|Sorry,? but I (?:cannot|can't))", re.I)
+_BACKCHANNEL_START_RE = re.compile(r"^(?:確かに[！!。、]|Absolutely[!,]|Certainly[!,]|Of course[!,])")
+_ANSWER_SPLIT_RE = re.compile("(?:## 回答|## Response)" + chr(10))
+
+# コードの先頭ヘッダ / ライセンス / コーディング宣言 (行単位で除去)
+_HSPACE = " " + chr(9)
+_TABCLS = "[ " + chr(9) + "]*"
+_CODE_LINE_NOISE_RE = re.compile(
+    "^" + _TABCLS + "(?:#!.*|"
+    "#" + _TABCLS + "[-][*][-]" + _TABCLS + "coding[:=].*|#.*(?:copyright|licen[sc]e|spdx-|all rights reserved|"
+    "permission is hereby|merchantability|this file is part of|distributed under|"
+    "see (?:the )?license|"
+    "type: ignore).*|"
+    "(?:/[*]|[*]|//).*(?:copyright|licen[sc]e|spdx-|all rights reserved).*)$", re.I)
+_MIGRATION_MARKERS = (
+    "django.db import migrations", "django.db.migrations", "class Migration(",
+    "migrations.Migration", "migrations.CreateModel", "migrations.AddField",
+    "migrations.AlterField", "migrations.DeleteModel",
+)
+
+
+def dialogue_noise_reason(text: str):
+    """v6: 対話・SFT テキストのボイラープレート判定。ノイズなら理由文字列、正常なら None。
+
+    - ``ai_identity`` : 「オープンアシスタントです」「OpenAssistant」「As an AI language model」等の他 AI 自己紹介
+    - ``over_apology``: 回答冒頭の過剰謝罪（「申し訳ありませんが」「I'm sorry, but I don't have」等） / 連発
+    - ``backchannel`` : 「確かに！」「Absolutely!」など翻訳相槌だけの冒頭
+    回答部分（``## 回答`` / ``## Response`` の後）があればそこだけ、なければ全体を見る。
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    parts = _ANSWER_SPLIT_RE.split(text)
+    ans = parts[-1].strip() if len(parts) > 1 else text.strip()
+    if not ans:
+        return None
+    if _AI_IDENTITY_RE.search(ans) or (len(parts) > 1 and _AI_IDENTITY_RE.search(parts[0])):
+        return "ai_identity"
+    if _APOLOGY_START_RE.match(ans):
+        return "over_apology"
+    if ans.count("申し訳") > 2 or len(re.findall(r"I'?m sorry|I am sorry", ans, flags=re.I)) > 1:
+        return "over_apology"
+    if _BACKCHANNEL_START_RE.match(ans):
+        return "backchannel"
+    return None
+
+
+def is_code_migration_noise(text: str) -> bool:
+    """django の migrations ファイルなどノイズ性の高いマイグレーションコードか。"""
+    s = str(text or "")
+    return any(m in s for m in _MIGRATION_MARKERS)
+
+
+def clean_code_text(text: str, drop_migrations: bool = True) -> str:
+    """v6: コードデータの生ヘッダ・ライセンス・コーディング宣言行を除去する。
+
+    マイグレーションファイル (``drop_migrations=True``) は全体を "" として弾く。
+    """
+    if not isinstance(text, str):
+        return ""
+    if drop_migrations and is_code_migration_noise(text):
+        return ""
+    kept = [ln.rstrip() for ln in text.splitlines() if not _CODE_LINE_NOISE_RE.match(ln.rstrip())]
+    return "\n".join(kept).strip()
+
+
 # MinHash の決定的なハッシュ混ぜ (固定 salt)
 _SALT_A = (
     0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB, 0xD6E8FEB86659FD93,
@@ -160,8 +234,9 @@ class NearDuplicateFilter:
     def __init__(self, enabled: bool = True, near_dup: bool = True, min_chars: int = 16,
                  shingle_n: int = 5, num_hashes: int = 16, bands: int = 8,
                  threshold: float = 0.8, max_exact: int = 2_000_000,
-                 max_buckets: int = 4_000_000):
+                 max_buckets: int = 4_000_000, filter_ai_boilerplate: bool = True):
         self.enabled = bool(enabled)
+        self.filter_ai_boilerplate = bool(filter_ai_boilerplate)
         self.near_dup = bool(near_dup) and self.enabled
         self.min_chars = int(min_chars)
         self.shingle_n = int(shingle_n)
@@ -193,6 +268,8 @@ class NearDuplicateFilter:
         if not self.enabled:
             return "ok"
         if is_noisy_text(text, min_chars=self.min_chars):
+            return "noise"
+        if self.filter_ai_boilerplate and dialogue_noise_reason(text) is not None:
             return "noise"
         h = exact_text_hash(text)
         if h in self.exact:

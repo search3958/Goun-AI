@@ -36,6 +36,18 @@ _KEEP_SUBSTRINGS = (
     "norm", "sink_logits", "dt_bias", "A_log", ".D", "e_score_correction",
     "q4_meta",
 )
+# v6 --mixed-fp16: INT4 にせず FP16 で維持するキー (embedding / router / RMSNorm)
+_MIXED_FP16_SUBSTRINGS = ("embed_tokens", "lm_head", "router", "norm")
+
+
+def should_keep_fp16(key: str, tensor: torch.Tensor) -> bool:
+    """--mixed-fp16 で FP16 のまま維持する (量子化しない) テンソルか。"""
+    if not tensor.is_floating_point():
+        return False
+    lk = key.lower()
+    if "e_score_correction_bias" in lk:
+        return False          # ルーター負荷分散バイアスは FP32 のまま
+    return any(s in lk for s in _MIXED_FP16_SUBSTRINGS)
 
 
 def should_quantize(key: str, tensor: torch.Tensor) -> bool:
@@ -92,10 +104,16 @@ def unpack_int4(packed: torch.Tensor, scale: torch.Tensor, shape, group_size: in
     return w.reshape(shape).to(dtype)
 
 
-def quantize_state_dict(sd: Dict[str, torch.Tensor], group_size: int = 128):
-    """state_dict を量子化して (new_sd, meta) を返す。"""
+def quantize_state_dict(sd: Dict[str, torch.Tensor], group_size: int = 128,
+                        mixed_fp16: bool = False):
+    """state_dict を量子化して (new_sd, meta) を返す。
+
+    v6 ``mixed_fp16=True``: 量子化対象 (attention/SSM/MoE/MTP の 2D 線形重み) は INT4 グループ量子化し、
+    embedding / router / RMSNorm は FP16 のまま維持する (重みサイズと誤差を実測して出力)。
+    """
     out: Dict[str, torch.Tensor] = {}
     meta: Dict[str, dict] = {}
+    kept_fp16: list = []
     for k, v in sd.items():
         t = v.detach().cpu().contiguous()
         if should_quantize(k, t):
@@ -105,17 +123,29 @@ def quantize_state_dict(sd: Dict[str, torch.Tensor], group_size: int = 128):
             meta[k] = {"shape": list(t.shape), "orig_dtype": str(t.dtype).replace("torch.", ""),
                        "group_size": int(group_size), "numel": int(t.numel())}
         else:
+            if mixed_fp16 and should_keep_fp16(k, t):
+                t = t.to(torch.float16)
+                kept_fp16.append(k)
             out[k] = t
+    if mixed_fp16:
+        meta["__mixed_fp16_kept__"] = kept_fp16  # type: ignore[assignment]
     return out, meta
 
 
+def _split_mixed_meta(meta: dict):
+    kept = meta.get("__mixed_fp16_kept__", []) if isinstance(meta, dict) else []
+    qmeta = {k: v for k, v in meta.items() if not k.startswith("__")}
+    return qmeta, kept
+
+
 def dequantize_state_dict(qsd: Dict[str, torch.Tensor], meta: Dict[str, dict]) -> Dict[str, torch.Tensor]:
+    qmeta, _kept = _split_mixed_meta(meta)
     sd: Dict[str, torch.Tensor] = {}
     for k, v in qsd.items():
         if k.endswith(".q4_packed") or k.endswith(".q4_scale"):
             continue
         sd[k] = v
-    for k, m in meta.items():
+    for k, m in qmeta.items():
         packed = qsd[f"{k}.q4_packed"]
         scale = qsd[f"{k}.q4_scale"]
         dtype_name = m.get("orig_dtype", "float16")
@@ -126,16 +156,17 @@ def dequantize_state_dict(qsd: Dict[str, torch.Tensor], meta: Dict[str, dict]) -
 
 def quantization_report(orig: Dict[str, torch.Tensor], restored: Dict[str, torch.Tensor],
                         meta: Dict[str, dict]) -> dict:
+    qmeta, _kept = _split_mixed_meta(meta)
     max_abs = 0.0
     max_rel = 0.0
-    for k in meta:
+    for k in qmeta:
         a = orig[k].float()
         b = restored[k].float()
         diff = (a - b).abs()
         max_abs = max(max_abs, float(diff.max().item()))
         denom = a.abs().mean().clamp(min=1e-8).item()
         max_rel = max(max_rel, float(diff.mean().item()) / denom)
-    return {"quantized_tensors": len(meta), "max_abs_error": max_abs, "mean_abs_rel_error": max_rel}
+    return {"quantized_tensors": len(qmeta), "max_abs_error": max_abs, "mean_abs_rel_error": max_rel}
 
 
 def main(argv=None) -> int:
@@ -143,10 +174,14 @@ def main(argv=None) -> int:
     p.add_argument("--bundle", required=True, help="FP16 model.safetensors があるバンドルフォルダ")
     p.add_argument("--weights", default=None, help="入力 safetensors (既定 <bundle>/model.safetensors)")
     p.add_argument("--out", default=None, help="出力 4bit safetensors (既定 <bundle>/model-4bit.safetensors)")
-    p.add_argument("--group-size", type=int, default=128, help="1 グループの重み数 (既定 128)")
+    p.add_argument("--group-size", type=int, default=None,
+                   help="1 グループの重み数 (未指定: 通常 128 / --mixed-fp16 は 64)")
+    p.add_argument("--mixed-fp16", action="store_true",
+                   help="v6: INT4 (group 64) + embedding/router/RMSNorm を FP16 維持する混合量子化 (サイズと誤差を出力)")
     p.add_argument("--verify", action="store_true", help="再展開して元の重みとの誤差を検証する")
     p.add_argument("--dequantized-out", default=None, help="再展開した重みを safetensors に書き出す (検証用)")
     args = p.parse_args(argv)
+    group_size = int(args.group_size) if args.group_size is not None else (64 if args.mixed_fp16 else 128)
 
     src = args.weights or os.path.join(args.bundle, "model.safetensors")
     if not os.path.exists(src):
@@ -155,13 +190,16 @@ def main(argv=None) -> int:
     if not src.endswith(".safetensors"):
         print("エラー: --weights は safetensors ファイルを指定してください", file=sys.stderr)
         return 1
-    out_path = args.out or os.path.join(os.path.dirname(os.path.abspath(src)), "model-4bit.safetensors")
+    out_path = args.out or os.path.join(os.path.dirname(os.path.abspath(src)),
+                                        "model-4bit-mixed-fp16.safetensors" if args.mixed_fp16 else "model-4bit.safetensors")
 
     from safetensors.torch import load_file, save_file
     sd = load_file(src, device="cpu")
-    qsd, meta = quantize_state_dict(sd, group_size=args.group_size)
+    qsd, meta = quantize_state_dict(sd, group_size=group_size, mixed_fp16=bool(args.mixed_fp16))
+    qmeta, kept_fp16 = _split_mixed_meta(meta)
     save_file(qsd, out_path, metadata={
-        "format": "pt", "quantization": "int4_groupwise", "group_size": str(args.group_size),
+        "format": "pt", "quantization": "int4_groupwise_mixed_fp16" if args.mixed_fp16 else "int4_groupwise",
+        "group_size": str(group_size), "mixed_fp16": "true" if args.mixed_fp16 else "false",
         "quantized_keys": json.dumps(meta, ensure_ascii=False),
     })
     orig_bytes = os.path.getsize(src)
@@ -169,13 +207,16 @@ def main(argv=None) -> int:
     print(f"入力: {src} ({orig_bytes:,} bytes)")
     print(f"出力: {out_path} ({new_bytes:,} bytes)")
     print(f"圧縮率: {new_bytes / max(1, orig_bytes):.3f} ({orig_bytes / max(1, new_bytes):.2f}x)  "
-          f"量子化テンソル数: {len(meta)} / 全体 {len(sd)}")
+          f"量子化テンソル数: {len(qmeta)} / 全体 {len(sd)}" + (f"  mixed_fp16維持: {len(kept_fp16)} tensors" if args.mixed_fp16 else ""))
 
-    if args.verify or args.dequantized_out:
+    if args.verify or args.dequantized_out or args.mixed_fp16:
         restored = dequantize_state_dict(qsd, meta)
         rep = quantization_report(sd, restored, meta)
         print(f"再展開検証: max_abs_error={rep['max_abs_error']:.5f}  "
               f"mean_abs_rel_error={rep['mean_abs_rel_error']:.5f}  ({rep['quantized_tensors']} tensors)")
+        if args.mixed_fp16:
+            print(f"mixed-fp16: group_size={group_size} / embedding・router・RMSNorm は FP16 維持 ({len(kept_fp16)} tensors) / "
+                  f"重みサイズ {orig_bytes:,} → {new_bytes:,} bytes ({new_bytes / max(1, orig_bytes) * 100:.1f}%)")
         if args.dequantized_out:
             save_file(restored, args.dequantized_out, metadata={"format": "pt", "dequantized_from": os.path.basename(out_path)})
             print(f"再展開ファイル: {args.dequantized_out} ({os.path.getsize(args.dequantized_out):,} bytes)")

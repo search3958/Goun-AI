@@ -808,3 +808,227 @@ python3 -m unittest discover -s tests -t .   # 全 134 テスト
 - `--curriculum auto|off`, `--repetition-aware auto|on|off`
 - `prepare_corpus.py` / `prepare_sft.py`: `--dedup` (`--no-dedup` で無効), `--near-dup` (`--no-near-dup`)
 
+
+---
+
+## 9. v6 アップデート（10分前提の学習システム・実用SFT・5種MoE・MLX/INT4/MTP推論）
+
+v5 の互換を維持したまま、3 本柱を実装しました（新機能はすべてフラグ/プリセットで切替可能、既定は v5 互換）。
+
+### 9-1. Pillar A: 10分前提（前処理別）の学習システム＆計算効率
+
+#### 10分プリセット (`kaggle_train_t4x2.sh --ten-min`)
+
+前処理（コーパス/SFT/トークナイザ）は別枠で、**学習ループだけを `TIME_LIMIT=600` 秒**に収めます。
+
+```bash
+./scripts/kaggle_train_t4x2.sh --ten-min --dry-run        # 設定確認
+./scripts/kaggle_train_t4x2.sh --ten-min                  # 本番
+```
+
+`--ten-min` が入れる既定値（明示指定した項目は上書きしない）:
+
+| 項目 | 値 | 意味 |
+|---|---|---|
+| `TIME_LIMIT` | `600` | 学習ループ 10 分で安全停止（前処理は別枠） |
+| `LR` | `1.0e-3` | 10 分プリセット既定 Peak LR |
+| `WARMUP_FRAC` / `WSD_DECAY_FRAC` | `0.03` / `0.35` | 短い warmup (3%) + 終盤 cooldown (WSD) |
+| `EMA_DECAY` / `EMA_EVERY` | `0.985` / `4` | 軽量 EMA（4 step に 1 回更新、終盤 raw vs EMA を固定 eval 比較採用） |
+| `MTP_WEIGHT_END` | `0.05` | MTP 重みを早期減衰し後半の勾配を本体 lm_loss へ |
+| `PROGRESSIVE_SEQLEN` | `64,128,256` | 序盤は短文で step 数を稼ぎ後半に伸ばす（boundary mask と両立） |
+| `SELECTIVE_LOSS_ALPHA` | `0.2` | 簡単すぎる低損失トークンの重みを `1 - α·exp(-ce)` に下げる |
+| `DIFFICULTY_SAMPLING` | `auto` | per-block loss EMA に基づくオンライン難度サンプリング（DDP 全 rank 同期） |
+| `DATA_PREFETCH` | `auto` | 非同期先読み（pinned memory / `non_blocking`） |
+| `SFT_SOURCES` | `jp_curated_chat,jp_qa_reasoning,smol_smoltalk,dolly_ja,oasst_ja,code_ja,gsm8k_en` | 知識解説・自然日本語対話・実用コード説明寄り |
+| `CORPUS_WEIGHTS` | `wiki_ja=36,fineweb_ja=28,oasst_ja=18,jp_qa_reasoning=12,jp_curated_chat=10,...` | 同上（知識解説・自然日本語対話・実用コード説明へ再配分） |
+| `VOCAB_SIZE` | `16384` 維持 | `scripts/check_vocab_fertility.py` の実測根拠（下記） |
+
+#### 前処理キャッシュ (`--cache-dir` / `--save-cache`)
+
+前処理結果を Kaggle Dataset に置くと **corpus / SFT / tokenizer を自動検出してスキップ** します。
+
+```
+<cache>/corpus/manifest.json    # prepare_corpus.py の出力ディレクトリ
+<cache>/sft/sft.jsonl           # prepare_sft.py の出力
+<cache>/tokenizer.json
+```
+
+```bash
+# 1) キャッシュ作成（1 回だけ）: /kaggle/working にコピーされる
+./scripts/kaggle_train_t4x2.sh --ten-min --save-cache /kaggle/working/goun-cache
+
+# 2) Kaggle の「New Dataset」で goun-cache をアップロード（Public/Private 任意）
+
+# 3) 次回から再利用: --cache-dir で指定（または /kaggle/input/goun-cache に置けば自動検出）
+./scripts/kaggle_train_t4x2.sh --ten-min --cache-dir /kaggle/input/goun-cache
+```
+
+自動検出パス: `/kaggle/input/goun-cache`, `/kaggle/input/goun-ai-cache`, `/kaggle/input/datasets/*/goun-cache`。
+`--help` にも同じ手順を記載しています。
+
+#### 語彙 8k vs 16k の実測 (`scripts/check_vocab_fertility.py`)
+
+HF datasets-server から日英サンプル 11.60 MiB（wiki_ja 5.44 / wiki_en 1.81 / smol-smoltalk 2.42 / jp_qa_reasoning 1.20 / jp_curated_chat 0.72）を取得して 8192 と 16384 の BPE を学習・比較（結果は `eval/vocab_fertility.json`）:
+
+| sample | 8192 tok (chars/tok) | 16384 tok (chars/tok) |
+|---|---|---|
+| Hello | 3 (1.67) `['H','ell','o']` | 2 (2.50) `['H','ello']` |
+| Python | 2 (3.00) `['P','ython']` | 1 (6.00) `['Python']` |
+| 日本語の首都は東京です | 5 (2.20) | 5 (2.20) |
+| HTMLとは？ | 5 (1.40) | 4 (1.75) |
+| Pythonとは？ | 4 (2.25) | 3 (3.00) |
+| Hello を日本語で？ | 8 (1.50) | 6 (2.00) |
+| 英語でこんにちはは？ | 9 (1.11) | 7 (1.43) |
+| 全 14 サンプル合計 chars/token | **2.1415** | **2.4149** |
+
+**判定: 16k 既定を維持**（8k は 14 サンプル中 9 件でトークン数が悪化、`Hello`→`H+ell+o` / `Python`→`P+ython`）。8k で軽量化したい場合は `--vocab-size 8192` を指定できます。
+
+#### 計算効率
+
+- `--compile auto|on`: 失敗時は eager に自動フォールバック（初期化失敗・実行時例外の両方）。`auto` は CUDA + `--moe-mode capacity` + 単一 GPU で有効。
+- fused AdamW: CUDA で `fused=True` を試し、非対応時は `foreach=True` / 通常 AdamW に自動フォールバック（v5 から維持・テスト追加）。
+- データ非同期先読み (`--data-prefetch auto|on|off`): CUDA かつ mixer 無しなら `PrefetchSampler`（バックグラウンドスレッド + pinned memory + `non_blocking`）。
+- DDP: `gradient_as_bucket_view=True`（既定）+ `bucket_cap_mb=25`（既定）。
+- デコード: greedy は **デバイス上だけで生成し host 同期を最後の 1 回に集約**（`decode_syncs=1`）。`chat.py` は多ターンで KV/SSM キャッシュを再利用（`ChatSession`、prefix 一致時のみ差分 feed、不一致は自動リセットで完全一致を保証）。
+
+### 9-2. Pillar B: 実用データ品質・会話能力の根本改善
+
+#### ノイズ除去強化 (`kouun/dedup.py` / `prepare_corpus.py` / `prepare_sft.py`)
+
+- 対話ボイラープレート: 「オープンアシスタントです」「OpenAssistant」「As an AI language model」等の他 AI 自己紹介、「申し訳ありませんが…」「I'm sorry, but I don't have…」等の過剰謝罪、冒頭の「確かに！」「Absolutely!」相槌を `dialogue_noise_reason()` で判定し `NearDuplicateFilter` が noise として除外。
+- コードノイズ: `#!/usr/bin/env`・`# -*- coding:`・`# Copyright`・`# Licensed under`・SPDX 等の行を `clean_code_text()` が除去。django の `migrations`（`django.db import migrations` / `class Migration(` 等）はファイルごと除外。`stack_python` / `code_ja` / `code_en` に適用。
+
+#### 高品質・実用合成 SFT (`scripts/build_practical_sft.py`, 348 件)
+
+`prepare_sft.py --include-practical`（既定 on）で自動統合。単体実行は `python scripts/build_practical_sft.py --out data/sft/practical_sft.jsonl`。
+
+- **自己認識**: 「あなたは誰？」「Who are you?」→ 孤雲LLM として短く自然に名乗る
+- **聞き返し**: 「首都はどこ？」→「どこの国の首都ですか？日本なら東京です。」「それは何？」「macOS」など
+- **わからない**: 文脈不足の質問に「情報が足りずわかりません」/ "I don't know"
+- **説明 vs コード**: 「Pythonとは？」「HTMLとは？」→ 説明文のみ（コードなし）／「コードを書いて」の時だけコード
+- **基礎タスク**: 四則演算（`1+1を計算して`→`1 + 1 = 2 です。` 等 100+ 問）、日英翻訳（`Hello を日本語で？`→`こんにちは`、`英語でこんにちはは？`→`Hello` 等 100+ 問）、短い事実 Q&A（日本の首都は東京です 等）
+
+#### 外部の高品質 JA/EN データセット追加（4 ソース、2026-12-24 に HF API + datasets-server で実在確認）
+
+すべて `gated=false` / `private=false` を `https://huggingface.co/api/datasets/<repo>`、カラムと実 row を `https://datasets-server.huggingface.co/{splits,first-rows,rows,size}` で確認:
+
+| 名前 | repo | ライセンス | 確認できた内容 |
+|---|---|---|---|
+| `jp_qa_reasoning` | `hotchpotch/japanese-qa-reasoning-100k` | ODC-By 1.0 | 106,101 rows / 257 MB。columns: `question`, `answer`, `reasoning` 等。日本語 QA 実 row 確認（例: 「生体認証の認知度が最も高い認証方法は何か？」→「指紋が最も高く…」） |
+| `jp_curated_chat` | `Takenoko12345678/Japanese-SFT-Tengentoppa-Curated-12K` | CC-BY-4.0 | config default: 12,200 rows / 11.8 MB。`messages` (role/content)、`kind` (short/long)。自然な日本語チャット実 row 確認 |
+| `smol_smoltalk` | `HuggingFaceTB/smol-smoltalk` | Apache-2.0 | 484,570 rows / 971 MB。`messages` + `source`（smol-magpie-ultra-short 270k, openhermes-50k 47k, self-oss-instruct 48k 等） |
+| `gsm8k_en` | `openai/gsm8k` (config `main`, split `train`) | MIT | config main: 8,792 rows (train+test) / 2.7 MB。`question` + `answer`（`<<...>>` 注釈は読みやすい式に整形、`####` は "The answer is" に置換） |
+
+`prepare_corpus.py` と `prepare_sft.py` の両方に追加（extractor: `qa` / `messages_pairs` / `gsm8k`）。ノイズ除去フィルタも新ソースに適用されます。
+
+### 9-3. Pillar C: 5 種 MoE 拡張 ＋ 推論高速化パック
+
+#### 5 種 MoE（すべて既定 off・単体フラグ切替、`KouunConfig` 検証付き）
+
+| # | 機能 | train.py フラグ | config | 要点 |
+|---|---|---|---|---|
+| ① | Shared-Trunk + Micro-LoRA Experts | `--moe-micro-lora [--moe-micro-lora-experts 64] [--moe-micro-lora-rank 4]` | `moe_micro_lora`, `moe_micro_lora_experts`, `moe_micro_lora_rank` | 共通 SwiGLU 幹 (`base_ffn`) + 超軽量 LoRA Expert 64〜128 個（rank 4 既定）。`MicroLoRAMoE` が packed padded bmm 学習 / gather eval を継承 |
+| ② | Split-Dim / Multi-Head MoE | `--moe-split-heads 2` | `moe_split_heads` | 隠れ次元 D を H 分割し、各サブベクトルが独立に group-limited top-k routing。担当 expert は `[D/H, F]` 行列なので **FLOPs・パラメータ数は通常 MoE と同等**（E^H の組み合わせ）。`SplitDimMoE` |
+| ③ | Token-Difficulty Dynamic Top-K | `--moe-dynamic-topk [--moe-dynamic-topk-easy-thr 0.85] [--moe-dynamic-topk-hard-thr 0.62]` | `moe_dynamic_topk` 等 | 簡単トークン（top-1 重み ≥ easy）は **0 expert**（shared のみ）、通常 top-1、難トークン（≤ hard）は top-2。しきい値ゲートは sigmoid で微分可能 |
+| ④ | Cross-Layer Shared Expert Bank | `--moe-shared-bank-size 2` | `moe_shared_bank_size` | 隣接 N 層で同一 Expert プール（`PackedSwiGLUExperts` / SplitDim heads / Micro-LoRA アダプタ）を共有。パラメータ数削減・L2 キャッシュ効率化 |
+| ⑤ | Momentum Router | `--moe-router-momentum 0.5` | `moe_router_momentum` | 直前トークンの routing スコア（detach）を混合 `(1-m)·s_t + m·s_{t-1}`（文書境界でリセット）。T=1 decode は通常経路 |
+
+#### Mixed INT4 量子化 (`scripts/quantize_4bit.py --mixed-fp16`)
+
+- 2D 線形重み（attention/SSM/MoE/MTP）を **group_size=64** で INT4 対称量子化、**embedding / router / RMSNorm は FP16 維持**（router の `e_score_correction_bias` は FP32）。
+- 重みサイズ・圧縮率・再展開誤差 (`max_abs_error`, `mean_abs_rel_error`) を出力。
+
+```bash
+python scripts/quantize_4bit.py --bundle outputs/kouun-0.1b --mixed-fp16 --verify
+# → model-4bit-mixed-fp16.safetensors（embedding は fp16 のまま、線形層のみ INT4）
+```
+
+#### MTP 自己投機デコード
+
+`generate_speculative` + `chat.py --speculative`（v3 から継続、v6 で greedy 完全一致をテストで固定）。CPU ベンチ (学習済み相当の小モデル) では **backbone forward 24 → 19**（23 tokens, accepted 10 / rejected 4, greedy 一致）。
+
+#### MLX / Metal バックエンド（Apple Silicon 向け基盤）
+
+```bash
+pip install mlx   # macOS (Apple Silicon) のみ
+python scripts/export_mlx.py --bundle outputs/kouun-0.1b --out outputs/kouun-0.1b-mlx --quantize int4
+python scripts/chat_mlx.py --bundle outputs/kouun-0.1b-mlx --prompt "日本の首都は？"
+```
+
+- `scripts/export_mlx.py`: safetensors → MLX バンドル変換（MLX 無しでも量子化なし変換＋`--verify` は動作。`--quantize int4` は `mx.quantize` を使用し、MLX 未導入なら `pip install mlx` の案内を出して exit 2）。
+- `scripts/chat_mlx.py`: MLX 利用可なら `kouun/mlx_model.py` で推論、未インストールなら明快な導入手順を表示して exit 2。
+- **未検証（正直な注記）**: Linux sandbox では MLX が動かないため、`kouun/mlx_model.py` の実機 M2 Pro での数値一致・tok/s（目標 3,000+ tok/s）は **未計測** です。構文・変換ロジック・ガードは検証済み。実装は正しさ優先の参照実装（SSM は 1 トークンずつのキャッシュ再帰）で、高速化は次段階（チャンク SSD / `mx.compile` / Metal カーネル）の想定です。
+
+### 9-4. CPU 実測ベンチ (`scripts/bench_v6.py`, 4 threads / micro_batch=2 / repeats=3)
+
+`python scripts/bench_v6.py --repeats 3 --json eval/bench_v6_cpu.json` の実測:
+
+#### 1) v5 既定 vs v6 10分設定（training step = forward + chunked CE + backward + optimizer）
+
+| config | step ms | tok/step | tok/s | EMA cost/step ms |
+|---|---|---|---|---|
+| v5 default (16k, seq256, EMA every1) | 276.2 | 512 | 1853.7 | 4.26 |
+| v6 10min (16k, seq128, EMA/4, selective .2) | 135.3 | 256 | 1892.7 | 0.47 |
+| v6 10min (16k, seq256, EMA/4, selective .2) | 236.6 | 512 | 2163.7 | 0.52 |
+| v6 10min (8k, seq256, EMA/4, selective .2) | 154.9 | 512 | 3304.7 | 0.41 |
+
+- 16k 維持でも seq256 の 1 トークンあたり速度は 1854 → 2164 tok/s (+16.7%)、EMA 更新コストは 4.26 → 0.52 ms/step（1/8）。
+- 8k は 3305 tok/s と速いが、上記 fertility 実測の通り分割品質が落ちるため 16k 既定。
+
+#### 2) 5 種 MoE（d_model=256 / 4 層 / expert_ff=64 / vocab=4096, B=2 T=64, forward のみ）
+
+| variant | total params | active params | fwd ms | tok/s |
+|---|---|---|---|---|
+| baseline (DeepSeekMoE) | 5,687,888 | 3,721,856 | 12.4 | 10326.4 |
+| ①Micro-LoRA (64 experts r4) | 4,102,736 | 3,595,088 | 10.8 | 11876.1 |
+| ②Split-Dim (heads=2) | 5,687,888 | 3,721,904 | 11.6 | 11019.8 |
+| ③Dynamic Top-K | 5,687,888 | 3,721,856 | 11.2 | 11421.2 |
+| ④Shared Bank (size=2) | 4,508,240 | 3,721,856 | 14.6 | 8765.4 |
+| ⑤Momentum Router (0.5) | 5,687,888 | 3,721,856 | 15.2 | 8417.0 |
+
+- ① はパラメータ -28%。② は通常 MoE と完全に同パラメータ数。④ はパラメータ -20.7%。
+- ③ は未学習 random router では top-1 重みが 0.5 付近に集中し全トークン hard (2 expert) になるため active 削減は出ない（学習で router が尖ると easy/normal が増える。動作は `tests/test_v6_features.py::test_03_dynamic_topk_easy_zero_normal_one_hard_two` の作った router で easy=0 / normal=1 / hard=2 expert・active 平均 1.0 を検証）。
+
+#### 3) MTP 自己投機デコード
+
+| decode | backbone forwards | 生成 tokens | elapsed s | tok/s |
+|---|---|---|---|---|
+| 通常キャッシュ (greedy) | 24 | 23 | 0.047 | 488.2 |
+| 自己投機 (MTP) | **19** | 23 | 0.096 | 240.7 |
+
+- greedy 出力は完全一致（`greedy_match=True`）、backbone forward は 24 → 19（accepted 10 / rejected 4）。
+- 極小モデル・CPU では MTP ブロックと Python オーバーヘッドが支配的なため wall-clock は遅い（forward 回数削減の効果はモデルが大きい実機で出る想定）。
+
+### 9-5. v6 評価スイート (`eval/fixed_eval_suite_v6.json`)
+
+v5 の 16 問に **ユーザー実ログ代表 7 問** を追加した 23 問（version 2）。同じ条件で走らせれば v5→v6 の改善を定量（反復率・文字数・停止理由）と定性（`reference` 列との比較）で比較できます:
+
+`首都はどこ？` / `HTMLとは` / `Pythonとは` / `1+1を計算して` / `Hello を日本語で？` / `英語でこんにちはは？` / `あなたは誰？`
+
+```bash
+python scripts/eval_suite.py --bundle outputs/kouun-0.1b \
+    --suite eval/fixed_eval_suite_v6.json --out outputs/kouun-0.1b/eval_suite_v6.json
+```
+
+`kaggle_train_t4x2.sh` の 5.5) は `eval/fixed_eval_suite_v6.json` があれば自動でそれを使います。
+
+### 9-6. v6 新フラグ一覧 (`scripts/train.py`)
+
+- `--warmup-frac 0.03`, `--wsd-decay-frac 0.35`, `--ema-every 4`, `--mtp-weight-end 0.05`
+- `--progressive-seqlen 64,128,256`, `--selective-loss-alpha 0.2`
+- `--difficulty-sampling auto|off`, `--difficulty-gamma 0.5`, `--difficulty-ema 0.9`
+- `--data-prefetch auto|on|off`, `--compile off|auto|on`（実行時 fallback 追加）
+- `--moe-micro-lora`, `--moe-micro-lora-experts`, `--moe-micro-lora-rank`, `--moe-split-heads`,
+  `--moe-dynamic-topk`, `--moe-dynamic-topk-easy-thr`, `--moe-dynamic-topk-hard-thr`,
+  `--moe-shared-bank-size`, `--moe-router-momentum`
+- `kaggle_train_t4x2.sh`: `--ten-min`, `--cache-dir`, `--save-cache`, `--corpus-weights`,
+  `--sft-sources`, `--no-practical` ほか上記に対応する環境変数
+
+### 9-7. テスト・検証と未検証事項
+
+- **テスト**: `python3 -m unittest discover -s tests -t .` → 既存 134 + 新規 `tests/test_v6_features.py` 31 = **165 テスト全合格**（CPU sandbox, 2 分弱）。
+- `py_compile` 全対象・`bash -n scripts/kaggle_train_t4x2.sh`・`kaggle_train_t4x2.sh --ten-min --dry-run`・`prepare_corpus.py --dry-run`・`prepare_sft.py --dry-run` 合格。
+- **未検証（環境制限）**:
+  - Apple Silicon 実機 MLX (`kouun/mlx_model.py` / `chat_mlx.py` / `export_mlx.py --quantize int4`) の数値一致・M2 Pro tok/s（目標 3,000+ tok/s）は **未計測**（Linux sandbox に MLX なし）。
+  - Kaggle T4×2 実走（10分プリセット・DDP・fused AdamW・torch.compile 実行時 fallback・CUDA での difficulty sampling / prefetch）は **未実施**（ローカル CPU 検証のみ）。
+  - 外部 HF データセット 4 ソースは API と実 row で実在・ライセンス・非 gated を確認済みだが、大規模ダウンロードしての学習は未実施。

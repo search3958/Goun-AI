@@ -232,6 +232,97 @@ def generate(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
     }
 
 
+def _finish_generation(tok: Tokenizer, out_ids: List[int], stop_reason: str,
+                       matched_stop: Optional[str], stops: Sequence[str]):
+    """生成し終わった ID 列をテキストに直し、停止文字列・不完全末尾を整える (共通処理)。"""
+    text = tok.decode(out_ids, skip_special_tokens=False)
+    if stops:
+        hit = _find_stop(text, stops)
+        if hit is not None:
+            text, matched_stop = hit
+            stop_reason = "stop_string"
+            out_ids = tok.encode(text, add_special_tokens=False).ids
+    text, out_ids, dropped_tail = _decode_clean(tok, out_ids)
+    if stops:
+        hit = _find_stop(text, stops)
+        if hit is not None:
+            text = hit[0]
+            matched_stop = hit[1]
+    return text, out_ids, dropped_tail, stop_reason, matched_stop
+
+
+@torch.no_grad()
+def _fast_greedy_cached(model, tok: Tokenizer, prompt_ids: List[int], *,
+                        max_new_tokens: int, rep_pen: float,
+                        allowed_mask: Optional[torch.Tensor], stops: Sequence[str],
+                        device: torch.device, eos_id: int, max_len: Optional[int],
+                        bos_id: int) -> dict:
+    """v6: greedy デコードをデバイス上だけで回す高速経路 (毎トークンの .item() 同期なし)。
+
+    生成は max_new_tokens (または残り文脈長) まで止まらずに進め、最後に 1 回だけ
+    host へ取り出して eos / 停止文字列 / max_seq_len / max_new_tokens を判定する。
+    戻り値は ``generate_cached`` と同じ dict 形式 (greedy では従来と同一の出力)。
+    """
+    from .model import KouunCache
+
+    ids = [bos_id] + prompt_ids
+    max_steps = int(max_new_tokens)
+    if max_len is not None:
+        max_steps = min(max_steps, max(0, int(max_len) - len(ids)))
+    if max_steps <= 0:
+        sr = "max_new_tokens" if int(max_new_tokens) <= 0 else "max_seq_len"
+        text, out_ids, dropped, sr, mstop = _finish_generation(tok, [], sr, None, stops)
+        return {"generated_ids": out_ids, "generated_text": text,
+                "generated_token_count": len(out_ids), "prompt_token_count": len(prompt_ids),
+                "stop_reason": sr, "matched_stop": mstop, "dropped_incomplete_tail": dropped,
+                "decode_syncs": 1}
+    capped_by_len = (max_len is not None and max_steps < int(max_new_tokens))
+    cache = KouunCache(model)
+    prompt_tensor = torch.tensor([ids], dtype=torch.long, device=device)
+    logits = model.forward_with_cache(prompt_tensor, cache, logits_to_keep=1)
+    cur = logits[0, -1]
+    gen = torch.empty(max_steps, dtype=torch.long, device=device)
+    n_pref = len(ids)
+    seen_buf = torch.empty(n_pref + max_steps, dtype=torch.long, device=device)
+    seen_buf[:n_pref] = prompt_tensor[0]
+    n_seen = n_pref
+    for step in range(max_steps):
+        sl = cur.float()
+        if rep_pen != 1.0:
+            uniq = torch.unique(seen_buf[:n_seen])
+            sel = sl.index_select(0, uniq)
+            sel = torch.where(sel > 0, sel / rep_pen, sel * rep_pen)
+            sl = sl.clone()
+            sl.index_copy_(0, uniq, sel)
+        if allowed_mask is not None:
+            sl = sl.masked_fill(~allowed_mask, float("-inf"))
+        nxt = torch.argmax(sl)
+        gen[step] = nxt
+        seen_buf[n_seen] = nxt
+        n_seen += 1
+        if step + 1 >= max_steps:
+            break
+        cur = model.forward_with_cache(nxt.view(1, 1), cache, logits_to_keep=1)[0, -1]
+    # ---- ここで初めて host へ出す (1 回だけの同期) ----
+    gen_list = gen.tolist()
+    eos_pos = None
+    for i, t in enumerate(gen_list):
+        if int(t) == int(eos_id):
+            eos_pos = i
+            break
+    if eos_pos is not None:
+        cand = gen_list[:eos_pos]
+        sr0 = "eos"
+    else:
+        cand = gen_list
+        sr0 = "max_seq_len" if capped_by_len else "max_new_tokens"
+    text, out_ids, dropped, sr, mstop = _finish_generation(tok, cand, sr0, None, stops)
+    return {"generated_ids": out_ids, "generated_text": text,
+            "generated_token_count": len(out_ids), "prompt_token_count": len(prompt_ids),
+            "stop_reason": sr, "matched_stop": mstop,
+            "dropped_incomplete_tail": dropped, "decode_syncs": 1}
+
+
 @torch.no_grad()
 def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
                     temperature: float = 0.0, top_p: float = 0.9, top_k: int = 0,
@@ -247,6 +338,9 @@ def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int =
     戻り値の dict は ``generate()`` と同一形式。greedy では ``generate()`` と同一の
     トークン列を返す (CPU FP32 で検証済み)。
 
+    v6: greedy (temperature<=0) はデバイス上だけで max_new_tokens 個生成し、最後に 1 回
+    だけ host へ取り出す高速経路 (毎トークンの .item() 同期なし) を使う。
+
     前提: model が ``supports_cached_decode(model)`` を満たすこと
     (pure-PyTorch SSM の KouunLLM)。非対応なら NotImplementedError を投げるので、
     呼び出し側で ``generate()`` にフォールバックする。
@@ -258,77 +352,271 @@ def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int =
 
     device = device or next(model.parameters()).device
     prompt_ids: List[int] = tok.encode(prompt, add_special_tokens=False).ids
-    ids = [bos_id] + prompt_ids
-    gen = torch.Generator(device="cpu").manual_seed(int(seed)) if seed is not None else None
-    out_ids: List[int] = []
-    stop_reason = "max_new_tokens"
-    max_len = getattr(getattr(model, "cfg", None), "max_seq_len", None)
     rep_pen = float(repetition_penalty) if repetition_penalty is not None else 1.0
     if rep_pen <= 0.0:
         rep_pen = 1.0
     top_k = int(top_k) if top_k is not None else 0
     stops = _normalize_stop_strings(stop_strings)
-    matched_stop: Optional[str] = None
-
+    max_len = getattr(getattr(model, "cfg", None), "max_seq_len", None)
     was_training = model.training
     model.eval()
-    cache = KouunCache(model)
-    prompt_tensor = torch.tensor([ids], dtype=torch.long, device=device)
-    logits: Optional[torch.Tensor] = None
-    pending_id: Optional[int] = None
-    for _ in range(max_new_tokens):
-        if max_len is not None and len(ids) + len(out_ids) >= max_len:
-            stop_reason = "max_seq_len"
-            break
-        if logits is None:
-            if pending_id is None:
-                step_in = prompt_tensor
-            else:
-                step_in = torch.tensor([[pending_id]], dtype=torch.long, device=device)
-            logits = model.forward_with_cache(step_in, cache, logits_to_keep=1)
-            pending_id = None
-        step_logits = logits[0, -1].float()
-        # repetition_penalty=1.0 のときは seen_ids を作らない (毎 token の O(T) コピーを廃止)
-        seen_ids = torch.tensor(ids + out_ids, dtype=torch.long, device=device) if rep_pen != 1.0 else None
-        next_id = _select_next_token(step_logits, seen_ids, rep_pen, allowed_mask, top_k,
-                                     temperature, top_p, gen)
-        if next_id == eos_id:
-            stop_reason = "eos"
-            break
-        out_ids.append(next_id)
-        pending_id = next_id
-        logits = None
-        if stops:
-            hit = _find_stop(tok.decode(out_ids, skip_special_tokens=False), stops)
-            if hit is not None:
-                stop_reason = "stop_string"
-                matched_stop = hit[1]
+    try:
+        if temperature is None or float(temperature) <= 0:
+            return _fast_greedy_cached(
+                model, tok, prompt_ids, max_new_tokens=int(max_new_tokens),
+                rep_pen=rep_pen, allowed_mask=allowed_mask, stops=stops,
+                device=device, eos_id=int(eos_id), max_len=max_len, bos_id=int(bos_id))
+        ids = [bos_id] + prompt_ids
+        gen = torch.Generator(device="cpu").manual_seed(int(seed)) if seed is not None else None
+        out_ids: List[int] = []
+        stop_reason = "max_new_tokens"
+        matched_stop: Optional[str] = None
+        cache = KouunCache(model)
+        prompt_tensor = torch.tensor([ids], dtype=torch.long, device=device)
+        logits: Optional[torch.Tensor] = None
+        pending_id: Optional[int] = None
+        for _ in range(max_new_tokens):
+            if max_len is not None and len(ids) + len(out_ids) >= max_len:
+                stop_reason = "max_seq_len"
                 break
-    if was_training:
-        model.train()
+            if logits is None:
+                if pending_id is None:
+                    step_in = prompt_tensor
+                else:
+                    step_in = torch.tensor([[pending_id]], dtype=torch.long, device=device)
+                logits = model.forward_with_cache(step_in, cache, logits_to_keep=1)
+                pending_id = None
+            step_logits = logits[0, -1].float()
+            seen_ids = torch.tensor(ids + out_ids, dtype=torch.long, device=device) if rep_pen != 1.0 else None
+            next_id = _select_next_token(step_logits, seen_ids, rep_pen, allowed_mask, top_k,
+                                         temperature, top_p, gen)
+            if next_id == eos_id:
+                stop_reason = "eos"
+                break
+            out_ids.append(next_id)
+            pending_id = next_id
+            logits = None
+            if stops:
+                hit = _find_stop(tok.decode(out_ids, skip_special_tokens=False), stops)
+                if hit is not None:
+                    stop_reason = "stop_string"
+                    matched_stop = hit[1]
+                    break
+        text, out_ids, dropped_tail, stop_reason, matched_stop = _finish_generation(
+            tok, out_ids, stop_reason, matched_stop, stops)
+        return {
+            "generated_ids": out_ids,
+            "generated_text": text,
+            "generated_token_count": len(out_ids),
+            "prompt_token_count": len(prompt_ids),
+            "stop_reason": stop_reason,
+            "matched_stop": matched_stop,
+            "dropped_incomplete_tail": dropped_tail,
+        }
+    finally:
+        if was_training:
+            model.train()
 
-    text = tok.decode(out_ids, skip_special_tokens=False)
-    if stops:
-        hit = _find_stop(text, stops)
-        if hit is not None:
-            text, matched_stop = hit
-            stop_reason = "stop_string"
-            out_ids = tok.encode(text, add_special_tokens=False).ids
-    text, out_ids, dropped_tail = _decode_clean(tok, out_ids)
-    if stops:
-        hit = _find_stop(text, stops)
-        if hit is not None:
-            text = hit[0]
-            matched_stop = hit[1]
-    return {
-        "generated_ids": out_ids,
-        "generated_text": text,
-        "generated_token_count": len(out_ids),
-        "prompt_token_count": len(prompt_ids),
-        "stop_reason": stop_reason,
-        "matched_stop": matched_stop,
-        "dropped_incomplete_tail": dropped_tail,
-    }
+
+class ChatSession:
+    """v6 多ターン会話セッション: KV + SSM 状態キャッシュをターンをまたいで再利用する。
+
+    - 会話テキストを履歴として保持し、次ターンではトークナイザ結果が前回の fed 列と
+      完全に前綴一致する場合だけ差分トークンを feed する (一致しなければ自動で CV リセット)。
+      → 出力は毎ターン全履歴をから feed した場合と完全に同一 (prefix check で保証)。
+    - greedy は device 上だけで生成し、終了時に 1 回だけ host へ取り出す。
+    """
+
+    def __init__(self, model, tok: Tokenizer, device: Optional[torch.device] = None,
+                 allowed_mask: Optional[torch.Tensor] = None,
+                 bos_id: int = BOS_ID, eos_id: int = EOS_ID):
+        from .model import KouunCache, supports_cached_decode
+
+        self.model = model
+        self.tok = tok
+        self.device = device or next(model.parameters()).device
+        self.allowed_mask = allowed_mask
+        self.bos_id = int(bos_id)
+        self.eos_id = int(eos_id)
+        self.cache_supported = supports_cached_decode(model)
+        self.cache = KouunCache(model) if self.cache_supported else None
+        self.context: str = ""
+        self.fed_ids: List[int] = []
+        self.turn = 0
+        self.last_reused_tokens = 0
+        self.total_reused_tokens = 0
+        self.reset_count = 0
+
+    def reset(self) -> None:
+        from .model import KouunCache
+        if self.cache_supported:
+            self.cache = KouunCache(self.model)
+        self.fed_ids = []
+        self.context = ""
+
+    def _feed(self, full_ids: List[int]) -> Optional[torch.Tensor]:
+        from .model import KouunCache
+        if not self.cache_supported or not full_ids:
+            return None
+        reuse = (self.cache is not None and 0 < len(self.fed_ids) < len(full_ids)
+                 and full_ids[:len(self.fed_ids)] == self.fed_ids)
+        self.last_reused_tokens = 0
+        if reuse:
+            new_tokens = full_ids[len(self.fed_ids):]
+            self.last_reused_tokens = len(self.fed_ids)
+            self.total_reused_tokens += len(self.fed_ids)
+        else:
+            self.cache = KouunCache(self.model)
+            new_tokens = list(full_ids)
+            self.reset_count += 1
+        inp = torch.tensor([new_tokens], dtype=torch.long, device=self.device)
+        logits = self.model.forward_with_cache(inp, self.cache, logits_to_keep=1)
+        self.fed_ids = list(full_ids)
+        return logits[0, -1]
+
+    @torch.no_grad()
+    def generate_turn(self, turn_text: str, *, max_new_tokens: int = 128,
+                      temperature: float = 0.6, top_p: float = 0.9, top_k: int = 40,
+                      repetition_penalty: float = 1.15,
+                      stop_strings: Optional[Sequence[str]] = None,
+                      seed: Optional[int] = None) -> dict:
+        """1 ターン分を生成し、会話履歴に追記する。戻り値は generate_cached 互換 dict。"""
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            new_text = turn_text
+            self.turn += 1
+            context = (self.context + ("\n" if self.context else "") + new_text) if self.turn > 1 else new_text
+            max_len = getattr(getattr(self.model, "cfg", None), "max_seq_len", None)
+            full_ids = [self.bos_id] + self.tok.encode(context, add_special_tokens=False).ids
+            if max_len is not None and len(full_ids) >= int(max_len):
+                # 履歴が長すぎる → 文脈をリセットして今回のターンだけにする
+                self._reset_keep_turn = True
+                self.context = ""
+                context = new_text
+                full_ids = [self.bos_id] + self.tok.encode(context, add_special_tokens=False).ids
+                from .model import KouunCache
+                if self.cache_supported:
+                    self.cache = KouunCache(self.model)
+                self.fed_ids = []
+                self.reset_count += 1
+            rep_pen = float(repetition_penalty) if repetition_penalty is not None else 1.0
+            if rep_pen <= 0.0:
+                rep_pen = 1.0
+            top_k = int(top_k) if top_k is not None else 0
+            stops = _normalize_stop_strings(stop_strings)
+            if not self.cache_supported:
+                out = generate(self.model, self.tok, context, max_new_tokens=max_new_tokens,
+                               temperature=temperature, top_p=top_p, top_k=top_k,
+                               repetition_penalty=rep_pen, stop_strings=stops, seed=seed,
+                               allowed_mask=self.allowed_mask, device=self.device,
+                               bos_id=self.bos_id, eos_id=self.eos_id)
+                self.context = context + out["generated_text"]
+                out["cache_reused_tokens"] = 0
+                out["cache_reset"] = True
+                return out
+            cur = self._feed(full_ids)
+            greedy = (temperature is None or float(temperature) <= 0)
+            max_steps = int(max_new_tokens)
+            if max_len is not None:
+                max_steps = min(max_steps, max(0, int(max_len) - len(full_ids)))
+            if cur is None:
+                cur = torch.zeros(self.tok.get_vocab_size(), device=self.device)
+                max_steps = 0
+            capped_by_len = (max_len is not None and max_steps < int(max_new_tokens))
+            if greedy:
+                gen_t = torch.empty(max_steps, dtype=torch.long, device=self.device)
+                n_pref = len(self.fed_ids)
+                seen_buf = torch.empty(n_pref + max_steps, dtype=torch.long, device=self.device)
+                if n_pref:
+                    seen_buf[:n_pref] = torch.tensor(self.fed_ids, dtype=torch.long, device=self.device)
+                n_seen = n_pref
+                for step in range(max_steps):
+                    sl = cur.float()
+                    if rep_pen != 1.0:
+                        uniq = torch.unique(seen_buf[:n_seen])
+                        sel = sl.index_select(0, uniq)
+                        sel = torch.where(sel > 0, sel / rep_pen, sel * rep_pen)
+                        sl = sl.clone()
+                        sl.index_copy_(0, uniq, sel)
+                    if self.allowed_mask is not None:
+                        sl = sl.masked_fill(~self.allowed_mask, float("-inf"))
+                    nxt = torch.argmax(sl)
+                    gen_t[step] = nxt
+                    seen_buf[n_seen] = nxt
+                    n_seen += 1
+                    if step + 1 >= max_steps:
+                        break
+                    cur = self.model.forward_with_cache(nxt.view(1, 1), self.cache, logits_to_keep=1)[0, -1]
+                gen_list = gen_t.tolist()
+                if max_steps > 0:
+                    # feed 済みは生成トークンのうち最後の 1 個を除いた分
+                    self.fed_ids.extend(gen_list[:max_steps - 1])
+                if max_steps <= 0:
+                    sr0 = "max_new_tokens" if int(max_new_tokens) <= 0 else "max_seq_len"
+                    cand = []
+                else:
+                    eos_pos = None
+                    for i, t in enumerate(gen_list):
+                        if int(t) == self.eos_id:
+                            eos_pos = i
+                            break
+                    if eos_pos is not None:
+                        cand = gen_list[:eos_pos]
+                        sr0 = "eos"
+                    else:
+                        cand = gen_list
+                        sr0 = "max_seq_len" if capped_by_len else "max_new_tokens"
+                text, out_ids, dropped, stop_reason, matched_stop = _finish_generation(
+                    self.tok, cand, sr0, None, stops)
+            else:
+                # sampling: 1 トークンずつ _select_next_token (generate_cached と同じ手順)
+                gen = torch.Generator(device="cpu").manual_seed(int(seed)) if seed is not None else None
+                out_ids = []
+                stop_reason = "max_new_tokens"
+                matched_stop = None
+                pending_logits = cur
+                for _ in range(max_steps):
+                    step_logits = pending_logits.float()
+                    seen_ids = (torch.tensor(self.fed_ids, dtype=torch.long, device=self.device)
+                                if rep_pen != 1.0 else None)
+                    next_id = _select_next_token(step_logits, seen_ids, rep_pen, self.allowed_mask,
+                                                 top_k, temperature, top_p, gen)
+                    if next_id == self.eos_id:
+                        stop_reason = "eos"
+                        break
+                    out_ids.append(next_id)
+                    if stops:
+                        hit = _find_stop(self.tok.decode(out_ids, skip_special_tokens=False), stops)
+                        if hit is not None:
+                            stop_reason = "stop_string"
+                            matched_stop = hit[1]
+                            break
+                    self.fed_ids.append(next_id)
+                    if max_len is not None and len(self.fed_ids) >= int(max_len):
+                        stop_reason = "max_seq_len"
+                        break
+                    pending_logits = self.model.forward_with_cache(
+                        torch.tensor([[next_id]], dtype=torch.long, device=self.device),
+                        self.cache, logits_to_keep=1)[0, -1]
+                text, out_ids, dropped, stop_reason, matched_stop = _finish_generation(
+                    self.tok, out_ids, stop_reason, matched_stop, stops)
+            self.context = context + text
+            text2, out_ids2, dropped2 = text, out_ids, dropped
+            return {
+                "generated_ids": out_ids2,
+                "generated_text": text2,
+                "generated_token_count": len(out_ids2),
+                "prompt_token_count": len(full_ids) - 1,
+                "stop_reason": stop_reason,
+                "matched_stop": matched_stop,
+                "dropped_incomplete_tail": dropped2,
+                "cache_reused_tokens": int(self.last_reused_tokens),
+                "cache_reset": bool(self.last_reused_tokens == 0),
+            }
+        finally:
+            if was_training:
+                self.model.train()
 
 
 @torch.no_grad()

@@ -35,6 +35,7 @@ if ROOT not in sys.path:
 import torch  # noqa: E402
 
 from kouun.generate import (  # noqa: E402
+    ChatSession,
     build_allowed_mask,
     format_prompt,
     generate,
@@ -60,6 +61,7 @@ HELP_TEXT = """コマンド:
   /seed <値>              乱数シード (none で無効)
   /raw <テキスト>         mode に関係なく raw プロンプトで生成
   /stop on|off            停止文字列（## 指示 等での自動停止）の ON/OFF
+  /reset                  多ターン会話キャッシュ（履歴）をリセット
   /help                   このヘルプ
   /quit, /exit            終了"""
 
@@ -163,6 +165,11 @@ def main(argv=None):
         "use_stop": not args.no_stop,
         "max_new_tokens": args.max_new_tokens, "seed": args.seed,
     }
+    # v6: キャッシュ + 非投機の会話では、ターンをまたいで KV/SSM 状態を再利用する
+    session = None
+    if use_cache and not use_spec:
+        session = ChatSession(model, tok, device=device, allowed_mask=allowed_mask,
+                              bos_id=cfg.bos_token_id, eos_id=cfg.eos_token_id)
 
     def ask(text: str, raw: bool = False):
         mode = "raw" if raw else resolve_mode(state["mode"], text)
@@ -206,6 +213,27 @@ def main(argv=None):
         print(f"\n[{out['generated_token_count']} tokens, stop={out['stop_reason']}, {dt:.1f}s{extra}]", file=sys.stderr)
         return
 
+    def ask_session(text: str):
+        """v6: ChatSession で 1 ターン生成 (履歴 + キャッシュ再利用)。raw や失敗時は従来経路。"""
+        mode = resolve_mode(state["mode"], text)
+        stops = STOP_STRINGS if (state["use_stop"] and mode in ("qa_ja", "qa_en", "qa_code")) else None
+        if session is None or mode == "raw":
+            return ask(text, raw=(mode == "raw"))
+        turn_text = format_prompt(text, mode)
+        t0 = time.time()
+        try:
+            out = session.generate_turn(
+                turn_text, max_new_tokens=state["max_new_tokens"],
+                temperature=state["temperature"], top_p=state["top_p"],
+                top_k=state["top_k"], repetition_penalty=state["repetition_penalty"],
+                stop_strings=stops, seed=state["seed"])
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] 会話キャッシュ生成に失敗したため通常経路へフォールバックします: {e}",
+                  file=sys.stderr, flush=True)
+            session.reset()
+            return ask(text)
+        return out, time.time() - t0
+
     # ---- 標準入力がパイプ/リダイレクトなら行ごとに答える ----
     if not sys.stdin.isatty():
         for line in sys.stdin:
@@ -214,7 +242,11 @@ def main(argv=None):
                 continue
             if line.strip() in ("/quit", "/exit"):
                 break
-            out, dt = ask(line)
+            if line.strip() == "/reset":
+                if session is not None:
+                    session.reset()
+                continue
+            out, dt = ask_session(line)
             print(out["generated_text"].strip(), flush=True)
         return
 
@@ -269,6 +301,10 @@ def main(argv=None):
                     print("使い方: /stop on | /stop off")
                     continue
                 print(f"stop = {'on' if state['use_stop'] else 'off'}")
+            elif cmd in ("/reset", "/clear"):
+                if session is not None:
+                    session.reset()
+                print("会話履歴とキャッシュをリセットしました。")
             elif cmd == "/max":
                 state["max_new_tokens"] = int(rest)
                 print(f"max_new_tokens = {state['max_new_tokens']}")
@@ -284,9 +320,11 @@ def main(argv=None):
             continue
         if state["mode"] != "raw":
             print(f"[生成中 ({state['mode']}, max {state['max_new_tokens']} tokens) ...]", flush=True)
-        out, dt = ask(line)
+        out, dt = ask_session(line)
+        reuse = out.get("cache_reused_tokens")
+        tag = f", reuse={reuse}tok" if reuse else ""
         print(f"\n孤雲LLM> {out['generated_text']}\n[{out['generated_token_count']} tokens, "
-              f"stop={out['stop_reason']}, {dt:.1f}s]", flush=True)
+              f"stop={out['stop_reason']}, {dt:.1f}s{tag}]", flush=True)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from .data import CorpusSampler
+from .data import CorpusSampler, DifficultyBlockSampler
 
 #: ロール (ソース分類)
 ROLE_GENERAL = "general"
@@ -66,10 +66,15 @@ class AdaptiveMixer:
                  gain_weight: float = 1.0, loss_weight: float = 0.5,
                  curriculum: bool = False, repetition_aware: bool = False,
                  roles: Optional[Dict[str, str]] = None,
-                 sft_blend: float = 0.1):
+                 sft_blend: float = 0.1,
+                 difficulty_sampling: bool = False, difficulty_gamma: float = 0.5,
+                 difficulty_ema: float = 0.9):
         self.names: List[str] = []
         self.arrays: Dict[str, np.ndarray] = {}
-        self.samplers: Dict[str, CorpusSampler] = {}
+        self.samplers: Dict[str, object] = {}
+        self.diff_samplers: Dict[str, DifficultyBlockSampler] = {}
+        self.difficulty_sampling = bool(difficulty_sampling)
+        self.last_sample_ranges: List[Tuple[str, int]] = []
         self.val_batches: Dict[str, tuple] = {}
         self.seq_len = int(seq_len)
         self.device = torch.device(device) if device is not None else torch.device("cpu")
@@ -89,9 +94,16 @@ class AdaptiveMixer:
                 continue
             self.names.append(name)
             self.arrays[name] = arr
-            self.samplers[name] = CorpusSampler(arr, self.seq_len, seed=seed + len(self.names),
-                                                device=self.device, gpu_sampler="off",
-                                                repetition_aware=repetition_aware)
+            if self.difficulty_sampling:
+                ds = DifficultyBlockSampler(arr, self.seq_len, seed=seed + len(self.names),
+                                            device=self.device, repetition_aware=repetition_aware,
+                                            gamma=difficulty_gamma, ema_decay=difficulty_ema)
+                self.diff_samplers[name] = ds
+                self.samplers[name] = ds
+            else:
+                self.samplers[name] = CorpusSampler(arr, self.seq_len, seed=seed + len(self.names),
+                                                    device=self.device, gpu_sampler="off",
+                                                    repetition_aware=repetition_aware)
             # 固定の validation バッチ (先頭 2 窓) を CPU テンソルで保持
             v1 = torch.from_numpy(arr[: self.seq_len].astype(np.int64)).unsqueeze(0)
             v2 = torch.from_numpy(arr[self.seq_len: 2 * self.seq_len].astype(np.int64)).unsqueeze(0)
@@ -175,20 +187,67 @@ class AdaptiveMixer:
         target = torch.device(device) if device is not None else self.device
         counts = self.rng.multinomial(int(batch_size), self.weights)
         ids_list, lab_list = [], []
+        ranges: List[Tuple[str, int]] = []
         for name, c in zip(self.names, counts.tolist()):
             if c <= 0:
                 continue
             ids, labels = self.samplers[name].sample(int(c), target)
             ids_list.append(ids)
             lab_list.append(labels)
+            ranges.append((name, int(c)))
             self.tokens_used[name] += int(c) * self.seq_len
         if not ids_list:   # 念のため
             top = self.names[int(np.argmax(self.weights))]
             ids, labels = self.samplers[top].sample(int(batch_size), target)
+            self.last_sample_ranges = [(top, int(batch_size))]
             return ids, labels
+        self.last_sample_ranges = ranges
         if len(ids_list) == 1 and ids_list[0].shape[0] == batch_size:
             return ids_list[0], lab_list[0]
         return torch.cat(ids_list, dim=0), torch.cat(lab_list, dim=0)
+
+    # ------------------------------------------------------- v6 difficulty
+    def update_difficulty(self, row_losses) -> int:
+        """最後に sample() した行の per-row loss を各ソースの DifficultyBlockSampler に渡す。"""
+        if not self.difficulty_sampling:
+            return 0
+        if hasattr(row_losses, "detach"):
+            vals = row_losses.detach().float().cpu().view(-1)
+        else:
+            vals = torch.tensor([float(x) for x in row_losses], dtype=torch.float32)
+        off = 0
+        n_total = 0
+        for name, c in self.last_sample_ranges:
+            seg = vals[off:off + c]
+            off += c
+            ds = self.diff_samplers.get(name)
+            if ds is not None and seg.numel() > 0:
+                ds.last_rows = ds.last_rows[: c]
+                n_total += ds.update(seg)
+        return n_total
+
+    def sync_difficulty_dist(self, device=None) -> int:
+        if not self.difficulty_sampling:
+            return 0
+        out = 0
+        for ds in self.diff_samplers.values():
+            out += ds.sync_dist(device=device)
+        return out
+
+    def set_seq_len(self, seq_len: int) -> None:
+        """v6 Progressive SeqLen: 全ソースのサンプラーと val バッチを新しい窓長に差し替える。"""
+        seq_len = int(seq_len)
+        if seq_len == self.seq_len:
+            return
+        self.seq_len = seq_len
+        for name in self.names:
+            self.samplers[name].set_seq_len(seq_len)
+            arr = self.arrays[name]
+            if arr.size >= 2 * seq_len:
+                v1 = torch.from_numpy(arr[:seq_len].astype(np.int64)).unsqueeze(0)
+                v2 = torch.from_numpy(arr[seq_len:2 * seq_len].astype(np.int64)).unsqueeze(0)
+                self.val_batches[name] = (torch.cat([v1, v2], dim=0),
+                                          torch.cat([v1, v2], dim=0).clone())
 
     # ------------------------------------------------------------------ update
     def update(self, val_losses: Dict[str, float], progress: Optional[float] = None) -> Dict[str, float]:

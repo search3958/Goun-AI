@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -111,7 +112,46 @@ SFT_SOURCES: Dict[str, Dict[str, Any]] = {
         "url": "https://huggingface.co/datasets/sahil2801/CodeAlpaca-20k",
         "description": "英語コード指示→回答 (CodeAlpaca-20k)",
     },
+    # ---- v6: 外部の高品質 JA/EN データセット (非 gated / 配布向きライセンスを HF API・datasets-server で実在確認済み) ----
+    "jp_qa_reasoning": {
+        "dataset": "hotchpotch/japanese-qa-reasoning-100k",
+        "config": None,
+        "split": "train",
+        "extractor": "qa",
+        "license": "ODC-By 1.0",
+        "url": "https://huggingface.co/datasets/hotchpotch/japanese-qa-reasoning-100k",
+        "description": "自然な日本語 Q&A + reasoning 100k (columns: question, answer, reasoning; ODC-By, gated=false 確認済み 2026-12-24)",
+    },
+    "jp_curated_chat": {
+        "dataset": "Takenoko12345678/Japanese-SFT-Tengentoppa-Curated-12K",
+        "config": None,
+        "split": "train",
+        "extractor": "messages_pairs",
+        "license": "CC-BY-4.0",
+        "url": "https://huggingface.co/datasets/Takenoko12345678/Japanese-SFT-Tengentoppa-Curated-12K",
+        "description": "厳選された自然な日本語チャット (messages; CC-BY-4.0, gated=false 確認済み 2026-12-24)",
+    },
+    "smol_smoltalk": {
+        "dataset": "HuggingFaceTB/smol-smoltalk",
+        "config": None,
+        "split": "train",
+        "extractor": "messages_pairs",
+        "license": "Apache-2.0",
+        "url": "https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk",
+        "description": "高品質英語対話 484k (messages; openhermes/smol-magpie/rewrite 等; Apache-2.0, gated=false 確認済み 2026-12-24)",
+    },
+    "gsm8k_en": {
+        "dataset": "openai/gsm8k",
+        "config": "main",
+        "split": "train",
+        "extractor": "gsm8k",
+        "license": "MIT",
+        "url": "https://huggingface.co/datasets/openai/gsm8k",
+        "description": "英語の短い数学文章題 GSM8K main (MIT, gated=false 確認済み 2026-12-24)",
+    },
 }
+#: v6: 生ヘッダ/ライセンス行を除去するコード系 SFT ソース
+_CODE_SFT_SOURCES = {"code_ja", "code_en"}
 
 #: 1 テキストあたりの上限 (seq_len 256〜512 の学習で 1 窓に収まりやすくする)
 DEFAULT_MAX_CHARS = 6000
@@ -168,10 +208,72 @@ def _format_oasst_ja_pairs(record: Any) -> List[str]:
     return out
 
 
+def _format_messages_pairs(record: Any, max_pairs: int = 4) -> List[str]:
+    """messages / conversations (user→assistant) を 1 問 1 答の ## 指示/## 回答 に整形する。"""
+    from kouun.data import format_qa
+
+    if not isinstance(record, dict):
+        return []
+    conv = record.get("messages") or record.get("conversations") or []
+    if not isinstance(conv, list):
+        return []
+    out: List[str] = []
+    pending: Optional[str] = None
+    for turn in conv:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role", turn.get("from", ""))).lower()
+        content = turn.get("content", turn.get("value", ""))
+        if isinstance(content, list):
+            content = "\n".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in content)
+        if not isinstance(content, str):
+            continue
+        content = content.strip()
+        if not content:
+            continue
+        if role in ("user", "human", "prompter"):
+            pending = content
+        elif role in ("assistant", "gpt", "bot") and pending:
+            out.append(format_qa(pending, content))
+            pending = None
+            if len(out) >= int(max_pairs):
+                break
+    return out
+
+
+_GSM_ANNOT_RE = re.compile(r"<<([^<>]+)>>")
+
+
+def _gsm_annot(inner: str) -> str:
+    if "=" in inner:
+        expr, val = inner.rsplit("=", 1)
+        return f"{expr.strip()} = {val.strip()}"
+    return inner.strip()
+
+
+def _format_gsm8k(record: Any) -> List[str]:
+    """GSM8K の question/answer を ## Instruction/## Response に整形 (<<...>> 注釈を読みやすく)。"""
+    from kouun.data import format_qa
+
+    if not isinstance(record, dict):
+        return []
+    q = record.get("question")
+    a = record.get("answer")
+    if not isinstance(q, str) or not isinstance(a, str) or not q.strip() or not a.strip():
+        return []
+    a = _GSM_ANNOT_RE.sub(lambda m: _gsm_annot(m.group(1)), a)
+    a = a.replace("####", "The answer is").strip()
+    return [format_qa(q.strip(), a)]
+
+
 def sft_texts_from_record(record: Any, extractor: str) -> List[str]:
     """1 レコードから SFT テキスト (複数の場合あり) を取り出す。"""
     if extractor == "oasst_ja_pairs":
         return _format_oasst_ja_pairs(record)
+    if extractor == "messages_pairs":
+        return _format_messages_pairs(record)
+    if extractor == "gsm8k":
+        return _format_gsm8k(record)
     if extractor == "qa":
         from kouun.data import format_qa, QA_PAIR_KEYS, CONTEXT_KEYS, extract_text
 
@@ -225,18 +327,23 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 max_per_source: Optional[int] = 12000, min_chars: int = DEFAULT_MIN_CHARS,
                 max_chars: int = DEFAULT_MAX_CHARS, dry_run: bool = False,
                 loader: Optional[Callable[[str, Optional[str], str], Iterable[Any]]] = None,
-                verbose: bool = True, dedup: bool = True, near_dup: bool = True) -> Dict[str, Any]:
+                verbose: bool = True, dedup: bool = True, near_dup: bool = True,
+                include_practical: Optional[bool] = None) -> Dict[str, Any]:
     """SFT データセット (JSONL: {"text": ..., "source": ...}) と manifest を作る。
 
     v5: ``dedup=True`` (既定) で正規化テキスト完全重複 + Shingle MinHash 近重複 + 壊れ文フィルタを通す。
+    v6: ``include_practical`` (既定: 実運用 loader では True / 差し替え loader では False) で
+        高品質・実用合成 SFT (scripts/build_practical_sft.py) を自動統合する。
     """
+    if include_practical is None:
+        include_practical = (loader is None)
     names = parse_source_names(sources)
     load = loader or default_loader
     out_dir = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(out_dir, exist_ok=True)
     manifest_path = os.path.join(out_dir, "sft_manifest.json")
 
-    from kouun.dedup import NearDuplicateFilter
+    from kouun.dedup import NearDuplicateFilter, clean_code_text
     dedup_filter = NearDuplicateFilter(enabled=bool(dedup), near_dup=bool(near_dup),
                                        min_chars=min_chars)
     stats_rows: List[Dict[str, Any]] = []
@@ -273,6 +380,8 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 records = load(spec["dataset"], spec.get("config"), spec.get("split", "train"))
                 for text in iter_sft_texts(records, spec["extractor"]):
                     text = (text or "").strip()
+                    if n in _CODE_SFT_SOURCES:
+                        text = clean_code_text(text)
                     if len(text) < min_chars or len(text) > max_chars:
                         row["skipped"] += 1
                         continue
@@ -309,6 +418,43 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                       f"{row['bytes'] / MIB:.2f} MiB, skipped={row['skipped']:,}, "
                       f"templates={row['template_counts']}"
                       + (f"  ({row['error']})" if row["error"] else ""), flush=True)
+        # ---- v6: 高品質・実用合成 SFT (自己認識/聞き返し/わからない/説明vsコード/基礎タスク) ----
+        practical_docs = 0
+        if include_practical:
+            from scripts.build_practical_sft import iter_practical_examples
+            pro_w = {"name": "practical_sft", "dataset": "synthetic (scripts/build_practical_sft.py)",
+                     "license": "project-origin (MIT 相当)", "url": None, "docs": 0, "skipped": 0,
+                     "bytes": 0, "template_counts": {"ja": 0, "en": 0, "mixed": 0, "raw": 0},
+                     "status": "dry_run", "error": None}
+            for item in iter_practical_examples():
+                text = (item.get("text") or "").strip()
+                if not text:
+                    continue
+                kind = _template_kind(text)
+                if dry_run:
+                    pro_w["docs"] += 1
+                    pro_w["template_counts"][kind] += 1
+                    continue
+                line = json.dumps({"text": text, "source": "practical_sft",
+                                   "category": item.get("category")}, ensure_ascii=False)
+                f_out.write(line + "\n")
+                pro_w["docs"] += 1
+                practical_docs += 1
+                total_docs += 1
+                nb = len(line.encode("utf-8")) + 1
+                pro_w["bytes"] += nb
+                total_bytes += nb
+                pro_w["template_counts"][kind] += 1
+                template_counts[kind] += 1
+                if max_per_source is not None and pro_w["docs"] >= int(max_per_source):
+                    pro_w["status"] = "max_per_source"
+                    break
+            if pro_w["status"] != "max_per_source":
+                pro_w["status"] = "dry_run" if dry_run else "ok"
+            stats_rows.append(pro_w)
+            if verbose:
+                print(f"  [practical_sft] {pro_w['status']}: {pro_w['docs']:,} docs, "
+                      f"templates={pro_w['template_counts']}", flush=True)
     finally:
         if f_out is not None:
             f_out.close()
@@ -327,6 +473,8 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
             "stats": dedup_filter.stats.as_dict(),
         },
         "dry_run": dry_run,
+        "include_practical": bool(include_practical),
+        "practical_docs": practical_docs,
         "total_docs": total_docs,
         "total_bytes": total_bytes,
         "template_counts": template_counts,
@@ -360,6 +508,8 @@ def main(argv=None) -> int:
     p.add_argument("--near-dup", action=argparse.BooleanOptionalAction, default=True,
                    help="Shingle (n-gram ハッシュ) MinHash の近重複排除も行う (既定 on)")
     p.add_argument("--dry-run", action="store_true", help="取得せず対象ソースだけ表示")
+    p.add_argument("--include-practical", action=argparse.BooleanOptionalAction, default=True,
+                   help="v6: 高品質・実用合成 SFT (scripts/build_practical_sft.py) を自動統合 (既定 on)")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
 
@@ -369,6 +519,7 @@ def main(argv=None) -> int:
         max_per_source=caps, min_chars=args.min_chars, max_chars=args.max_chars,
         dry_run=args.dry_run, verbose=not args.quiet,
         dedup=args.dedup, near_dup=args.near_dup,
+        include_practical=args.include_practical,
     )
     return 0
 
