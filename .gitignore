@@ -21,6 +21,10 @@ xuexi-data-1/
 xuexi_clean*
 *.stats.json
 
+# kouun-rs (純 Rust 推論ランタイム) のビルド生成物・変換済みモデル
+kouun-rs/target/
+*.goun
+
 # OS / エディタ
 .DS_Store
 Thumbs.db

@@ -1,0 +1,26 @@
+[package]
+name = "kouun-rs"
+version = "0.7.0"
+edition = "2021"
+description = "孤雲LLM (Kouun LLM) v7 pure-Rust portable inference runtime (INT4/INT8 block quant, mmap, zero GPU dependency)"
+license = "MIT"
+default-run = "kouun-rs"
+
+[lib]
+name = "kouun_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kouun-rs"
+path = "src/main.rs"
+
+[dependencies]
+memmap2 = "0.9"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
