@@ -139,16 +139,17 @@ class KouunBlock(nn.Module):
         self.titans = TitansLite(cfg) if getattr(cfg, "use_titans_lite", False) else None
         self.norm_titans = RMSNorm(cfg.d_model, cfg.eps) if self.titans is not None else None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """doc_ids [B,T] (任意): 文書境界 ID。Attention はブロック対角マスク、SSM は境界で状態リセット。"""
         if self.mhc is not None:
             s0, s1 = x, x
             h_in = self.mhc.read(s0, s1)
-            s0, s1 = self.mhc.write(s0, s1, self.mixer(self.norm1(h_in)))
+            s0, s1 = self.mhc.write(s0, s1, self.mixer(self.norm1(h_in), doc_ids=doc_ids))
             h_in = self.mhc.read(s0, s1)
             s0, s1 = self.mhc.write(s0, s1, self.moe(self.norm2(h_in)))
             x = self.mhc.combine(s0, s1)
         else:
-            x = x + self.mixer(self.norm1(x))
+            x = x + self.mixer(self.norm1(x), doc_ids=doc_ids)
             x = x + self.moe(self.norm2(x))
         if self.titans is not None:
             y, _ = self.titans(self.norm_titans(x))
@@ -195,8 +196,8 @@ class MTPBlock(nn.Module):
         self.norm2 = RMSNorm(cfg.d_model, cfg.eps)
         self.ffn = SwiGLU(cfg.d_model, int(cfg.mtp_ff))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x))
+    def forward(self, x: torch.Tensor, doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), doc_ids=doc_ids)
         x = x + self.ffn(self.norm2(x))
         return x
 
@@ -219,10 +220,11 @@ class MTPHead(nn.Module):
         self.block = MTPBlock(cfg)
         self.shared_head_norm = RMSNorm(cfg.d_model, cfg.eps)
 
-    def forward(self, hidden_states: torch.Tensor, next_token_embeds: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, next_token_embeds: torch.Tensor,
+                doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         h = torch.cat([self.enorm(hidden_states), self.hnorm(next_token_embeds)], dim=-1)
         h = self.eh_proj(h)
-        h = self.block(h)
+        h = self.block(h, doc_ids=doc_ids)
         return self.shared_head_norm(h)
 
 
@@ -288,7 +290,8 @@ class KouunLLM(nn.Module):
 
     # ---------------------------------------------------------------- forward
     def _encode(self, input_ids: torch.Tensor, grad_checkpoint: bool = False,
-                checkpoint_layers: Optional[Set[int]] = None):
+                checkpoint_layers: Optional[Set[int]] = None,
+                doc_ids: Optional[torch.Tensor] = None):
         """入力 ID を本体に通して (tok_emb, 最終 RMSNorm 後の隠れ状態 h) を返す。"""
         if input_ids.dim() != 2:
             raise ValueError("input_ids must be [batch, seq]")
@@ -298,24 +301,27 @@ class KouunLLM(nn.Module):
         x = tok_emb
         for i, layer in enumerate(self.layers):
             if grad_checkpoint and (checkpoint_layers is None or i in checkpoint_layers):
-                x = checkpoint(lambda inp, _layer=layer: _layer(inp), x, use_reentrant=False)
+                x = checkpoint(lambda inp, _layer=layer, _doc=doc_ids: _layer(inp, doc_ids=_doc),
+                               x, use_reentrant=False)
             else:
-                x = layer(x)
+                x = layer(x, doc_ids=doc_ids)
         h = self.norm(x)                               # final RMSNorm (FP32)
         return tok_emb, h
 
-    def _mtp_hidden(self, h: torch.Tensor, tok_emb: torch.Tensor, grad_checkpoint: bool = False) -> torch.Tensor:
+    def _mtp_hidden(self, h: torch.Tensor, tok_emb: torch.Tensor, grad_checkpoint: bool = False,
+                    doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         # MTP 入力: 位置 t の隠れ状態 h_t と Emb(token_{t+1})。最後の位置は次トークンが無いので最終トークンで埋める
         next_emb = torch.cat([tok_emb[:, 1:], tok_emb[:, -1:]], dim=1)
         if grad_checkpoint:
-            return checkpoint(self.mtp, h, next_emb, use_reentrant=False)
-        return self.mtp(h, next_emb)
+            return checkpoint(self.mtp, h, next_emb, doc_ids, use_reentrant=False)
+        return self.mtp(h, next_emb, doc_ids=doc_ids)
 
     def forward(self, input_ids: torch.Tensor, grad_checkpoint: bool = False,
                 checkpoint_layers: Optional[Set[int]] = None,
                 logits_to_keep: Optional[int] = None,
                 include_mtp: Optional[bool] = None,
-                output_hidden_states: bool = False):
+                output_hidden_states: bool = False,
+                doc_ids: Optional[torch.Tensor] = None):
         """input_ids: [B, T] long。
 
         - 既定 (logits_to_keep=None): (logits [B,T,V], mtp_logits [B,T,V] or None)
@@ -323,17 +329,19 @@ class KouunLLM(nn.Module):
           （推論用。logits は [B, 1, V]、mtp_logits は None）
         - ``output_hidden_states=True``: (h [B,T,D], mtp_h [B,T,D] or None) を返す
           （chunked CE / adaptive head 学習用。lm_head の行列積を行わない）
+        - ``doc_ids`` [B,T] (v5 ⑥): パックした窓の文書境界 ID。渡すと別文書のトークンを参照しない
+          （Attention はブロック対角 causal + sink、SSM は文書境界で状態リセット）。
         """
         B, T = input_ids.shape if input_ids.dim() == 2 else (0, 0)
-        tok_emb, h = self._encode(input_ids, grad_checkpoint, checkpoint_layers)
+        tok_emb, h = self._encode(input_ids, grad_checkpoint, checkpoint_layers, doc_ids=doc_ids)
         if output_hidden_states:
-            mtp_h = self._mtp_hidden(h, tok_emb, grad_checkpoint) if self.mtp is not None else None
+            mtp_h = self._mtp_hidden(h, tok_emb, grad_checkpoint, doc_ids=doc_ids) if self.mtp is not None else None
             return h, mtp_h
         if include_mtp is None:
             include_mtp = (logits_to_keep is None)
         mtp_logits = None
         if include_mtp and self.mtp is not None:
-            mtp_h = self._mtp_hidden(h, tok_emb, grad_checkpoint)
+            mtp_h = self._mtp_hidden(h, tok_emb, grad_checkpoint, doc_ids=doc_ids)
             mtp_logits = self._project(mtp_h)
         h_out = h if logits_to_keep is None else h[:, -int(logits_to_keep):]
         logits = self._project(h_out)

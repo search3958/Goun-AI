@@ -475,8 +475,12 @@ def build_plan(profile: str, selected: List[str], scale: float = 1.0,
 
 def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = None,
                  min_chars: int = 20, dry_run: bool = False, retries: int = 1,
-                 verbose: bool = True) -> Dict[str, Any]:
-    """1 ソースをストリーミング取得して {name}.jsonl に書く。例外は dict で返す。"""
+                 verbose: bool = True, dedup_filter: Any = None) -> Dict[str, Any]:
+    """1 ソースをストリーミング取得して {name}.jsonl に書く。例外は dict で返す。
+
+    ``dedup_filter`` (kouun.dedup.NearDuplicateFilter) を渡すと、完全重複・
+    MinHash 近重複・壊れ文をまとめて除外する (v5 データ純化。既定で有効)。
+    """
     name = item["name"]
     out_jsonl = os.path.join(out_dir, f"{name}.jsonl")
     result: Dict[str, Any] = {
@@ -496,12 +500,16 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
         "status": "dry_run" if dry_run else "pending",
         "error": None,
         "duration_s": 0.0,
+        "dedup_skipped": {"short_or_noise": 0, "exact_duplicates": 0, "near_duplicates": 0},
     }
     if dry_run:
         return result
 
     t0 = time.time()
     docs = 0
+    skipped_short = 0
+    skipped_exact = 0
+    skipped_near = 0
     nbytes = 0
     nchars = 0
     status = "exhausted"      # データセットを最後まで読み切った
@@ -527,7 +535,18 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
                 last_log = time.time()
                 for text in iter_source_texts(ds, item):
                     if not text or len(text) < min_chars:
+                        skipped_short += 1
                         continue
+                    if dedup_filter is not None:
+                        keep, reason = dedup_filter.accept(text)
+                        if not keep:
+                            if reason == "noise":
+                                skipped_short += 1
+                            elif reason == "exact":
+                                skipped_exact += 1
+                            else:
+                                skipped_near += 1
+                            continue
                     line = json.dumps({"text": text, "source": name}, ensure_ascii=False)
                     f.write(line + "\n")
                     docs += 1
@@ -556,9 +575,13 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
         "status": status,
         "error": err,
         "duration_s": round(time.time() - t0, 2),
+        "dedup_skipped": {"short_or_noise": skipped_short, "exact_duplicates": skipped_exact,
+                          "near_duplicates": skipped_near},
     })
     if verbose:
         msg = f"[{name}] {status}: {docs:,} docs, {nbytes / MIB:.2f} MiB, {result['duration_s']}s"
+        if skipped_short or skipped_exact or skipped_near:
+            msg += f"  (dedup: noise={skipped_short:,} exact={skipped_exact:,} near={skipped_near:,})"
         if err:
             msg += f"  ({err})"
         print(msg, flush=True)
@@ -568,17 +591,26 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
 def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
                    scale: float = 1.0, max_docs: Optional[str] = None,
                    weights: Optional[str] = None, min_chars: int = 20,
-                   dry_run: bool = False, retries: int = 1, verbose: bool = True) -> Dict[str, Any]:
-    """多ソースコーパスを取得して manifest.json を書く。manifest dict を返す。"""
+                   dry_run: bool = False, retries: int = 1, verbose: bool = True,
+                   dedup: bool = True, near_dup: bool = True) -> Dict[str, Any]:
+    """多ソースコーパスを取得して manifest.json を書く。manifest dict を返す。
+
+    v5: ``dedup=True`` (既定) で全ソース共通の完全重複 + MinHash 近重複 + 壊れ文フィルタを通す。
+    """
     selected = parse_sources(sources)
     plan = build_plan(profile, selected, scale=scale, weights_override=parse_weights(weights))
     max_docs_all, max_docs_per = parse_max_docs(max_docs)
     os.makedirs(out_dir, exist_ok=True)
 
+    dedup_filter = None
+    if dedup and not dry_run:
+        from kouun.dedup import NearDuplicateFilter
+        dedup_filter = NearDuplicateFilter(enabled=True, near_dup=near_dup, min_chars=min_chars)
+
     if verbose:
         print(f"プロファイル: {profile} ({PROFILES[profile]['note']})  scale={scale}  "
               f"目標合計={sum(p['target_bytes'] for p in plan) / MIB:.1f} MiB  min_chars={min_chars}  "
-              f"dry_run={dry_run}", flush=True)
+              f"dedup={'on' if dedup else 'off'}  dry_run={dry_run}", flush=True)
         for p in plan:
             print(f"  - {p['name']:<12} {p['target_bytes'] / MIB:7.1f} MiB  "
                   f"{p['dataset']}"
@@ -591,7 +623,8 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
         per_cap = max_docs_per.get(p["name"], max_docs_all)
         try:
             res = fetch_source(p, out_dir, max_docs=per_cap, min_chars=min_chars,
-                               dry_run=dry_run, retries=retries, verbose=verbose)
+                               dry_run=dry_run, retries=retries, verbose=verbose,
+                               dedup_filter=dedup_filter)
         except Exception as e:  # noqa: BLE001  (想定外の例外でも残りソースを続行)
             res = {
                 "name": p["name"], "dataset": p["dataset"], "config": p.get("config"),
@@ -600,6 +633,7 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
                 "target_bytes": p["target_bytes"], "output": f"{p['name']}.jsonl",
                 "docs": 0, "bytes": 0, "chars": 0, "status": "error",
                 "error": f"{type(e).__name__}: {e}", "duration_s": 0.0,
+                "dedup_skipped": {"short_or_noise": 0, "exact_duplicates": 0, "near_duplicates": 0},
             }
         sources_out.append(res)
         if res.get("error") or res.get("status") in ("error", "partial_error"):
@@ -613,6 +647,10 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
         "min_chars": min_chars,
         "max_docs": max_docs,
         "dry_run": dry_run,
+        "dedup": {
+            "enabled": bool(dedup), "near_dup": bool(near_dup and dedup),
+            "stats": (dedup_filter.stats.as_dict() if dedup_filter is not None else None),
+        },
         "total_target_bytes": sum(p["target_bytes"] for p in plan),
         "total_docs": sum(s["docs"] for s in sources_out),
         "total_bytes": sum(s["bytes"] for s in sources_out),
@@ -650,6 +688,10 @@ def main(argv=None) -> int:
     p.add_argument("--weights", default=None,
                    help="ソース比率(重み)の上書き。例: 'wiki_ja=30,fineweb_ja=40'")
     p.add_argument("--min-chars", type=int, default=20, help="これより短い文書は除外 (既定 20)")
+    p.add_argument("--dedup", action=argparse.BooleanOptionalAction, default=True,
+                   help="v5 データ純化: 正規化テキスト完全重複 + Shingle 近重複 + 壊れ文ノイズを除外 (既定 on)")
+    p.add_argument("--near-dup", action=argparse.BooleanOptionalAction, default=True,
+                   help="Shingle (n-gram ハッシュ) MinHash の近重複排除も行う (既定 on)")
     p.add_argument("--dry-run", action="store_true",
                    help="取得せずに計画（ソース・ライセンス・予算）と manifest だけ出力")
     p.add_argument("--retries", type=int, default=1, help="ソース読込失敗時の再試行回数 (既定 1)")
@@ -660,6 +702,7 @@ def main(argv=None) -> int:
         profile=args.profile, out_dir=args.out_dir, sources=args.sources, scale=args.scale,
         max_docs=args.max_docs, weights=args.weights, min_chars=args.min_chars,
         dry_run=args.dry_run, retries=args.retries, verbose=not args.quiet,
+        dedup=args.dedup, near_dup=args.near_dup,
     )
     return 0
 

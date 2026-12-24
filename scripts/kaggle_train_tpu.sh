@@ -33,16 +33,17 @@ cd "$SCRIPT_DIR/.."
 # 既定値（環境変数で上書き可。コマンドライン引数が最優先）
 # ---------------------------------------------------------------------------
 PROFILE="${PROFILE:-starter}"
-PRESET="${PRESET:-0.05b}"
+PRESET="${PRESET:-0.1b}"
 STEPS="${STEPS:-6000}"
-TIME_LIMIT="${TIME_LIMIT:-1200}"
+TIME_LIMIT="${TIME_LIMIT:-2400}"
 FINAL_SAVE_DTYPE="${FINAL_SAVE_DTYPE:-float16}"
 VOCAB_SIZE="${VOCAB_SIZE:-16384}"
 MICRO_BATCH="${MICRO_BATCH:-16}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
 SEQ_LEN="${SEQ_LEN:-256}"
 SAVE_EVERY="${SAVE_EVERY:-200}"
-XUEXI_MAX_RATIO="${XUEXI_MAX_RATIO:-0.05}"
+XUEXI_MAX_RATIO="${XUEXI_MAX_RATIO:-0.0}"
+LR="${LR:-8e-4}"
 LR_SCHEDULE="${LR_SCHEDULE:-wsd}"
 Z_LOSS="${Z_LOSS:-1e-4}"
 BETA2="${BETA2:-0.95}"
@@ -51,6 +52,7 @@ OPTIMIZER="${OPTIMIZER:-adamw}"
 EMA="${EMA:-0}"
 OUT_DIR="${OUT_DIR:-}"
 DRY_RUN=0
+USE_XUEXI=1
 
 CORPUS_DIR="data/corpus"
 CORPUS_MANIFEST="$CORPUS_DIR/manifest.json"
@@ -65,16 +67,17 @@ usage() {
 
 既定値（環境変数でも指定可・コマンドライン引数が優先）:
   PROFILE=starter       多ソースコーパスの量 (starter ~150MB | standard ~750MB | large ~2.2GB)
-  PRESET=0.05b          モデル規模プリセット
+  PRESET=0.1b           モデル規模プリセット (v5 既定 0.1b)
   STEPS=6000            この実行での最大 step 数（TIME_LIMIT で早く止まることもあり）
-  TIME_LIMIT=1200       学習ループの壁時計上限 秒（既定 20 分）
+  TIME_LIMIT=2400       学習ループの壁時計上限 秒（既定 40 分）
   FINAL_SAVE_DTYPE=float16  保存時の重み dtype
   VOCAB_SIZE=16384      トークナイザ語彙サイズ上限
   MICRO_BATCH=16        1 回の forward のバッチ
   GRAD_ACCUM=1          勾配蓄積数
   SEQ_LEN=256           系列長
   SAVE_EVERY=200        N step ごとにチェックポイント保存
-  XUEXI_MAX_RATIO=0.05  xuexi_clean.jsonl の比率上限（コーパス全体のこの割合以下に間引き）
+  XUEXI_MAX_RATIO=0.0   xuexi_clean.jsonl の比率上限（v5 既定 0.0 = 不使用）
+  LR=8e-4               v5 既定 max_lr (ADAMW)
   LR_SCHEDULE=wsd       cosine | wsd
   Z_LOSS=1e-4           z-loss 係数
   OPTIMIZER=adamw       adamw | muon
@@ -91,16 +94,17 @@ usage() {
 
 オプション:
   --profile <p>          starter | standard | large
-  --preset <p>           モデル規模 (既定 0.05b)
+  --preset <p>           モデル規模 (既定 0.1b)
   --steps <N>            この実行での最大 step 数 (既定 6000)
-  --time-limit <sec>     壁時計上限 秒 (既定 1200 = 20 分; 0 で無制限)
+  --time-limit <sec>     壁時計上限 秒 (既定 2400 = 40 分; 0 で無制限)
   --final-save-dtype <d> float16 (既定) | bfloat16 | float32
   --vocab-size <N>       トークナイザ語彙サイズ上限 (既定 16384)
   --micro-batch <N>      マイクロバッチ (既定 16)
   --grad-accum <N>       勾配蓄積 (既定 1)
   --seq-len <N>          系列長 (既定 256)
   --save-every <N>       チェックポイント間隔 step (既定 200)
-  --xuexi-ratio <r>      xuexi データの比率上限 (既定 0.05 = 5%)
+  --xuexi-ratio <r>      xuexi データの比率上限 (既定 0.0 = 不使用)
+  --lr <v>               学習率 (既定 8e-4)
   --out <dir>            出力先 (既定 outputs/kouun-<preset>)
   --dry-run              実行予定のコマンドを表示するだけ（何も変更しない）
   -h, --help             このヘルプ
@@ -142,6 +146,8 @@ while [[ $# -gt 0 ]]; do
     --save-every=*)     SAVE_EVERY="${1#*=}" ;;
     --xuexi-ratio)      need_value "$1" "$#"; XUEXI_MAX_RATIO="$2"; shift ;;
     --xuexi-ratio=*)    XUEXI_MAX_RATIO="${1#*=}" ;;
+    --lr)               need_value "$1" "$#"; LR="$2"; shift ;;
+    --lr=*)             LR="${1#*=}" ;;
     --out)              need_value "$1" "$#"; OUT_DIR="$2"; shift ;;
     --out=*)            OUT_DIR="${1#*=}" ;;
     --dry-run)          DRY_RUN=1 ;;
@@ -153,6 +159,7 @@ done
 case "$PROFILE" in starter|standard|large) ;; *) die "未知の profile: $PROFILE (starter|standard|large)" ;; esac
 case "$FINAL_SAVE_DTYPE" in float16|bfloat16|float32) ;; *) die "未知の --final-save-dtype: $FINAL_SAVE_DTYPE (float16|bfloat16|float32)" ;; esac
 if [[ -z "$OUT_DIR" ]]; then OUT_DIR="outputs/kouun-$PRESET"; fi
+case "$XUEXI_MAX_RATIO" in 0|0.0|0.00) USE_XUEXI=0 ;; esac
 
 PY="${PYTHON:-python}"
 if ! command -v "$PY" >/dev/null 2>&1; then PY=python3; fi
@@ -167,6 +174,7 @@ echo "  final-save-dtype : $FINAL_SAVE_DTYPE"
 echo "  vocab-size       : $VOCAB_SIZE"
 echo "  micro-batch      : $MICRO_BATCH   grad-accum: $GRAD_ACCUM   seq-len: $SEQ_LEN"
 echo "  xuexi-max-ratio  : $XUEXI_MAX_RATIO"
+echo "  lr / schedule    : $LR  $LR_SCHEDULE   optimizer: $OPTIMIZER"
 echo "  save-every       : $SAVE_EVERY"
 echo "  out              : $OUT_DIR"
 echo "  dry-run          : $DRY_RUN"
@@ -213,12 +221,14 @@ else
 fi
 
 # ===========================================================================
-# 2) xuexi-data-1 の自動検出 → clean_xuexi.py --drop-apology
+# 2) xuexi-data-1 の自動検出 → clean_xuexi.py (XUEXI_MAX_RATIO > 0 のときだけ)
 # ===========================================================================
 echo ""
 echo "== 2) xuexi-data-1 の自動検出と掃除 =="
 XUEXI_INPUT=""
-if [[ -f "$XUEXI_CLEAN" ]]; then
+if [[ "$USE_XUEXI" == "0" ]]; then
+  echo "[OK] XUEXI_MAX_RATIO=$XUEXI_MAX_RATIO のため xuexi は使いません"
+elif [[ -f "$XUEXI_CLEAN" ]]; then
   echo "[OK] 既存の掃除済み xuexi データを使います: $XUEXI_CLEAN"
 else
   shopt -s nullglob
@@ -244,7 +254,7 @@ fi
 
 DATA_PARTS="$CORPUS_DIR"
 MIX_ARGS=()
-if [[ -f "$XUEXI_CLEAN" ]]; then
+if [[ "$USE_XUEXI" == "1" && -f "$XUEXI_CLEAN" ]]; then
   DATA_PARTS="$DATA_PARTS,$XUEXI_CLEAN"
   MIX_ARGS=(--mix "xuexi=$XUEXI_MAX_RATIO")
 fi
@@ -299,10 +309,18 @@ TRAIN_ARGS=(
   --save-every "$SAVE_EVERY"
   --final-save-dtype "$FINAL_SAVE_DTYPE"
   --time-limit "$TIME_LIMIT"
+  --lr "$LR"
   --lr-schedule "$LR_SCHEDULE"
   --z-loss "$Z_LOSS"
   --beta2 "$BETA2"
   --optimizer "$OPTIMIZER"
+  --boundary-mask auto
+  --curriculum auto
+  --repetition-aware on
+  --save-state on
+  --sft-prompt-weight 0.2
+  --unlikelihood-weight 0.05
+  --unlikelihood-start-frac 0.6
   ${EMA_ARGS[@]+"${EMA_ARGS[@]}"}
   ${MIX_ARGS[@]+"${MIX_ARGS[@]}"}
 )

@@ -2,27 +2,71 @@
 
 - 各ソース（ファイル / ディレクトリ）のトークン配列を別々に持ち、比率に従って
   バッチ内トークン数を多項分布で割り当ててサンプリングする。
-- ``update(val_losses)``: ソース別 val loss を受け取り
+- ``update(val_losses, progress=None)``: ソース別 val loss を受け取り
     - 改善量 (prev - cur, 0 未満は 0)
     - 現在 loss の高さ（改善余地）
     - 既に学習した epoch 数（重複ペナルティ）
   から目標比率を計算し、EMA で滑らかに更新する（最小比率・合計 1 を維持）。
+
+v5 ① Adaptive Data Curriculum:
+  ``curriculum=True`` にすると、学習の進行度 (progress 0→1) に応じてロール別の配分を
+  ステージ進行させる:
+    - 初期 (progress < 0.35)        : 一般文中心 (general 80% / dialogue 20%)
+    - 中盤 (0.35 <= progress < 0.70): 説明・会話混合 (general 50% / dialogue 50%)
+    - 後半 (progress >= 0.70)       : SFT・会話 80% (dialogue 80% / general 20%)
+  ステージ内のソース別配分は val loss による適応比率 (self.weights) をそのまま使うので、
+  「ステージ進行」と「ソース別 val loss による自動調整」が両立する。
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 
 from .data import CorpusSampler
 
+#: ロール (ソース分類)
+ROLE_GENERAL = "general"
+ROLE_DIALOGUE = "dialogue"
+
+#: カリキュラムのステージ定義: (ステージ名, この progress 未満が対象, ロール別目標比率)
+CURRICULUM_STAGES: Tuple[Tuple[str, float, Dict[str, float]], ...] = (
+    ("general", 0.35, {ROLE_GENERAL: 0.80, ROLE_DIALOGUE: 0.20}),
+    ("mixed", 0.70, {ROLE_GENERAL: 0.50, ROLE_DIALOGUE: 0.50}),
+    ("sft", 1.01, {ROLE_GENERAL: 0.20, ROLE_DIALOGUE: 0.80}),
+)
+
+_DIALOGUE_HINTS = ("sft", "oasst", "dolly", "alpaca", "instruction", "instruct", "qa", "dialogue", "chat", "conv")
+_GENERAL_HINTS = ("wiki", "fineweb", "tinystories", "stack", "corpus", "web", "edu")
+
+
+def classify_source_role(name: str) -> str:
+    """ソース名からロール (general / dialogue) を判定する。"""
+    n = str(name).lower()
+    if any(k in n for k in _DIALOGUE_HINTS):
+        return ROLE_DIALOGUE
+    return ROLE_GENERAL
+
+
+def curriculum_stage(progress: float) -> Tuple[str, Dict[str, float]]:
+    """progress (0→1) に対する (ステージ名, ロール別目標比率)。"""
+    p = float(min(max(progress, 0.0), 1.0))
+    for name, upper, targets in CURRICULUM_STAGES:
+        if p < upper:
+            return name, dict(targets)
+    name, _upper, targets = CURRICULUM_STAGES[-1]
+    return name, dict(targets)
+
 
 class AdaptiveMixer:
     def __init__(self, source_arrays: Dict[str, np.ndarray], seq_len: int, seed: int = 0,
                  device=None, weights: Optional[Dict[str, float]] = None,
                  min_weight: float = 0.02, repeat_penalty: float = 0.15, ema: float = 0.5,
-                 gain_weight: float = 1.0, loss_weight: float = 0.5):
+                 gain_weight: float = 1.0, loss_weight: float = 0.5,
+                 curriculum: bool = False, repetition_aware: bool = False,
+                 roles: Optional[Dict[str, str]] = None,
+                 sft_blend: float = 0.1):
         self.names: List[str] = []
         self.arrays: Dict[str, np.ndarray] = {}
         self.samplers: Dict[str, CorpusSampler] = {}
@@ -34,7 +78,11 @@ class AdaptiveMixer:
         self.ema = float(ema)
         self.gain_weight = float(gain_weight)
         self.loss_weight = float(loss_weight)
+        self.curriculum = bool(curriculum)
+        self.sft_blend = float(sft_blend)
         self.rng = np.random.default_rng(int(seed))
+        self.last_progress = 0.0
+        self.last_stage = "general"
         for name, arr in source_arrays.items():
             arr = np.asarray(arr, dtype=np.int32)
             if arr.size < self.seq_len + 3:
@@ -42,7 +90,8 @@ class AdaptiveMixer:
             self.names.append(name)
             self.arrays[name] = arr
             self.samplers[name] = CorpusSampler(arr, self.seq_len, seed=seed + len(self.names),
-                                                device=self.device, gpu_sampler="off")
+                                                device=self.device, gpu_sampler="off",
+                                                repetition_aware=repetition_aware)
             # 固定の validation バッチ (先頭 2 窓) を CPU テンソルで保持
             v1 = torch.from_numpy(arr[: self.seq_len].astype(np.int64)).unsqueeze(0)
             v2 = torch.from_numpy(arr[self.seq_len: 2 * self.seq_len].astype(np.int64)).unsqueeze(0)
@@ -53,9 +102,73 @@ class AdaptiveMixer:
         raw = np.array([float(weights.get(n, 1.0)) if weights else 1.0 for n in self.names], dtype=np.float64)
         raw = np.maximum(raw, 1e-6)
         self.weights = (raw / raw.sum()).astype(np.float64)
+        self.roles: Dict[str, str] = {}
+        for n in self.names:
+            if roles and n in roles:
+                self.roles[n] = str(roles[n])
+            else:
+                self.roles[n] = classify_source_role(n)
         self.tokens_used: Dict[str, int] = {n: 0 for n in self.names}
         self.prev_loss: Dict[str, float] = {}
         self.history: List[dict] = []
+
+    # ------------------------------------------------------------------ roles
+    def role_of(self, name: str) -> str:
+        return self.roles.get(name, ROLE_GENERAL)
+
+    def role_totals(self, weights: Optional[np.ndarray] = None) -> Dict[str, float]:
+        w = self.weights if weights is None else np.asarray(weights, dtype=np.float64)
+        out: Dict[str, float] = {}
+        for n, x in zip(self.names, w):
+            r = self.role_of(n)
+            out[r] = out.get(r, 0.0) + float(x)
+        return out
+
+    def curriculum_weights(self, progress: float, base: Optional[np.ndarray] = None) -> np.ndarray:
+        """ステージ目標比率 × ソース別適応比率 → 新しい重みベクトル (合計 1)。"""
+        base_w = np.asarray(self.weights if base is None else base, dtype=np.float64).copy()
+        base_w = np.maximum(base_w, 1e-9)
+        base_w = base_w / base_w.sum()
+        stage, targets = curriculum_stage(progress)
+        present = sorted(set(self.roles.values()))
+        tgt = {r: float(targets.get(r, 0.0)) for r in present}
+        if sum(tgt.values()) <= 0:
+            tgt = {r: 1.0 for r in present}
+        tsum = sum(tgt.values())
+        tgt = {r: v / tsum for r, v in tgt.items()}
+        out = np.zeros_like(base_w)
+        for r in present:
+            idx = [i for i, n in enumerate(self.names) if self.role_of(n) == r]
+            role_sum = float(base_w[idx].sum()) if idx else 0.0
+            if role_sum <= 0:
+                # そのロールに重みが無ければ source 数で等分
+                for i in idx:
+                    out[i] = tgt[r] / max(1, len(idx))
+            else:
+                for i in idx:
+                    out[i] = tgt[r] * base_w[i] / role_sum
+        # 適応比率を少し混ぜて exploration を残す
+        b = float(min(max(self.sft_blend, 0.0), 1.0))
+        out = (1.0 - b) * out + b * base_w
+        out = np.maximum(out, self.min_weight)
+        out = out / out.sum()
+        return out
+
+    def apply_curriculum(self, progress: float) -> Dict[str, float]:
+        """progress に応じてステージ配分を適用する (重みを更新)。"""
+        self.last_progress = float(progress)
+        stage, _t = curriculum_stage(progress)
+        self.last_stage = stage
+        if self.curriculum:
+            self.weights = self.curriculum_weights(progress)
+        return {n: float(w) for n, w in zip(self.names, self.weights.tolist())}
+
+    def curriculum_info(self, progress: Optional[float] = None) -> dict:
+        p = self.last_progress if progress is None else float(progress)
+        stage, targets = curriculum_stage(p)
+        return {"progress": p, "stage": stage, "role_targets": targets,
+                "role_totals": self.role_totals(),
+                "roles": dict(self.roles)}
 
     # ------------------------------------------------------------------ sample
     def sample(self, batch_size: int, device=None):
@@ -78,10 +191,15 @@ class AdaptiveMixer:
         return torch.cat(ids_list, dim=0), torch.cat(lab_list, dim=0)
 
     # ------------------------------------------------------------------ update
-    def update(self, val_losses: Dict[str, float]) -> Dict[str, float]:
-        """ソース別 val loss から新しい比率を計算して更新する。戻り値: {name: weight}"""
+    def update(self, val_losses: Dict[str, float], progress: Optional[float] = None) -> Dict[str, float]:
+        """ソース別 val loss から新しい比率を計算して更新する。戻り値: {name: weight}
+
+        progress が与えられ、curriculum=True のときはステージ配分を適用する。
+        """
         cur = {n: float(val_losses[n]) for n in self.names if n in val_losses}
         if len(cur) < 2:
+            if progress is not None and self.curriculum:
+                self.apply_curriculum(progress)
             return dict(zip(self.names, self.weights.tolist()))
         gains: Dict[str, float] = {}
         for n in self.names:
@@ -107,10 +225,24 @@ class AdaptiveMixer:
         new_w = np.maximum(new_w, self.min_weight)
         new_w = new_w / new_w.sum()
         self.weights = new_w
+        if progress is not None and self.curriculum:
+            self.apply_curriculum(progress)
         self.prev_loss.update(cur)
-        out = {n: float(w) for n, w in zip(self.names, new_w)}
-        self.history.append({"val_losses": dict(cur), "gains": dict(gains), "weights": out})
+        out = {n: float(w) for n, w in zip(self.names, self.weights.tolist())}
+        self.history.append({"val_losses": dict(cur), "gains": dict(gains), "weights": out,
+                             "progress": progress, "stage": self.last_stage})
         return out
+
+    def set_weights_from_vector(self, vec) -> None:
+        """DDP 同期用: 重みベクトル (list / np / tensor) をそのまま設定する。"""
+        arr = np.asarray(vec.detach().cpu().numpy() if torch.is_tensor(vec) else vec, dtype=np.float64)
+        if arr.size == len(self.names):
+            arr = np.maximum(arr, 1e-9)
+            self.weights = arr / arr.sum()
+
+    def weights_tensor(self, device=None, dtype=torch.float64) -> torch.Tensor:
+        return torch.tensor(self.weights.tolist(), dtype=dtype,
+                            device=device if device is not None else self.device)
 
     def describe(self) -> str:
         return ", ".join(f"{n}={w:.3f}" for n, w in zip(self.names, self.weights.tolist()))

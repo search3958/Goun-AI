@@ -46,6 +46,7 @@ from kouun.data import (  # noqa: E402
     CorpusSampler,
     add_data_args,
     build_mixed_token_stream,
+    doc_ids_from_tokens,
     parse_mix_spec,
     token_stream_from_args,
 )
@@ -57,7 +58,14 @@ from kouun.io_utils import (  # noqa: E402
     save_bundle,
     scaler_enabled,
 )
-from kouun.losses import linear_ce_mean, linear_ce_tensor, z_loss_term  # noqa: E402
+from kouun.losses import (  # noqa: E402
+    build_sft_token_weights,
+    linear_ce_mean,
+    linear_ce_terms,
+    linear_ce_tensor,
+    repeated_target_mask,
+    z_loss_term,
+)
 from kouun.model import KouunLLM, print_parameter_summary, summarize_parameters  # noqa: E402
 from kouun.optim import MuonAdamW, is_muon_parameter  # noqa: E402
 
@@ -73,40 +81,92 @@ def mtp_loss_weight(step: int, total_steps: int, initial: float = 0.3, final: fl
     return float(initial + (final - initial) * t)
 
 
-def causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor, ignore_index: int = -100) -> torch.Tensor:
+def causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor, ignore_index: int = -100,
+                   loss_weights: Optional[torch.Tensor] = None,
+                   repeat_mask: Optional[torch.Tensor] = None,
+                   unlikelihood_weight: float = 0.0):
     lf = logits if logits.dtype == torch.float32 else logits.float()
     return F.cross_entropy(lf.reshape(-1, logits.size(-1)), labels.reshape(-1),
                            ignore_index=ignore_index)
 
 
+def _causal_terms(logits: torch.Tensor, labels: torch.Tensor, ignore_index: int = -100,
+                  loss_weights: Optional[torch.Tensor] = None,
+                  repeat_mask: Optional[torch.Tensor] = None,
+                  unlikelihood_weight: float = 0.0):
+    """v5: 重み付き CE + Unlikelihood 項を返す (logits 経路用、ホスト同期なし)。
+
+    戻り値: (ce_loss, ul_loss) のデバイステンソル。重みも Unlikelihood も無いときは
+    従来の F.cross_entropy 経路のみ (高速)。
+    """
+    lf = logits if logits.dtype == torch.float32 else logits.float()
+    V = lf.size(-1)
+    lf2 = lf.reshape(-1, V)
+    y = labels.reshape(-1)
+    valid = y != ignore_index
+    weighted = loss_weights is not None
+    ul_on = repeat_mask is not None and float(unlikelihood_weight) >= 0.0
+    if not weighted and not ul_on:
+        return F.cross_entropy(lf2, y, ignore_index=ignore_index), lf2.new_zeros(())
+    safe_y = torch.where(valid, y, torch.zeros_like(y))
+    logZ = torch.logsumexp(lf2, dim=-1)
+    tgt_logit = lf2.gather(-1, safe_y.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    ce_tok = torch.where(valid, logZ - tgt_logit, torch.zeros_like(logZ))
+    if weighted:
+        w = loss_weights.reshape(-1).to(dtype=lf2.dtype, device=lf2.device)
+        w = torch.where(valid, w, torch.zeros_like(w))
+        ce = (ce_tok * w).sum() / w.sum().clamp(min=1e-8)
+    else:
+        ce = ce_tok.sum() / valid.sum().to(torch.float32).clamp(min=1.0)
+    if ul_on:
+        um = (repeat_mask.reshape(-1).to(device=lf2.device) & valid).to(lf2.dtype)
+        p = torch.clamp(torch.exp(tgt_logit - logZ), max=1.0 - 1e-6)
+        ul_tok = -torch.log1p(-p)
+        ul = (ul_tok * um).sum() / um.sum().clamp(min=1.0)
+    else:
+        ul = lf2.new_zeros(())
+    return ce, ul
+
+
 def compute_kouun_loss_tensors(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor],
                                labels: torch.Tensor, mtp_weight: float,
-                               ignore_index: int = -100, z_loss: float = 0.0):
+                               ignore_index: int = -100, z_loss: float = 0.0,
+                               loss_weights: Optional[torch.Tensor] = None,
+                               repeat_mask: Optional[torch.Tensor] = None,
+                               unlikelihood_weight: float = 0.0):
     """v3: メトリクスをデバイス上のテンソルのまま返す (ホスト同期なし)。
 
-    学習ループはこちらを使い、ログを書く step でだけ .item() する。
-    ``compute_kouun_loss`` は互換用に float を返すラッパー。
+    v5: ``loss_weights`` [B,T] (トークン別重み: 目標 ids[:,1:] に合わせて [:,1:] を使う)、
+        ``repeat_mask`` [B,T] + ``unlikelihood_weight`` で Unlikelihood 項を加算。
     """
     lm_slice = logits[:, :-1]
     lm_labels = labels[:, 1:]
-    lm_loss = causal_lm_loss(lm_slice, lm_labels, ignore_index=ignore_index)
+    lm_w = loss_weights[:, 1:] if loss_weights is not None else None
+    lm_rm = repeat_mask[:, 1:] if repeat_mask is not None else None
+    lm_loss, ul_lm = _causal_terms(lm_slice, lm_labels, ignore_index=ignore_index,
+                                   loss_weights=lm_w, repeat_mask=lm_rm,
+                                   unlikelihood_weight=unlikelihood_weight)
     z_lm = z_loss_term(lm_slice, lm_labels, ignore_index=ignore_index) if z_loss else logits.new_zeros(())
     if mtp_logits is not None and labels.size(1) > 2:
         mtp_slice = mtp_logits[:, :-2]
         mtp_labels = labels[:, 2:]
-        mtp_loss = causal_lm_loss(mtp_slice, mtp_labels, ignore_index=ignore_index)
+        mtp_w = loss_weights[:, 2:] if loss_weights is not None else None
+        mtp_loss, _ul_mtp = _causal_terms(mtp_slice, mtp_labels, ignore_index=ignore_index,
+                                          loss_weights=mtp_w)
         z_mtp = z_loss_term(mtp_slice, mtp_labels, ignore_index=ignore_index) if z_loss else logits.new_zeros(())
     else:
         mtp_loss = logits.new_zeros(())
         z_mtp = logits.new_zeros(())
     z_term = z_loss * (z_lm + (mtp_weight * z_mtp if mtp_logits is not None else 0.0)) if z_loss else logits.new_zeros(())
-    loss = lm_loss + mtp_weight * mtp_loss + z_term
+    ul_term = float(unlikelihood_weight) * ul_lm if repeat_mask is not None else logits.new_zeros(())
+    loss = lm_loss + mtp_weight * mtp_loss + z_term + ul_term
     metrics = {
         "loss": loss.detach(),
         "lm_loss": lm_loss.detach(),
         "mtp_loss": mtp_loss.detach(),
         "mtp_weight": float(mtp_weight),
         "z_loss": z_term.detach(),
+        "unlikelihood_loss": ul_lm.detach(),
     }
     return loss, metrics
 
@@ -128,28 +188,43 @@ def compute_kouun_loss(logits: torch.Tensor, mtp_logits: Optional[torch.Tensor],
 def compute_kouun_loss_hidden_tensors(h: torch.Tensor, mtp_h: Optional[torch.Tensor], lm_head,
                                       labels: torch.Tensor, mtp_weight: float,
                                       ignore_index: int = -100, chunk_size: Optional[int] = None,
-                                      z_loss: float = 0.0):
-    """v3: 隠れ状態から直接 chunked linear CE。メトリクスはデバイステンソル (同期なし)。"""
-    lm_loss, z_lm, _n_valid = linear_ce_tensor(
+                                      z_loss: float = 0.0,
+                                      loss_weights: Optional[torch.Tensor] = None,
+                                      repeat_mask: Optional[torch.Tensor] = None,
+                                      unlikelihood_weight: float = 0.0):
+    """v3: 隠れ状態から直接 chunked linear CE。メトリクスはデバイステンソル (同期なし)。
+
+    v5: ``loss_weights`` / ``repeat_mask`` / ``unlikelihood_weight`` を
+        ``linear_ce_terms`` に渡して重み付き CE + Unlikelihood を計算する。
+    """
+    lm_loss, z_lm, _n_valid, ul_lm = linear_ce_terms(
         h[:, :-1], lm_head, labels[:, 1:], ignore_index=ignore_index,
         chunk_size=chunk_size, z_loss=z_loss,
+        loss_weights=(loss_weights[:, 1:] if loss_weights is not None else None),
+        repeat_mask=(repeat_mask[:, 1:] if repeat_mask is not None else None),
+        unlikelihood_weight=unlikelihood_weight,
     )
     if mtp_h is not None and labels.size(1) > 2:
-        mtp_loss, z_mtp, _ = linear_ce_tensor(
+        mtp_loss, z_mtp, _, _ul_mtp = linear_ce_terms(
             mtp_h[:, :-2], lm_head, labels[:, 2:], ignore_index=ignore_index,
             chunk_size=chunk_size, z_loss=z_loss,
+            loss_weights=(loss_weights[:, 2:] if loss_weights is not None else None),
+            repeat_mask=None, unlikelihood_weight=0.0,
         )
     else:
         mtp_loss = lm_loss.new_zeros(())
         z_mtp = lm_loss.new_zeros(())
     loss = lm_loss + mtp_weight * mtp_loss
     z_term = z_loss * (z_lm + mtp_weight * z_mtp) if z_loss else lm_loss.new_zeros(())
+    ul_term = float(unlikelihood_weight) * ul_lm if repeat_mask is not None else lm_loss.new_zeros(())
+    loss = loss + ul_term
     metrics = {
         "loss": loss.detach(),
         "lm_loss": lm_loss.detach(),
         "mtp_loss": mtp_loss.detach(),
         "mtp_weight": float(mtp_weight),
         "z_loss": z_term.detach(),
+        "unlikelihood_loss": ul_lm.detach(),
     }
     return loss, metrics
 
@@ -306,6 +381,23 @@ def lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int,
     return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
 
+def lr_at_tokens(tokens_seen: float, total_tokens: float, tokens_per_step: int,
+                 base_lr: float, warmup_steps: int, min_lr_ratio: float = 0.1,
+                 schedule: str = "cosine", decay_frac: float = 0.2,
+                 min_lr: Optional[float] = None, elapsed_frac: Optional[float] = None) -> float:
+    """v5 ⑨ Token-Based LR Schedule: 累計トークン数から学習率を引く。
+
+    「累計トークン / 1 step あたりトークン数」を有効 step とみなして lr_at に委譲する。
+    tokens_per_step = steps × tokens_per_step のとき step 基準と完全に同じ値になる。
+    Reset 後も tokens_seen を復元すれば LR が初期値 (5e-4/8e-4) に戻り直さない。
+    """
+    tps = max(1, int(tokens_per_step))
+    eff_step = float(tokens_seen) / float(tps)
+    eff_total = max(1.0, float(total_tokens) / float(tps))
+    return lr_at(eff_step, eff_total, base_lr, warmup_steps, min_lr_ratio=min_lr_ratio,
+                 schedule=schedule, decay_frac=decay_frac, min_lr=min_lr, elapsed_frac=elapsed_frac)
+
+
 class TrainingLogger:
     """training_log.json に 1 step 1 行ずつ追記する。
 
@@ -345,13 +437,18 @@ class TrainingLogger:
 # ---------------------------------------------------------------------------
 def evaluate_loss(model: KouunLLM, eval_ids: torch.Tensor, eval_labels: torch.Tensor,
                   device: torch.device, compute_dtype: torch.dtype, mtp_weight: float,
-                  z_loss: float = 0.0, chunk_size: Optional[int] = None) -> dict:
+                  z_loss: float = 0.0, chunk_size: Optional[int] = None,
+                  boundary_mask: bool = False) -> dict:
     was_training = model.training
     model.eval()
     adaptive = getattr(getattr(model, "cfg", None), "head_mode", "full") == "adaptive"
+    doc_ids = None
+    if boundary_mask:
+        bos_id = int(getattr(getattr(model, "cfg", None), "bos_token_id", 0))
+        doc_ids = doc_ids_from_tokens(eval_ids, bos_id=bos_id)
     if adaptive:
         with torch.no_grad(), autocast_ctx(device, compute_dtype):
-            h, mtp_h = model(eval_ids, output_hidden_states=True)
+            h, mtp_h = model(eval_ids, output_hidden_states=True, doc_ids=doc_ids)
             loss, _ = compute_kouun_loss_hidden(h, mtp_h, model.lm_head, eval_labels, mtp_weight,
                                                z_loss=z_loss, chunk_size=chunk_size or 512)
             lm_loss, _ = linear_ce_mean(h[:, :-1], model.lm_head, eval_labels[:, 1:],
@@ -378,7 +475,7 @@ def evaluate_loss(model: KouunLLM, eval_ids: torch.Tensor, eval_labels: torch.Te
             model.train()
         return met
     with torch.no_grad(), autocast_ctx(device, compute_dtype):
-        logits, mtp_logits = model(eval_ids)
+        logits, mtp_logits = model(eval_ids, doc_ids=doc_ids)
     _, met = compute_kouun_loss(logits, mtp_logits, eval_labels, mtp_weight, z_loss=z_loss)
     with torch.no_grad():
         lm_pred = logits[:, :-1].argmax(-1)
@@ -456,7 +553,8 @@ def _load_weights_into(model: KouunLLM, bundle_dir: str) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="孤雲LLM 学習 (Mac MPS/CPU / CUDA 1GPU / CUDA マルチGPU DDP)")
     add_data_args(p)
-    p.add_argument("--preset", default="0.05b", choices=list(PRESETS), help="モデル規模プリセット (既定 0.05b)")
+    p.add_argument("--preset", default="0.1b", choices=list(PRESETS),
+                   help="モデル規模プリセット (v5 既定 0.1b; 0.05b も完全維持)")
     p.add_argument("--tiny-model", action="store_true",
                    help="動作確認用の極小モデル (d_model=64, n_q=1, expert_ff=16)。demo / テスト用")
     p.add_argument("--vocab-size", default="65536",
@@ -467,7 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seq-len", type=int, default=256, help="系列長 (既定 256)")
     p.add_argument("--micro-batch", type=int, default=8, help="1 回の forward のバッチ (既定 8)")
     p.add_argument("--grad-accum", type=int, default=1, help="勾配蓄積数 (既定 1)")
-    p.add_argument("--lr", type=float, default=5e-4)
+    p.add_argument("--lr", type=float, default=8e-4, help="max_lr (v5 既定 8e-4, ADAMW)")
     p.add_argument("--warmup-steps", type=int, default=20)
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -568,7 +666,32 @@ def build_parser() -> argparse.ArgumentParser:
                    help="DDP の gradient_as_bucket_view を無効化 (既定 有効 = メモリコピー削減)")
     p.add_argument("--checkpoint", action="store_true", help="層ごとの gradient checkpointing (メモリ節約・遅い)")
     p.add_argument("--no-bf16", action="store_true", help="BF16 対応 GPU でも BF16 を使わない (FP16)")
-    p.add_argument("--resume", default=None, help="既存バンドルの重みから学習を再開")
+    p.add_argument("--resume", default=None, help="既存バンドルの重み (と training_state.pt があれば optimizer/EMA/LR 状態) から学習を再開")
+    p.add_argument("--save-state", default="on", choices=["auto", "on", "off"],
+                   help="v5 ⑨: training_state.pt (optimizer/scaler/EMA/tokens_seen/step) を保存 (既定 on)。"
+                        "on でも --state-max-mb を超える大きさなら自動スキップ")
+    p.add_argument("--state-max-mb", type=float, default=4096.0,
+                   help="training_state.pt を保存する上限推定サイズ (MB, 既定 4096)")
+    p.add_argument("--lr-schedule-unit", default="tokens", choices=["tokens", "steps"],
+                   help="v5 ⑨: LR スケジュールの単位。tokens=累計トークン基準 (既定・Resume で LR が戻らない), steps=従来")
+    p.add_argument("--total-tokens", type=int, default=0,
+                   help="tokens 基準スケジュールの合計トークン数 (0=自動: steps × tokens_per_step)")
+    p.add_argument("--boundary-mask", default="auto", choices=["auto", "on", "off"],
+                   help="v5 ⑥: Sequence Packing の文書境界マスク (Attention ブロック対角 causal + sink、SSM 境界リセット)。既定 auto=on")
+    p.add_argument("--sft-prompt-weight", type=float, default=0.2,
+                   help="v5 ③: SFT テンプレートのプロンプト (## 回答 より前) トークンの損失重み (既定 0.2; 1.0 で無効)")
+    p.add_argument("--sft-response-weight", type=float, default=1.0,
+                   help="v5 ③: 回答部分の損失重み (既定 1.0)。事前学習文書は常に 1.0 のまま")
+    p.add_argument("--unlikelihood-weight", type=float, default=0.05,
+                   help="v5 ⑤: 直近ウィンドウ内の既出トークンを抑制する Unlikelihood 損失の係数 (既定 0.05, 0 で無効)")
+    p.add_argument("--unlikelihood-start-frac", type=float, default=0.6,
+                   help="Unlikelihood を追加し始める進捗割合 (既定 0.6 = 後半から)")
+    p.add_argument("--unlikelihood-window", type=int, default=32,
+                   help="Unlikelihood で「既出」とみなす直近トークン窓 (既定 32)")
+    p.add_argument("--curriculum", default="auto", choices=["auto", "off"],
+                   help="v5 ①: Adaptive Data Curriculum (初期=一般文中心 → 中盤=説明/会話混合 → 後半=SFT 80%% + val loss 適応)。既定 auto")
+    p.add_argument("--repetition-aware", default="on", choices=["auto", "on", "off"],
+                   help="v5 ⑧: Repetition-Aware Sampling (エポックごとにブロックをシャッフルして均等抽出)。既定 on")
     p.add_argument("--no-cache", action="store_true", help="トークン列キャッシュを使わず毎回トークン化する")
     p.add_argument("--log-every", type=int, default=10, help="ログ表示間隔 step")
     return p
@@ -631,7 +754,8 @@ def main(argv=None):
         cfg = KouunConfig.from_preset(args.preset)
         overrides = {}
         if args.tiny_model:
-            overrides.update(dict(d_model=64, n_q_heads=1, n_kv_heads=1, head_dim=64,
+            # tiny-model は動作確認・テスト用の極小 4 層モデル (プリセット既定が 0.1b になっても維持)
+            overrides.update(dict(n_layers=4, d_model=64, n_q_heads=1, n_kv_heads=1, head_dim=64,
                                   expert_ff=16, attn_impl="sdpa", ssm_impl="torch"))
         overrides["moe_mode"] = moe_mode_resolved
         if args.moe_router is not None:
@@ -677,6 +801,24 @@ def main(argv=None):
         tokenizer = Tokenizer.from_file(tokenizer_path)
         tokenizer_vocab = len(tokenizer.get_vocab())
 
+        # ---- v5 フラグ解決 ----
+        boundary_mask_on = args.boundary_mask in ("auto", "on")
+        rep_aware = args.repetition_aware in ("auto", "on")
+        curriculum_on = args.curriculum == "auto"
+        sft_weighting_on = not (float(args.sft_prompt_weight) == 1.0 and float(args.sft_response_weight) == 1.0)
+        unlikelihood_on = bool(args.unlikelihood_weight and args.unlikelihood_weight > 0.0)
+
+        def _enc_patterns(*texts):
+            out = []
+            for s in texts:
+                ids_p = tokenizer.encode(s, add_special_tokens=False).ids
+                if ids_p and ids_p not in out:
+                    out.append(ids_p)
+            return out
+
+        answer_patterns = _enc_patterns("\n## 回答\n", "## 回答\n", "\n## Response\n", "## Response\n")
+        instruction_patterns = _enc_patterns("\n## 指示\n", "## 指示\n", "\n## Instruction\n", "## Instruction\n")
+
         # vocab size の決定
         vs = str(args.vocab_size).strip().lower()
         if vs == "auto" or args.tiny_model:
@@ -702,6 +844,11 @@ def main(argv=None):
                 log(f"  GPU[{rank}]      : {torch.cuda.get_device_name(device)}")
             log(f"  tokenizer     : {tokenizer_path} (vocab={tokenizer_vocab:,})")
             log(f"  out           : {out_dir}")
+            log(f"  v5 flags      : preset={cfg.name} boundary_mask={'on' if boundary_mask_on else 'off'} "
+                f"sft_prompt_w={args.sft_prompt_weight} sft_resp_w={args.sft_response_weight} "
+                f"unlikelihood_w={args.unlikelihood_weight}(start={args.unlikelihood_start_frac}) "
+                f"lr_unit={args.lr_schedule_unit} curriculum={'auto' if curriculum_on else 'off'} "
+                f"repetition_aware={'on' if rep_aware else 'off'} save_state={args.save_state}")
 
         # ---------------- model ----------------
         torch.manual_seed(args.seed)
@@ -776,58 +923,78 @@ def main(argv=None):
         cache_path = os.path.join(out_dir, f".cache_tokens_{sig}.npy")
 
         mixer = None
-        if args.adaptive_mix and is_dist:
-            log("  [adaptive-mix] DDP では無効化します（単一プロセスで使用してください）")
-        if args.adaptive_mix and not is_dist and args.data and not args.hf_dataset:
-            try:
-                from kouun.data import build_token_stream, iter_documents, subsample_tokens_by_blocks
-                from kouun.mixer import AdaptiveMixer
-                source_arrays = {}
-                for path in [p.strip() for p in str(args.data).split(",") if p.strip()]:
-                    files = []
-                    if os.path.isdir(path):
-                        for fn in sorted(os.listdir(path)):
-                            full = os.path.join(path, fn)
-                            if os.path.isfile(full) and fn.lower().endswith((".txt", ".md", ".jsonl", ".json", ".csv", ".tsv", ".parquet")):
-                                files.append(full)
-                    elif os.path.isfile(path):
-                        files.append(path)
-                    for f in files:
-                        key = os.path.basename(f)
-                        while key in source_arrays:
-                            key = "x_" + key
-                        docs = iter_documents([f], text_field=args.text_field, min_chars=args.min_chars, verbose=False)
-                        source_arrays[key] = np.asarray(
-                            build_token_stream(docs, tokenizer, bos_id=cfg.bos_token_id,
-                                               eos_id=cfg.eos_token_id, show_progress=False), dtype=np.int32)
-                # --mix 比率キャップを source 名ごとに適用
-                for pat, ratio in parse_mix_spec(args.mix):
-                    matched = [k for k in source_arrays if pat in k]
-                    if not matched:
-                        continue
-                    others = sum(int(v.size) for k, v in source_arrays.items() if k not in matched)
-                    group_total = sum(int(source_arrays[k].size) for k in matched)
-                    cap = 0 if ratio <= 0 else int(others * ratio / max(1e-12, 1.0 - ratio))
-                    if group_total > cap > 0:
-                        for k in matched:
-                            sub_cap = max(1, int(cap * source_arrays[k].size / group_total))
-                            source_arrays[k] = subsample_tokens_by_blocks(
-                                source_arrays[k], sub_cap, seed=args.seed, eos_id=cfg.eos_token_id)
-                if len(source_arrays) >= 2:
-                    mixer = AdaptiveMixer(
-                        source_arrays, args.seq_len, seed=args.seed, device=device,
-                        min_weight=args.adaptive_mix_min_weight,
-                        repeat_penalty=args.adaptive_mix_repeat_penalty)
-                    flat = np.asarray(np.concatenate([source_arrays[n] for n in mixer.names]), dtype=np.int32)
-                    log(f"  adaptive-mix  : {len(mixer.names)} sources → {mixer.describe()}")
-                    if not args.no_cache:
-                        np.save(cache_path, flat)
-                else:
-                    log(f"  [adaptive-mix] ソースが 1 つ以下 ({len(source_arrays)}) のため無効化")
-            except Exception as e:  # noqa: BLE001
-                log(f"  [adaptive-mix] 初期化に失敗したため無効化: {e}")
-                mixer = None
-                flat = None
+        adaptive_or_curriculum = bool(curriculum_on or args.adaptive_mix)
+        if adaptive_or_curriculum and args.data and not args.hf_dataset:
+            if is_dist and not curriculum_on:
+                log("  [adaptive-mix] DDP では --adaptive-mix 単独は無効です"
+                    "（--curriculum auto なら全 rank 同期で動きます）")
+            else:
+                try:
+                    from kouun.data import build_token_stream, iter_documents, subsample_tokens_by_blocks
+                    from kouun.mixer import AdaptiveMixer
+                    source_cache = os.path.join(out_dir, f".cache_sources_{sig}.npz")
+                    source_arrays = {}
+                    if is_dist and not is_main and os.path.exists(source_cache):
+                        z = np.load(source_cache)
+                        source_arrays = {k: np.asarray(z[k], dtype=np.int32) for k in z.files}
+                    else:
+                        for path in [p.strip() for p in str(args.data).split(",") if p.strip()]:
+                            files = []
+                            if os.path.isdir(path):
+                                for fn in sorted(os.listdir(path)):
+                                    full = os.path.join(path, fn)
+                                    if os.path.isfile(full) and fn.lower().endswith((".txt", ".md", ".jsonl", ".json", ".csv", ".tsv", ".parquet")):
+                                        files.append(full)
+                            elif os.path.isfile(path):
+                                files.append(path)
+                            for f in files:
+                                key = os.path.basename(f)
+                                while key in source_arrays:
+                                    key = "x_" + key
+                                docs = iter_documents([f], text_field=args.text_field, min_chars=args.min_chars, verbose=False)
+                                source_arrays[key] = np.asarray(
+                                    build_token_stream(docs, tokenizer, bos_id=cfg.bos_token_id,
+                                                       eos_id=cfg.eos_token_id, show_progress=False), dtype=np.int32)
+                        if is_dist and is_main:
+                            try:
+                                np.savez(source_cache, **source_arrays)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    if is_dist:
+                        dist.barrier()
+                    # --mix 比率キャップを source 名ごとに適用
+                    for pat, ratio in parse_mix_spec(args.mix):
+                        matched = [k for k in source_arrays if pat in k]
+                        if not matched:
+                            continue
+                        others = sum(int(v.size) for k, v in source_arrays.items() if k not in matched)
+                        group_total = sum(int(source_arrays[k].size) for k in matched)
+                        cap = 0 if ratio <= 0 else int(others * ratio / max(1e-12, 1.0 - ratio))
+                        if group_total > cap > 0:
+                            for k in matched:
+                                sub_cap = max(1, int(cap * source_arrays[k].size / group_total))
+                                source_arrays[k] = subsample_tokens_by_blocks(
+                                    source_arrays[k], sub_cap, seed=args.seed, eos_id=cfg.eos_token_id)
+                    if len(source_arrays) >= 2:
+                        mixer = AdaptiveMixer(
+                            source_arrays, args.seq_len, seed=args.seed + rank, device=device,
+                            min_weight=args.adaptive_mix_min_weight,
+                            repeat_penalty=args.adaptive_mix_repeat_penalty,
+                            curriculum=curriculum_on, repetition_aware=rep_aware)
+                        flat = np.asarray(np.concatenate([source_arrays[n] for n in mixer.names]), dtype=np.int32)
+                        if parse_mix_spec(args.mix):
+                            log(f"  [mix] {args.mix} をソース別上限として適用 (adaptive-mixer)")
+                        log(f"  adaptive-mix  : {len(mixer.names)} sources "
+                            f"(curriculum={'on' if curriculum_on else 'off'}, "
+                            f"roles={ {n: mixer.role_of(n) for n in mixer.names} }) → {mixer.describe()}")
+                        if is_main and not args.no_cache:
+                            np.save(cache_path, flat)
+                    else:
+                        log(f"  [adaptive-mix] ソースが 1 つ以下 ({len(source_arrays)}) のため無効化")
+                except Exception as e:  # noqa: BLE001
+                    log(f"  [adaptive-mix] 初期化に失敗したため無効化: {e}")
+                    mixer = None
+                    flat = None
 
         if mixer is not None:
             pass
@@ -877,9 +1044,12 @@ def main(argv=None):
             muon_nesterov=not args.no_muon_nesterov, muon_ns_steps=args.muon_ns_steps,
         )
         sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + rank, device=device,
-                                gpu_sampler=args.gpu_sampler)        # eval は VRAM を二重に使わないよう常に CPU 側サンプラー (pinned fallback)
+                                gpu_sampler=args.gpu_sampler,
+                                repetition_aware=rep_aware)        # eval は VRAM を二重に使わないよう常に CPU 側サンプラー (pinned fallback)
         eval_sampler = CorpusSampler(flat, args.seq_len, seed=args.seed + 1000 + rank,
                                      device=device, gpu_sampler="off")
+        tokens_per_step = int(args.micro_batch * args.seq_len * args.grad_accum * world_size)
+        total_tokens_plan = int(args.total_tokens) if int(args.total_tokens) > 0 else int(args.steps) * tokens_per_step
         opt_kind = ("Muon+AdamW" if args.optimizer == "muon" else "AdamW")
         log(f"  optimizer     : {opt_kind} fused={'on' if getattr(optimizer, '_kouun_fused', False) else 'off'} "
             f"beta2={args.beta2} lr_schedule={args.lr_schedule}")
@@ -914,7 +1084,8 @@ def main(argv=None):
                         boost_flat = np.concatenate(arrs)
                         if boost_flat.size >= args.seq_len + 3:
                             boost_sampler = CorpusSampler(boost_flat, args.seq_len, seed=args.seed + 500 + rank,
-                                                          device=device, gpu_sampler="off")
+                                                          device=device, gpu_sampler="off",
+                                                          repetition_aware=rep_aware)
                             boost_desc = {"files": [os.path.basename(f) for f in boost_files],
                                           "tokens": int(boost_flat.size),
                                           "ratio": args.final_mix_ratio, "frac": args.final_mix_frac}
@@ -949,7 +1120,8 @@ def main(argv=None):
                         dtype=np.int32)
                     if sft_flat.size >= args.seq_len + 3:
                         sft_sampler = CorpusSampler(sft_flat, args.seq_len, seed=args.seed + 700 + rank,
-                                                    device=device, gpu_sampler="off")
+                                                    device=device, gpu_sampler="off",
+                                                    repetition_aware=rep_aware)
                         sft_desc = {"files": [os.path.basename(f) for f in sft_files],
                                     "tokens": int(sft_flat.size), "ratio": args.sft_ratio,
                                     "frac": args.sft_frac}
@@ -988,7 +1160,8 @@ def main(argv=None):
         if is_main:
             ev_ids, ev_labels = eval_sampler.sample(args.eval_batch, device)
             initial_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
-                                         z_loss=args.z_loss, chunk_size=args.ce_chunk_size)
+                                         z_loss=args.z_loss, chunk_size=args.ce_chunk_size,
+                                         boundary_mask=boundary_mask_on)
             log(f"[eval] 学習前 (固定 eval {args.eval_batch}x{args.seq_len}): "
                 f"lm={initial_eval['lm_loss']:.4f} mtp={initial_eval['mtp_loss']:.4f} "
                 f"(lm_top1={initial_eval['lm_top1_acc']:.3f}, mtp_top1={initial_eval['mtp_top1_acc']:.3f})")
@@ -1010,6 +1183,7 @@ def main(argv=None):
                 "router_bias_max": "float: max aux-loss-free router bias",
                 "router_load_max_ratio": "float: max(expert_load)/mean(expert_load)",
                 "grad_norm": "float: gradient norm before clipping",
+                "unlikelihood_loss": "float: unlikelihood penalty on repeated targets (v5)",
                 "elapsed_sec": "float: wall time",
                 "timestamp": "str: ISO8601 UTC",
             },
@@ -1017,7 +1191,7 @@ def main(argv=None):
             "hyperparameters": {
                 "total_steps_planned": args.steps, "seq_len": args.seq_len, "micro_batch": args.micro_batch,
                 "grad_accum": args.grad_accum, "world_size": world_size,
-                "tokens_per_step": args.micro_batch * args.seq_len * args.grad_accum * world_size,
+                "tokens_per_step": tokens_per_step,
                 "base_lr": args.lr, "warmup_steps": args.warmup_steps, "min_lr_ratio": args.min_lr_ratio,
                 "weight_decay": args.weight_decay, "max_grad_norm": args.max_grad_norm,
                 "time_limit_sec": args.time_limit, "seed": args.seed,
@@ -1045,6 +1219,21 @@ def main(argv=None):
                 "final_mix": args.final_mix, "final_mix_info": boost_desc,
                 "sft_data": args.sft_data, "sft_dir": args.sft_dir,
                 "sft_frac": args.sft_frac, "sft_ratio": args.sft_ratio, "sft_info": sft_desc,
+                # ---- v5 ----
+                "preset": cfg.name,
+                "boundary_mask": bool(boundary_mask_on),
+                "sft_prompt_weight": args.sft_prompt_weight,
+                "sft_response_weight": args.sft_response_weight,
+                "unlikelihood_weight": args.unlikelihood_weight,
+                "unlikelihood_start_frac": args.unlikelihood_start_frac,
+                "unlikelihood_window": args.unlikelihood_window,
+                "lr_schedule_unit": args.lr_schedule_unit,
+                "total_tokens_planned": total_tokens_plan,
+                "save_state": args.save_state,
+                "curriculum": ("auto" if curriculum_on else "off"),
+                "curriculum_active": bool(mixer is not None and getattr(mixer, "curriculum", False)),
+                "repetition_aware": bool(rep_aware),
+                "resume": args.resume,
             },
             "data": {"corpus_tokens": int(flat.size), "tokenizer_vocab_size": tokenizer_vocab,
                      "vocab_size_embedding": cfg.vocab_size},
@@ -1058,6 +1247,7 @@ def main(argv=None):
         if forward_model is not model:
             forward_model.train()
         tokens_seen = 0
+        start_step = 0
         t_start = time.time()
         actual_steps = 0
         sft_steps = 0
@@ -1066,14 +1256,80 @@ def main(argv=None):
         nonfinite_loss_count = 0
         nonfinite_grad_count = 0
         last_eval = initial_eval
+        last_lr = float(args.lr)
+        ema_state = None
+        ema_updates = 0
+        ema_used = False
+        resumed_state_loaded = False
+        resumed_from_weights_only = bool(args.resume)
 
-        log(f"[train] 開始 steps={args.steps} seq_len={args.seq_len} micro_batch={args.micro_batch} "
-            f"grad_accum={args.grad_accum} world_size={world_size} "
-            f"tokens/step={args.micro_batch * args.seq_len * args.grad_accum * world_size:,}")
+        def _swap_in_ema():
+            if ema_state is None:
+                return None
+            backup = {}
+            with torch.no_grad():
+                for n, p in base_model.named_parameters():
+                    s = ema_state.get(n)
+                    if s is None:
+                        continue
+                    backup[n] = p.detach().clone()
+                    p.data.copy_(s.to(device=p.device, dtype=p.dtype))
+            return backup
 
-        def _save_checkpoint(current_summary: dict, stage: str):
+        def _swap_out_ema(backup):
+            if not backup:
+                return
+            with torch.no_grad():
+                for n, p in base_model.named_parameters():
+                    if n in backup:
+                        p.data.copy_(backup[n])
+
+        # ---------------- v5 ⑧ 完全 Resume (training_state.pt) ----------------
+        if args.resume:
+            state_path = os.path.join(args.resume, "training_state.pt")
+            if os.path.exists(state_path):
+                try:
+                    rs = torch.load(state_path, map_location="cpu", weights_only=False)
+                    if isinstance(rs, dict) and rs.get("format") == "kouun_training_state_v5":
+                        optimizer.load_state_dict(rs["optimizer"])
+                        if scaler.is_enabled() and rs.get("scaler"):
+                            try:
+                                scaler.load_state_dict(rs["scaler"])
+                            except Exception:  # noqa: BLE001
+                                pass
+                        tokens_seen = int(rs.get("tokens_seen", 0))
+                        start_step = int(rs.get("step", 0))
+                        ema_state = rs.get("ema_state")
+                        ema_updates = int(rs.get("ema_updates", 0))
+                        if ema_state is not None:
+                            ema_state = {k: v.float() for k, v in ema_state.items()}
+                        gs = rs.get("sampler_gen_state")
+                        if gs is not None:
+                            try:
+                                sampler.gen.set_state(gs.to(sampler.gen.device).to(torch.uint8))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        resumed_state_loaded = True
+                        resumed_from_weights_only = False
+                        log(f"  resume state  : training_state.pt から完全復元 "
+                            f"(step={start_step}, tokens_seen={tokens_seen:,}, ema_updates={ema_updates})")
+                    else:
+                        log(f"  resume state  : {state_path} の形式が不明のため無視します")
+                except Exception as e:  # noqa: BLE001
+                    log(f"  resume state  : training_state.pt の読み込みに失敗 ({e}); 重みのみで再開します")
+            else:
+                log(f"  resume state  : {args.resume} に training_state.pt が無いため重みのみで再開します "
+                    "(LR/optimizer は新規)")
+        else:
+            resumed_from_weights_only = False
+
+        log(f"[train] 開始 steps={args.steps} (start_step={start_step}) seq_len={args.seq_len} "
+            f"micro_batch={args.micro_batch} grad_accum={args.grad_accum} world_size={world_size} "
+            f"tokens/step={tokens_per_step:,} tokens_seen={tokens_seen:,}")
+
+        def _save_checkpoint(current_summary: dict, stage: str, apply_ema: bool = True):
             nonlocal logger
-            backup = _swap_in_ema() if ema_state is not None else None
+            backup = _swap_in_ema() if (ema_state is not None and apply_ema) else None
             try:
                 if is_main:
                     if logger is not None:
@@ -1082,6 +1338,30 @@ def main(argv=None):
                     info = _save_trained_bundle(base_model, cfg, out_dir, args.final_save_dtype,
                                                 tokenizer_path, current_summary, stage=stage,
                                                 training_log_path=log_path)
+                    # v5 ⑨: optimizer/scaler/EMA/tokens_seen/step を training_state.pt に保存
+                    if args.save_state != "off":
+                        n_params = sum(p.numel() for p in base_model.parameters())
+                        est_mb = (n_params * 8 + (n_params * 4 if ema_state is not None else 0)) / (1024 ** 2)
+                        if est_mb <= float(args.state_max_mb) or args.save_state == "on":
+                            try:
+                                st = {
+                                    "format": "kouun_training_state_v5",
+                                    "step": actual_steps, "tokens_seen": int(tokens_seen),
+                                    "optimizer": optimizer.state_dict(),
+                                    "scaler": scaler.state_dict() if scaler.is_enabled() else None,
+                                    "ema_state": ({k: v.detach().cpu().clone() for k, v in ema_state.items()}
+                                                  if ema_state is not None else None),
+                                    "ema_updates": int(ema_updates),
+                                    "lr": float(last_lr),
+                                    "sampler_gen_state": (sampler.gen.get_state().cpu()
+                                                          if hasattr(sampler, "gen") else None),
+                                    "saved_at": datetime.now(timezone.utc).isoformat(),
+                                }
+                                torch.save(st, os.path.join(out_dir, "training_state.pt"))
+                            except Exception as e:  # noqa: BLE001
+                                log(f"  [save-state] training_state.pt の保存に失敗: {e}")
+                        else:
+                            log(f"  [save-state] 推定 {est_mb:.0f}MB > {args.state_max_mb:.0f}MB のため training_state.pt はスキップ")
                     log(f"[checkpoint] 保存: {out_dir} ({info['weight_file']} {info['weight_bytes']:,} bytes, stage={stage})")
             finally:
                 _swap_out_ema(backup)
@@ -1126,59 +1406,47 @@ def main(argv=None):
         if is_main:
             log(f"  ce_mode       : {'chunked(%d)' % args.ce_chunk_size if use_chunked else 'full'} "
                 f"z_loss={args.z_loss} head={cfg.head_mode} router={cfg.moe_router}")
-        ema_state = None
-        ema_updates = 0
-        ema_used = False
 
-        def _swap_in_ema():
-            if ema_state is None:
-                return None
-            backup = {}
-            with torch.no_grad():
-                for n, p in base_model.named_parameters():
-                    s = ema_state.get(n)
-                    if s is None:
-                        continue
-                    backup[n] = p.detach().clone()
-                    p.data.copy_(s.to(device=p.device, dtype=p.dtype))
-            return backup
-
-        def _swap_out_ema(backup):
-            if not backup:
-                return
-            with torch.no_grad():
-                for n, p in base_model.named_parameters():
-                    if n in backup:
-                        p.data.copy_(backup[n])
-
-        for step in range(args.steps):
+        for step in range(start_step, args.steps):
             optimizer.zero_grad(set_to_none=True)
             w = mtp_loss_weight(step, args.steps, cfg.mtp_loss_weight_initial, cfg.mtp_loss_weight_final)
             step_metrics = None
             step_tokens = 0
+            tokens_seen_step_start = tokens_seen
             elapsed_now = time.time() - t_start
             elapsed_frac = (elapsed_now / args.time_limit) if args.time_limit else None
             progress_now = max(step / max(1, args.steps - 1), elapsed_frac or 0.0)
             sft_phase = bool(sft_sampler is not None and progress_now >= (1.0 - args.sft_frac))
             final_phase = bool(boost_sampler is not None and not sft_phase
                                and progress_now >= (1.0 - args.final_mix_frac))
+            # v5 ① Adaptive Data Curriculum: 進行度に応じてロール配分をステージ進行
+            if mixer is not None and getattr(mixer, "curriculum", False):
+                mixer.apply_curriculum(progress_now)
+            # v5 ⑤ Unlikelihood の係数 (start_frac 以降に追加; グラフ形状は毎 step 一定)
+            ul_weight_now = (float(args.unlikelihood_weight)
+                             if (unlikelihood_on and progress_now >= args.unlikelihood_start_frac) else 0.0)
             # この step の loss が有限だったか (デバイス上の bool テンソル。ホスト同期なしで AND 集計)
             loss_finite_t = torch.ones((), dtype=torch.bool, device=device)
 
             for micro in range(args.grad_accum):
-                if mixer is not None:
-                    ids, labels = mixer.sample(args.micro_batch, device)
-                elif sft_phase:
-                    nb = max(0, min(args.micro_batch, int(round(args.micro_batch * args.sft_ratio))))
+                if sft_phase and sft_sampler is not None:
+                    sft_ratio_eff = args.sft_ratio
+                    if mixer is not None and getattr(mixer, "curriculum", False):
+                        sft_ratio_eff = max(sft_ratio_eff, 0.8)   # 後半は SFT 80%
+                    nb = max(0, min(args.micro_batch, int(round(args.micro_batch * sft_ratio_eff))))
                     if nb >= args.micro_batch:
                         ids, labels = sft_sampler.sample(args.micro_batch, device)
                     elif nb > 0:
-                        ids_m, labels_m = sampler.sample(args.micro_batch - nb, device)
+                        ids_m, labels_m = (mixer.sample if mixer is not None else sampler.sample)(
+                            args.micro_batch - nb, device)
                         ids_s, labels_s = sft_sampler.sample(nb, device)
                         ids = torch.cat([ids_m, ids_s], dim=0)
                         labels = torch.cat([labels_m, labels_s], dim=0)
                     else:
-                        ids, labels = sampler.sample(args.micro_batch, device)
+                        ids, labels = (mixer.sample if mixer is not None else sampler.sample)(
+                            args.micro_batch, device)
+                elif mixer is not None:
+                    ids, labels = mixer.sample(args.micro_batch, device)
                 elif final_phase:
                     nb = max(0, min(args.micro_batch, int(round(args.micro_batch * args.final_mix_ratio))))
                     if nb >= args.micro_batch:
@@ -1194,22 +1462,41 @@ def main(argv=None):
                     ids, labels = sampler.sample(args.micro_batch, device)
                 tokens_seen += args.micro_batch * args.seq_len * world_size
                 step_tokens += args.micro_batch * args.seq_len * world_size
+                # ---- v5 ⑥ 文書境界 ID / ③ 回答重み / ⑤ Unlikelihood マスク ----
+                doc_ids = doc_ids_from_tokens(ids, bos_id=cfg.bos_token_id) if boundary_mask_on else None
+                loss_weights = None
+                if sft_weighting_on:
+                    loss_weights = build_sft_token_weights(
+                        ids, answer_patterns, instruction_patterns,
+                        prompt_weight=args.sft_prompt_weight,
+                        response_weight=args.sft_response_weight,
+                        bos_id=cfg.bos_token_id)
+                repeat_mask = None
+                if unlikelihood_on:
+                    repeat_mask = repeated_target_mask(
+                        ids, window=args.unlikelihood_window, bos_id=cfg.bos_token_id,
+                        ignore_ids=(cfg.bos_token_id, cfg.eos_token_id, cfg.pad_token_id))
                 use_sync = is_dist and (micro == args.grad_accum - 1)
                 ctx = model.no_sync() if (is_dist and not use_sync) else contextlib.nullcontext()
                 with ctx:
                     if use_hidden_path:
                         with autocast_ctx(device, compute_dtype):
                             h, mtp_h = forward_model(ids, grad_checkpoint=bool(args.checkpoint),
-                                                     output_hidden_states=True)
+                                                     output_hidden_states=True, doc_ids=doc_ids)
                             loss, metrics = compute_kouun_loss_hidden_tensors(
                                 h, mtp_h, base_model.lm_head, labels, w,
-                                chunk_size=args.ce_chunk_size, z_loss=args.z_loss)
+                                chunk_size=args.ce_chunk_size, z_loss=args.z_loss,
+                                loss_weights=loss_weights, repeat_mask=repeat_mask,
+                                unlikelihood_weight=ul_weight_now)
                         logits = mtp_logits = None
                     else:
                         with autocast_ctx(device, compute_dtype):
-                            logits, mtp_logits = forward_model(ids, grad_checkpoint=bool(args.checkpoint))
-                        loss, metrics = compute_kouun_loss_tensors(logits, mtp_logits, labels, w,
-                                                                   z_loss=args.z_loss)
+                            logits, mtp_logits = forward_model(ids, grad_checkpoint=bool(args.checkpoint),
+                                                               doc_ids=doc_ids)
+                        loss, metrics = compute_kouun_loss_tensors(
+                            logits, mtp_logits, labels, w, z_loss=args.z_loss,
+                            loss_weights=loss_weights, repeat_mask=repeat_mask,
+                            unlikelihood_weight=ul_weight_now)
                         h = mtp_h = None
                     # v3: ここで .item() しない。有限性はデバイス上で集計し、backward は常に実行する
                     # (NaN が出ても DDP の allreduce は完了し、下の grad_norm チェックで step を捨てる)。
@@ -1276,9 +1563,17 @@ def main(argv=None):
 
             # --- step ---
             elapsed_frac = ((time.time() - t_start) / args.time_limit) if args.time_limit else None
-            lr = lr_at(step, args.steps, args.lr, args.warmup_steps, args.min_lr_ratio,
-                       schedule=args.lr_schedule, decay_frac=args.wsd_decay_frac,
-                       min_lr=args.min_lr, elapsed_frac=elapsed_frac)
+            if args.lr_schedule_unit == "tokens":
+                # v5 ⑨ Token-Based LR: 累計トークン数から引く (Resume 後も同じ位置から続く)
+                lr = lr_at_tokens(tokens_seen_step_start, total_tokens_plan, tokens_per_step,
+                                  args.lr, args.warmup_steps, args.min_lr_ratio,
+                                  schedule=args.lr_schedule, decay_frac=args.wsd_decay_frac,
+                                  min_lr=args.min_lr, elapsed_frac=elapsed_frac)
+            else:
+                lr = lr_at(step, args.steps, args.lr, args.warmup_steps, args.min_lr_ratio,
+                           schedule=args.lr_schedule, decay_frac=args.wsd_decay_frac,
+                           min_lr=args.min_lr, elapsed_frac=elapsed_frac)
+            last_lr = float(lr)
             for g in optimizer.param_groups:
                 g["lr"] = lr * float(g.get("lr_scale", 1.0))
             stepped = False
@@ -1328,6 +1623,8 @@ def main(argv=None):
                 "elapsed_sec": time.time() - t_start,
                 "final_boost": bool(final_phase),
                 "sft_phase": bool(sft_phase),
+                "unlikelihood_weight_now": float(ul_weight_now),
+                "curriculum_stage": (mixer.last_stage if (mixer is not None and getattr(mixer, "curriculum", False)) else None),
             })
             if is_main and logger is not None:
                 logger.log(row)
@@ -1343,36 +1640,46 @@ def main(argv=None):
             if args.eval_every > 0 and (step + 1) % args.eval_every == 0:
                 if is_main:
                     last_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
-                                              z_loss=args.z_loss, chunk_size=args.ce_chunk_size)
+                                              z_loss=args.z_loss, chunk_size=args.ce_chunk_size,
+                                              boundary_mask=boundary_mask_on)
                     print(f"[eval] step {step + 1}: lm={last_eval['lm_loss']:.4f} mtp={last_eval['mtp_loss']:.4f} "
                           f"(lm_top1={last_eval['lm_top1_acc']:.3f}, mtp_top1={last_eval['mtp_top1_acc']:.3f})",
                           flush=True)
 
-            # --- Adaptive Dataset Mixer: ソース別 val loss を定期的に測って比率を更新 (rank 0 のみ) ---
-            if mixer is not None and args.adaptive_mix_every > 0 and (step + 1) % args.adaptive_mix_every == 0 and is_main:
-                val_losses = {}
-                was_train = base_model.training
-                base_model.eval()
-                with torch.no_grad():
-                    for name in mixer.names:
-                        v_ids, v_labels = mixer.val_batches[name]
-                        v_ids = v_ids.to(device)
-                        v_labels = v_labels.to(device)
-                        with autocast_ctx(device, compute_dtype):
-                            if use_hidden_path:
-                                vh, _ = base_model(v_ids, output_hidden_states=True)
-                                vloss, _ = compute_kouun_loss_hidden(
-                                    vh, None, base_model.lm_head, v_labels, 0.0,
-                                    chunk_size=args.ce_chunk_size, z_loss=0.0)
-                            else:
-                                v_logits, _ = base_model(v_ids)
-                                vloss, _ = compute_kouun_loss(v_logits, None, v_labels, 0.0)
-                        val_losses[name] = float(vloss.detach().cpu())
-                if was_train:
-                    base_model.train()
-                new_w = mixer.update(val_losses)
-                log(f"[adaptive-mix] step {step + 1}: "
-                    + ", ".join(f"{n}={val_losses[n]:.3f}(w={new_w[n]:.3f})" for n in mixer.names))
+            # --- Adaptive Dataset Mixer / Curriculum: ソース別 val loss で比率を更新 (rank 0 → DDP 全 rank 同期) ---
+            if mixer is not None and args.adaptive_mix_every > 0 and (step + 1) % args.adaptive_mix_every == 0:
+                if is_main:
+                    val_losses = {}
+                    was_train = base_model.training
+                    base_model.eval()
+                    with torch.no_grad():
+                        for name in mixer.names:
+                            v_ids, v_labels = mixer.val_batches[name]
+                            v_ids = v_ids.to(device)
+                            v_labels = v_labels.to(device)
+                            with autocast_ctx(device, compute_dtype):
+                                if use_hidden_path:
+                                    vh, _ = base_model(v_ids, output_hidden_states=True)
+                                    vloss, _ = compute_kouun_loss_hidden(
+                                        vh, None, base_model.lm_head, v_labels, 0.0,
+                                        chunk_size=args.ce_chunk_size, z_loss=0.0)
+                                else:
+                                    v_logits, _ = base_model(v_ids)
+                                    vloss, _ = compute_kouun_loss(v_logits, None, v_labels, 0.0)
+                            val_losses[name] = float(vloss.detach().cpu())
+                    if was_train:
+                        base_model.train()
+                    new_w = mixer.update(val_losses, progress=progress_now)
+                    log(f"[adaptive-mix] step {step + 1}" +
+                        (f" stage={mixer.last_stage}" if getattr(mixer, "curriculum", False) else "") + ": "
+                        + ", ".join(f"{n}={val_losses[n]:.3f}(w={new_w[n]:.3f})" for n in mixer.names))
+                if is_dist:
+                    # DDP 全 rank で同じ比率を使う (rank 0 の重みを broadcast)
+                    w_t = mixer.weights_tensor(device=device)
+                    if not is_main:
+                        w_t = torch.zeros_like(w_t)
+                    dist.broadcast(w_t, src=0)
+                    mixer.set_weights_from_vector(w_t)
 
             # --- 定期チェックポイント (rank 0 のみ保存) ---
             if args.save_every > 0 and (step + 1) % args.save_every == 0 and (step + 1) < args.steps:
@@ -1391,35 +1698,81 @@ def main(argv=None):
                         f"(planned {args.steps}, 完了 {actual_steps} steps)")
                     break
 
-        # ---------------- 最終 eval + 保存 (EMA があれば EMA 重みを採用) ----------------
-        if ema_state is not None:
-            _swap_in_ema()
-            ema_used = True
-            log(f"[ema] EMA 重みを最終チェックポイントに採用しました (updates={ema_updates})")
+        # ---------------- 最終 eval: raw vs EMA を同じ固定 eval で比較し良い方を採用 (v5 ⑦) ----------------
         model.eval()
         final_eval = None
+        raw_eval = None
+        ema_eval = None
+        selected_weights = "raw"
         if is_main:
-            last_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
-                                      z_loss=args.z_loss, chunk_size=args.ce_chunk_size)
-            final_eval = last_eval
+            raw_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
+                                     z_loss=args.z_loss, chunk_size=args.ce_chunk_size,
+                                     boundary_mask=boundary_mask_on)
+            log(f"[eval] 学習後 raw: lm={raw_eval['lm_loss']:.4f} mtp={raw_eval['mtp_loss']:.4f} "
+                f"(lm_top1={raw_eval['lm_top1_acc']:.3f}, mtp_top1={raw_eval['mtp_top1_acc']:.3f})")
+        if ema_state is not None:
+            backup_raw = _swap_in_ema()
+            if is_main:
+                ema_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
+                                         z_loss=args.z_loss, chunk_size=args.ce_chunk_size,
+                                         boundary_mask=boundary_mask_on)
+                log(f"[eval] 学習後 EMA: lm={ema_eval['lm_loss']:.4f} mtp={ema_eval['mtp_loss']:.4f} "
+                    f"(lm_top1={ema_eval['lm_top1_acc']:.3f}, mtp_top1={ema_eval['mtp_top1_acc']:.3f})")
+            # EMA と raw の lm_loss を比較 (同値なら EMA を採用)。DDP は rank 0 の判断を共有する
+            if is_main:
+                ema_better = bool(ema_eval["lm_loss"] <= raw_eval["lm_loss"])
+            else:
+                ema_better = False
+            if is_dist:
+                sel = torch.tensor(1 if ema_better else 0, device=device)
+                dist.broadcast(sel, src=0)
+                ema_better = bool(sel.item() > 0)
+            if ema_better:
+                selected_weights = "ema"
+                ema_used = True
+                backup_raw = None   # EMA をそのままモデルに残す
+                if is_main:
+                    log(f"[ema] EMA 重みを最終 model.safetensors に採用 (ema_eval_lm={ema_eval['lm_loss']:.4f} <= "
+                        f"raw_eval_lm={raw_eval['lm_loss']:.4f}, updates={ema_updates})")
+            else:
+                selected_weights = "raw"
+                ema_used = False
+                _swap_out_ema(backup_raw)   # raw 重みに戻す
+                if is_main:
+                    log(f"[ema] raw 重みを最終 model.safetensors に採用 (raw_eval_lm={raw_eval['lm_loss']:.4f} < "
+                        f"ema_eval_lm={ema_eval['lm_loss']:.4f}, updates={ema_updates})")
+            final_eval = ema_eval if ema_better else raw_eval
+        else:
+            final_eval = raw_eval
+        if is_main:
             elapsed = time.time() - t_start
             print(f"[eval] 学習後: lm={final_eval['lm_loss']:.4f} mtp={final_eval['mtp_loss']:.4f} "
-                  f"(lm_top1={final_eval['lm_top1_acc']:.3f}, mtp_top1={final_eval['mtp_top1_acc']:.3f})", flush=True)
+                  f"(lm_top1={final_eval['lm_top1_acc']:.3f}, mtp_top1={final_eval['mtp_top1_acc']:.3f}) "
+                  f"selected={selected_weights}", flush=True)
             print(f"[train] 完了 step={actual_steps}/{args.steps} tokens={tokens_seen:,} elapsed={elapsed:.1f}s "
                   f"dtype={compute_dtype} device={device} skipped={skipped_steps}", flush=True)
+        last_eval = final_eval
 
         summary = _summary("completed" if not stopped_early else "stopped_by_time_limit",
                            {"final_eval": final_eval, "stopped_early_by_time_limit": stopped_early,
+                            "raw_eval_lm": (raw_eval["lm_loss"] if raw_eval is not None else None),
+                            "ema_eval_lm": (ema_eval["lm_loss"] if ema_eval is not None else None),
+                            "selected_weights": selected_weights,
                             "ema_used": ema_used, "ema_updates": ema_updates,
                             "ce_mode": "chunked" if use_chunked else "full",
                             "adaptive_mix_weights": ({n: float(w) for n, w in zip(mixer.names, mixer.weights.tolist())}
                                                      if mixer is not None else None),
+                            "curriculum": (mixer.curriculum_info() if (mixer is not None and getattr(mixer, "curriculum", False)) else None),
                             "sft_used": bool(sft_sampler is not None and sft_steps > 0),
                             "sft_steps": sft_steps,
+                            "resumed_state_loaded": resumed_state_loaded,
+                            "resumed_from_weights_only": resumed_from_weights_only,
+                            "lr_schedule_unit": args.lr_schedule_unit,
+                            "total_tokens_planned": total_tokens_plan,
                             "engram_stats": (base_model.engram.last_stats if getattr(base_model, "engram", None) is not None else None)})
         if is_dist:
             dist.barrier()
-        _save_checkpoint(summary, stage="base_model_trained")
+        _save_checkpoint(summary, stage="base_model_trained", apply_ema=False)
 
         if is_main:
             print("\n=== 保存ファイル ===")

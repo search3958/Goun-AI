@@ -4,7 +4,7 @@ Mamba-2 (SSD) + GQA Attention (RoPE / QK-Norm / attention sink) + DeepSeekMoE + 
 ハイブリッド言語モデル「孤雲LLM」の学習・推論リポジトリです。
 **Mac (Apple Silicon の MPS / Intel の CPU)** と **Kaggle の GPU T4×2 (DDP で 2 枚同時使用)** の両方に対応しています。
 
-- モデル規模プリセット: `0.05b`（既定） / `0.1b` / `0.5b` / `1.5b` / `3b` / `6b` / `7b`
+- モデル規模プリセット: `0.1b`（v5 既定: 12 層, vocab 16,384 で総 ~74M / active ~39M） / `0.05b` / `0.5b` / `1.5b` / `3b` / `6b` / `7b`
 - 学習データ: ローカルファイル (`.txt` / `.jsonl` / `.csv` / `.parquet` ...) と Hugging Face `datasets` のストリーミングに両対応
 - 精度: T4 では FP16 autocast + GradScaler、BF16 対応 GPU は BF16、Mac は FP32（router / norm / sink / SSM 統計は常に FP32）
 - 高速化: GPU 常駐トークンサンプラー / fused AdamW / MoE `capacity` 固定 shape dispatch (`--moe-mode capacity`) / `--compile` / `--mix` 比率上限
@@ -531,10 +531,11 @@ Goun-AI/
 │   ├── mhc.py              # mHC 2-stream 残差 (Sinkhorn 二重確率)
 │   ├── ssm_variants.py     # Mamba-3 SISO 簡略版 / KDA (torch 汎用)
 │   ├── titans.py           # Titans-Lite (独立長期記憶ステート)
-│   ├── mixer.py            # Adaptive Dataset Mixer
+│   ├── mixer.py            # Adaptive Dataset Mixer + v5 ① Curriculum (ステージ進行 + val loss 適応)
+│   ├── dedup.py            # v5 データ純化: 正規化完全重複 + Shingle MinHash 近重複 + 壊れ文フィルタ
 │   ├── vocab.py            # 語彙サイズ一元ガード
 │   ├── io_utils.py         # detect_device / resolve_compute_dtype / save_bundle / load_bundle (MPS/CUDA/XLA)
-│   ├── data.py             # データローダー + CorpusSampler (GPU 常駐) + --mix 比率キャップ + ソース分離 + EOS 境界整列
+│   ├── data.py             # データローダー + CorpusSampler (GPU 常駐, v5 ⑧ repetition-aware) + --mix 比率キャップ + ソース分離 + EOS 境界整列
 │   └── generate.py         # 自己回帰生成 (generate / generate_cached / generate_speculative: KV + Mamba-2 状態キャッシュ)
 ├── scripts/
 │   ├── setup_mac.sh        # Mac ワンコマンドセットアップ
@@ -549,8 +550,12 @@ Goun-AI/
 │   ├── bench_optimizations.py # 最適化ベンチ (cached vs full 生成 / MoE sparse vs capacity)
 │   ├── bench_v2.py         # v2/v3 ベンチ (Muon vs AdamW / logits_to_keep / vocab / LoRA-MoE / 4bit / 投機 / 各モジュール)
 │   ├── bench_v3.py         # v3 ボトルネック解体ベンチ (モジュール別 ms / 生成 tok/s / 学習 step / aten op 数 / ホスト読み出し回数)
+│   ├── bench_v4.py         # v4 ベンチ (packed MoE / CE モード / SFT テンプレート整合)
+│   ├── bench_v5.py         # v5 ベンチ (Boundary Mask / Response Weight / Unlikelihood の CPU オーバーヘッド実測)
+│   ├── eval_suite.py       # v5 ⑩ 固定評価スイート (eval/fixed_eval_suite.json の 16 問を固定シードで生成 → JSON)
 │   ├── quantize_4bit.py    # グループ単位 INT4 PTQ (pure PyTorch)
-├── tests/                  # ユニットテスト (python3 -m unittest discover -s tests -v; test_v3_perf_pack.py を含む)
+├── eval/fixed_eval_suite.json  # v5 固定評価 16 問 (日本語/英語の挨拶・知識・解説・コード・要約・反復耐性)
+├── tests/                  # ユニットテスト (python3 -m unittest discover -s tests -v; test_v5_features.py を含む全 134) 
 └── ...
 │   └── run_mac_demo.sh     # Mac 即起動 (ローカル完成品 → Release 取得 → ミニ demo フォールバック)
 ├── requirements.txt
@@ -734,3 +739,72 @@ torchrun --standalone --nproc_per_node=2 scripts/train.py \
 - 旧 v3 チェックポイントも `--resume` で読めます（legacy state_dict 自動変換）。ただしコーパス比率と
   SFT データが変わるため、品質比較は新規学習で行うのがおすすめです。
 - ベンチ: `python scripts/bench_v4.py`、追加テスト: `tests/test_v4_features.py`（全 106 テスト）。
+
+---
+
+## 8. v5 アップデート（0.1B 既定・Boundary Mask・Token LR/完全 Resume・固定 Eval）
+
+全 10 項目を実装し、既存 110 テスト + 新規 `tests/test_v5_features.py`（24 テスト）= **全 134 テスト合格**です。
+
+### 8-1. 一覧
+
+| # | 項目 | 実装 | 既定 |
+|---|---|---|---|
+| 1 | **0.1B 既定化** | `config.py` の `0.1b` プリセット (12 層: SSM 9 / Attn 3, d=512, Q/KV 8/2, 12+1 experts top-2, ff=192, vocab 16,384 → 総 ~74M / active ~39M)。`train.py --preset` 既定・`kaggle_train_t4x2.sh`・`kaggle_train_tpu.sh`・`start.sh` を 0.1b に。`0.05b` は完全維持 | `0.1b` |
+| 2 | **GPU T4×2 フル活用 + OOM 自動フォールバック** | `MICRO_BATCH=32`、CUDA OOM を検知すると `24 → 16` へ自動降格してリトライ (`--no-oom-fallback` で無効)。`TIME_LIMIT=2400` (40 分)、`LR=8e-4`、DDP `static_graph=True` 維持 | MB=32 / TL=2400 / LR=8e-4 |
+| 3 | **データ純化 + ⑧ Repetition-Aware Sampling** | `XUEXI_MAX_RATIO=0.0` (xuexi 不使用で Gemini 口調汚染を排除、opt-in で 0.01 など)。`prepare_corpus.py` / `prepare_sft.py` に `--dedup` (**既定 on**): `kouun/dedup.py` の正規化テキスト完全重複 + Shingle n-gram MinHash LSH 近重複 + 短文・記号過多・同文字連続の壊れ文フィルタ。`CorpusSampler(repetition_aware=True)` でエポックごとにブロックをシャッフルし均等抽出 (`--repetition-aware on`) | dedup on / xuexi 0.0 / RA on |
+| 4 | **① Adaptive Data Curriculum** | `AdaptiveMixer(curriculum=True)`: 初期 (progress<0.35) general 80% → 中盤 (0.35〜0.70) general 50% / dialogue 50% → 後半 (≥0.70) dialogue (SFT) 80%。ロール内配分はソース別 val loss の適応比率で自動調整。**DDP 全 rank で動作**（rank 0 の重みを broadcast 同期） | `--curriculum auto` |
+| 5 | **⑥ Sequence Packing + Boundary Masking** | `doc_ids_from_tokens(ids, bos_id)` の文書境界 ID を渡すと、Attention は **ブロック対角 causal + sink 維持** の SDPA マスク (`_sink_doc_mask`)、Mamba-2 SSD は **文書境界で状態リセット** (`ssd_chunked(..., doc_ids=)` は chunk をまたぐ境界も逐次再帰と数値一致)、Mamba-3/KDA も境界リセット。別文書トークンの漏れ 0 をテストで検証 | `--boundary-mask auto` (=on) |
+| 6 | **③ Response-Weighted Loss** | `build_sft_token_weights`: `## 回答\n` / `## Response\n` 直前までのプロンプトトークンを `--sft-prompt-weight 0.2`、回答部分を `--sft-response-weight 1.0`。通常の事前学習文書は常に 1.0 (影響なし)。chunked/full CE 両対応 | prompt=0.2 / resp=1.0 |
+| 7 | **⑤ Unlikelihood / Repetition Control** | 直近 `--unlikelihood-window 32` 内の既出トークン (同一文書のみ) を目標とする位置で `-log(1 - p(y))` を加算 (`--unlikelihood-weight 0.05`, `--unlikelihood-start-frac 0.6` で後半から係数を追加)。グラフ形状は毎 step 一定 (DDP static_graph 対応) | w=0.05 / start=0.6 |
+| 8 | **⑨ Token-Based LR + 完全 Resume** | `--lr-schedule-unit tokens` (既定)。`lr_at_tokens(tokens_seen, total_tokens, tokens_per_step, ...)` で累計トークンから LR を引く。`training_state.pt` に optimizer (MuonAdamW は `_adamw_state` も含め `state_dict`/`load_state_dict` 対応)・scaler・EMA・`tokens_seen`・`step`・sampler RNG を保存し、`--resume` で **LR が初値に戻らず正しく続きから再開**。旧 v2/v3/v4 の重みのみディレクトリも「重みのみ読み込み」とログして再開可 | `--save-state on` |
+| 9 | **⑦ EMA 最終比較採用** | 学習終了時に raw と EMA を同じ固定 eval で比較し `lm_loss` が低い方を `model.safetensors` に採用。`training_log.json` の summary と `metadata.json` の `training` に `raw_eval_lm` / `ema_eval_lm` / `selected_weights` を記録 | 常時 (--ema 時) |
+| 10 | **⑩ Fixed Evaluation Suite + `chat.py --mode auto` 既定** | `eval/fixed_eval_suite.json` (16 問: 日英挨拶・事実知識・解説・コード・要約・反復耐性)、`scripts/eval_suite.py` (固定シード 20261223・固定条件・終了理由/反復率 (文字 4-gram)/文字数/トークン数/JSON 保存)。`chat.py --mode` の既定を **`auto`** に (日本語・韓国語→qa_ja / 英語→qa_en) | mode=auto |
+
+### 8-2. CPU 速度影響の実測 (`python scripts/bench_v5.py --threads 4 --vocab-size 16384 --repeats 5`)
+
+4 層 / d_model=256 / vocab=16384 / B=4 / T=128 / chunk=512 / z-loss=1e-4 の CPU 中央値。
+
+| 構成 | step 全体 ms | overhead |
+|---|---:|---:|
+| baseline | 231.8 | - |
+| Boundary Mask (⑥) | 236.1 | +1.9% |
+| Response Weight (③) | 229.2 | -1.1% (誤差範囲) |
+| Unlikelihood (⑤) | 229.2 | -1.1% (誤差範囲) |
+| 全部 (⑥+③+⑤) | 240.2 | +3.6% |
+
+- 損失 CE 部分だけ (full logits 経路) では Response Weight が +21.3%、Unlikelihood が +21.7% (logsumexp を CE/z-loss/Unlikelihood で共有するため、z-loss 既定 on の学習全体では誤差範囲〜数 % に収まる)。
+- Unlikelihood の対象マスクは初回から計算し係数だけスケジュールするので、`--unlikelihood-start-frac` を跨いでも DDP static_graph のグラフ形状は不変。
+
+### 8-3. Kaggle v5 一発実行コマンド
+
+```bash
+# 既定で v5 フルセット (0.1b / MB=32→OOM 24→16 / TIME_LIMIT=2400 / LR=8e-4 / xuexi=0.0 /
+# boundary-mask / response-weight / unlikelihood / curriculum / repeat-aware / save-state / eval_suite)
+./scripts/kaggle_train_t4x2.sh
+
+# 明示する場合
+./scripts/kaggle_train_t4x2.sh --preset 0.1b --micro-batch 32 --time-limit 2400 --lr 8e-4 \
+    --xuexi-ratio 0.0 --curriculum auto --boundary-mask auto --sft-prompt-weight 0.2 \
+    --unlikelihood-weight 0.05 --repetition-aware on --save-state on
+
+# 固定評価スイートだけ手動で走らせる
+python scripts/eval_suite.py --bundle outputs/kouun-0.1b --out outputs/kouun-0.1b/eval_suite.json
+
+# 途中再開 (training_state.pt があれば optimizer/EMA/tokens_seen も完全復元)
+./scripts/kaggle_train_t4x2.sh   # 同じ OUT_DIR で再実行するだけ
+
+# ベンチ・テスト
+python scripts/bench_v5.py
+python3 -m unittest discover -s tests -t .   # 全 134 テスト
+```
+
+### 8-4. v5 関連の主な新フラグ (`scripts/train.py`)
+
+- `--preset 0.1b` / `--lr 8e-4` (既定)
+- `--boundary-mask auto|on|off`, `--sft-prompt-weight 0.2`, `--sft-response-weight 1.0`
+- `--unlikelihood-weight 0.05`, `--unlikelihood-start-frac 0.6`, `--unlikelihood-window 32`
+- `--lr-schedule-unit tokens|steps`, `--total-tokens 0`, `--save-state on|auto|off`, `--state-max-mb 4096`
+- `--curriculum auto|off`, `--repetition-aware auto|on|off`
+- `prepare_corpus.py` / `prepare_sft.py`: `--dedup` (`--no-dedup` で無効), `--near-dup` (`--no-near-dup`)
+

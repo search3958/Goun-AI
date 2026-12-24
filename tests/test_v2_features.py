@@ -534,7 +534,16 @@ class EmaAndTrainingE2ETest(unittest.TestCase):
             self.assertTrue(any(r.get("final_boost") for r in log["rows"]))
             self.assertTrue(all("z_loss" in r for r in log["rows"]))
             summary = log["summary"]
-            self.assertTrue(summary["ema_used"])
+            # v5 ⑦: raw と EMA を同じ固定 eval で比較し lm_loss が低い方を採用する
+            self.assertIn(summary["selected_weights"], ("ema", "raw"))
+            self.assertIsNotNone(summary["ema_eval_lm"])
+            self.assertIsNotNone(summary["raw_eval_lm"])
+            if summary["selected_weights"] == "ema":
+                self.assertTrue(summary["ema_used"])
+                self.assertLessEqual(summary["ema_eval_lm"], summary["raw_eval_lm"])
+            else:
+                self.assertFalse(summary["ema_used"])
+                self.assertLess(summary["raw_eval_lm"], summary["ema_eval_lm"])
             self.assertEqual(summary["ce_mode"], "chunked")
             self.assertIsNotNone(summary["adaptive_mix_weights"])
             self.assertIn("lora_base_ffn", json.loads((out / "metadata.json").read_text())["parameters"]["breakdown"])

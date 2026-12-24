@@ -5,8 +5,8 @@
   # 対話モード（入力を打つと答えてくれる）
   python scripts/chat.py --bundle outputs/kouun-0.05b
 
-  # 1 回だけ聞く（非対話）
-  python scripts/chat.py --bundle outputs/kouun-0.05b --mode qa_ja --prompt "日本の首都はどこですか？"
+  # 1 回だけ聞く（非対話。既定 --mode auto: 日本語なら qa_ja、英語なら qa_en）
+  python scripts/chat.py --bundle outputs/kouun-0.1b --prompt "日本の首都はどこですか？"
 
   # 英語 / コードのプロンプト形式
   python scripts/chat.py --bundle outputs/kouun-0.05b --mode qa_en --prompt "What is Python?"
@@ -84,8 +84,9 @@ def main(argv=None):
     p.add_argument("--bundle", type=str, default=os.path.join("outputs", "kouun-0.05b"),
                    help="モデルの保存フォルダ (config.json / 重み / tokenizer.json がある場所)")
     p.add_argument("--tokenizer", type=str, default=None, help="tokenizer.json を別の場所から読む場合")
-    p.add_argument("--mode", default="qa_ja", choices=["qa_ja", "qa_en", "qa_code", "raw", "auto"],
-                   help="プロンプト形式 (既定 qa_ja。auto は日本語入力なら qa_ja / 英語入力なら qa_en)")
+    p.add_argument("--mode", default="auto", choices=["qa_ja", "qa_en", "qa_code", "raw", "auto"],
+                   help="プロンプト形式 (v5 既定 auto: 日本語・韓国語入力なら qa_ja / 英語入力なら qa_en。"
+                        "qa_ja / qa_en / qa_code / raw も指定可)")
     p.add_argument("--temperature", type=float, default=0.6, help="0 で greedy (既定 0.6)")
     p.add_argument("--top-p", type=float, default=0.9, help="top_p (既定 0.9)")
     p.add_argument("--top-k", type=int, default=40, help="上位 k トークンだけからサンプル (0 で無効, 既定 40)")

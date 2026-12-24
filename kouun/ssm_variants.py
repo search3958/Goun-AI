@@ -60,7 +60,7 @@ class KouunMamba3SISO(nn.Module):
             self.A_log.fill_(float(torch.log(torch.arange(1, self.d_state + 1, dtype=torch.float32)).mean()))
             self.D.fill_(1.0)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, doc_ids=None) -> torch.Tensor:
         B, T, _ = x.shape
         proj = self.in_proj(x)
         z, xBC, dt = torch.split(proj, [self.d_inner, self.conv_dim, self.nheads], dim=-1)
@@ -80,12 +80,23 @@ class KouunMamba3SISO(nn.Module):
         dt_eff = dtf.clone()
         if T > 1:
             dt_eff[:, 1:, :] = 0.5 * (dtf[:, 1:, :] + dtf[:, :-1, :])
+        # v5 ⑥ Boundary Mask: 文書が変わる位置で状態をリセット
+        reset = None
+        if doc_ids is not None:
+            dd = doc_ids.to(x.device)
+            if dd.dim() == 1:
+                dd = dd.unsqueeze(0).expand(B, -1)
+            reset = torch.ones(B, T, device=x.device, dtype=torch.float32)
+            if T > 1:
+                reset[:, 1:] = (dd[:, 1:] == dd[:, :-1]).to(torch.float32)
         h = xh.new_zeros(B, H, P, Ns)
         ys = []
         Dv = self.D.float().view(1, H, 1)
         Av = A.view(1, H)
         for t in range(T):
             a = torch.exp(dt_eff[:, t] * Av).view(B, H, 1, 1)
+            if reset is not None:
+                a = a * reset[:, t].view(B, 1, 1, 1)
             dte = dt_eff[:, t].view(B, H, 1, 1)
             h = h * a + dte * xh[:, t].unsqueeze(-1) * Bx[:, t].unsqueeze(2)
             y_t = torch.einsum("bhpn,bhn->bhp", h, Cx[:, t]) + Dv * xh[:, t]
@@ -123,7 +134,7 @@ class KouunKDA(nn.Module):
         self.o_proj = nn.Linear(H * dv, d, bias=False)
         self.impl = "torch_kda"
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, doc_ids=None) -> torch.Tensor:
         B, T, D = x.shape
         H, dk, dv = self.n_heads, self.dk, self.dv
         q = self.q_proj(x).view(B, T, H, dk).transpose(1, 2) * (dk ** -0.5)  # [B,H,T,dk]
@@ -132,10 +143,20 @@ class KouunKDA(nn.Module):
         g_log = self.gate_proj(x).view(B, T, H, dk).transpose(1, 2)
         f = torch.sigmoid(g_log.float() + 1.0)               # (0,1) 忘却ゲート（初期はやや保持寄り）
         beta = torch.sigmoid(self.beta_proj(x).float()).view(B, T, H).transpose(1, 2)  # [B,H,T]
+        reset = None
+        if doc_ids is not None:
+            dd = doc_ids.to(x.device)
+            if dd.dim() == 1:
+                dd = dd.unsqueeze(0).expand(B, -1)
+            reset = torch.ones(B, T, device=x.device, dtype=torch.float32)
+            if T > 1:
+                reset[:, 1:] = (dd[:, 1:] == dd[:, :-1]).to(torch.float32)
         S = q.new_zeros(B, H, dk, dv, dtype=torch.float32)
         ys = []
         for t in range(T):
             S = S * f[:, :, t].unsqueeze(-1)                 # チャネル単位（key 次元）で減衰
+            if reset is not None:
+                S = S * reset[:, t].view(B, 1, 1, 1)
             kt = k[:, :, t].float()
             vt = v[:, :, t].float()
             pred = torch.einsum("bhk,bhkv->bhv", kt, S)      # 現在の記憶からの予測

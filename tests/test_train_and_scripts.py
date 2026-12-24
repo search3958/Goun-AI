@@ -143,21 +143,33 @@ class ScriptsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             self._copy_script(td, "kaggle_train_t4x2.sh")
-            # シナリオ A: ./xuexi-data-1 がある → clean_xuexi --drop-apology が呼ばれる
+            # シナリオ A: v5 既定では XUEXI_MAX_RATIO=0.0 のため xuexi を使わない (汚染排除)
             (td / "xuexi-data-1").mkdir()
             res = run(["bash", str(td / "scripts" / "kaggle_train_t4x2.sh"), "--dry-run"], cwd=td)
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("--micro-batch 32", res.stdout)
+            self.assertIn("--preset 0.1b", res.stdout)
+            self.assertIn("--lr 8e-4", res.stdout)
+            self.assertIn("--time-limit 2400", res.stdout)
+            self.assertIn("--boundary-mask auto", res.stdout)
+            self.assertIn("--curriculum auto", res.stdout)
+            self.assertNotIn("--drop-apology", res.stdout)
+            self.assertNotIn("--mix xuexi", res.stdout)
+            # opt-in: --xuexi-ratio 0.05 なら掃除して --mix xuexi=0.05 が学習引数に入る
+            res = run(["bash", str(td / "scripts" / "kaggle_train_t4x2.sh"), "--dry-run",
+                       "--xuexi-ratio", "0.05"], cwd=td)
+            self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("--drop-apology", res.stdout)
-            self.assertIn("--micro-batch 24", res.stdout)
+            self.assertIn("--mix xuexi=0.05", res.stdout)
             self.assertIn("--grad-accum 1", res.stdout)
-            # シナリオ B: data/xuexi_clean.jsonl が既にある → --mix xuexi=0.05 が学習引数に入る
+            # シナリオ B: data/xuexi_clean.jsonl が既にある → 既定では使わない
             (td / "data").mkdir(exist_ok=True)
             (td / "data" / "xuexi_clean.jsonl").write_text('{"text":"dummy"}\n', encoding="utf-8")
             res = run(["bash", str(td / "scripts" / "kaggle_train_t4x2.sh"), "--dry-run"], cwd=td)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("--mix xuexi=0.05", res.stdout)
-            self.assertNotIn("--drop-apology", res.stdout)  # 既存クリーンデータを使うので再掃除しない
-            # --xuexi-ratio で上書き
+            self.assertNotIn("--mix xuexi", res.stdout)
+            self.assertNotIn("--drop-apology", res.stdout)
+            # --xuexi-ratio で上書きすると --mix が入る
             res = run(["bash", str(td / "scripts" / "kaggle_train_t4x2.sh"), "--dry-run",
                        "--xuexi-ratio", "0.2"], cwd=td)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -173,8 +185,14 @@ class ScriptsTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("--backend tpu", res.stdout)
             self.assertIn("--moe-mode capacity", res.stdout)
-            self.assertIn("--mix xuexi=0.05", res.stdout)
+            self.assertIn("--preset 0.1b", res.stdout)
+            self.assertIn("--lr 8e-4", res.stdout)
+            self.assertNotIn("--mix xuexi", res.stdout)   # v5 既定 0.0
             self.assertIn("PJRT_DEVICE=TPU", res.stdout)
+            res = run(["bash", str(td / "scripts" / "kaggle_train_tpu.sh"), "--dry-run",
+                       "--xuexi-ratio", "0.05"], cwd=td)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("--mix xuexi=0.05", res.stdout)
             # -x 属性
             mode = (td / "scripts" / "kaggle_train_tpu.sh").stat().st_mode
             self.assertTrue(mode & stat.S_IXUSR)

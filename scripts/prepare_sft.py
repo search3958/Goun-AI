@@ -225,14 +225,20 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 max_per_source: Optional[int] = 12000, min_chars: int = DEFAULT_MIN_CHARS,
                 max_chars: int = DEFAULT_MAX_CHARS, dry_run: bool = False,
                 loader: Optional[Callable[[str, Optional[str], str], Iterable[Any]]] = None,
-                verbose: bool = True) -> Dict[str, Any]:
-    """SFT データセット (JSONL: {"text": ..., "source": ...}) と manifest を作る。"""
+                verbose: bool = True, dedup: bool = True, near_dup: bool = True) -> Dict[str, Any]:
+    """SFT データセット (JSONL: {"text": ..., "source": ...}) と manifest を作る。
+
+    v5: ``dedup=True`` (既定) で正規化テキスト完全重複 + Shingle MinHash 近重複 + 壊れ文フィルタを通す。
+    """
     names = parse_source_names(sources)
     load = loader or default_loader
     out_dir = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(out_dir, exist_ok=True)
     manifest_path = os.path.join(out_dir, "sft_manifest.json")
 
+    from kouun.dedup import NearDuplicateFilter
+    dedup_filter = NearDuplicateFilter(enabled=bool(dedup), near_dup=bool(near_dup),
+                                       min_chars=min_chars)
     stats_rows: List[Dict[str, Any]] = []
     total_docs = 0
     total_bytes = 0
@@ -243,7 +249,7 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
     if verbose:
         print(f"=== prepare_sft: {len(names)} ソース → {out_path} "
               f"(max_per_source={max_per_source}, min_chars={min_chars}, max_chars={max_chars}, "
-              f"dry_run={dry_run}) ===", flush=True)
+              f"dedup={'on' if dedup else 'off'}, dry_run={dry_run}) ===", flush=True)
         for n in names:
             sp = SFT_SOURCES[n]
             print(f"  - {n:<10} {sp['dataset']}  [{sp['license']}]  {sp['description']}", flush=True)
@@ -270,11 +276,17 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                     if len(text) < min_chars or len(text) > max_chars:
                         row["skipped"] += 1
                         continue
-                    h = hashlib.blake2b(text.encode("utf-8"), digest_size=12).hexdigest()
-                    if h in seen_hashes:
-                        row["skipped"] += 1
-                        continue
-                    seen_hashes.add(h)
+                    if dedup:
+                        keep, _reason = dedup_filter.accept(text)
+                        if not keep:
+                            row["skipped"] += 1
+                            continue
+                    else:
+                        h = hashlib.blake2b(text.encode("utf-8"), digest_size=12).hexdigest()
+                        if h in seen_hashes:
+                            row["skipped"] += 1
+                            continue
+                        seen_hashes.add(h)
                     line = json.dumps({"text": text, "source": n}, ensure_ascii=False)
                     f_out.write(line + "\n")
                     row["docs"] += 1
@@ -310,6 +322,10 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
         "max_per_source": max_per_source,
         "min_chars": min_chars,
         "max_chars": max_chars,
+        "dedup": {
+            "enabled": bool(dedup), "near_dup": bool(near_dup and dedup),
+            "stats": dedup_filter.stats.as_dict(),
+        },
         "dry_run": dry_run,
         "total_docs": total_docs,
         "total_bytes": total_bytes,
@@ -339,6 +355,10 @@ def main(argv=None) -> int:
     p.add_argument("--min-chars", type=int, default=DEFAULT_MIN_CHARS)
     p.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     p.add_argument("--profile", default="default")
+    p.add_argument("--dedup", action=argparse.BooleanOptionalAction, default=True,
+                   help="v5 データ純化: 完全重複 + Shingle MinHash 近重複 + 壊れ文ノイズを除外 (既定 on)")
+    p.add_argument("--near-dup", action=argparse.BooleanOptionalAction, default=True,
+                   help="Shingle (n-gram ハッシュ) MinHash の近重複排除も行う (既定 on)")
     p.add_argument("--dry-run", action="store_true", help="取得せず対象ソースだけ表示")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
@@ -348,6 +368,7 @@ def main(argv=None) -> int:
         out_path=args.out, sources=args.sources, profile=args.profile,
         max_per_source=caps, min_chars=args.min_chars, max_chars=args.max_chars,
         dry_run=args.dry_run, verbose=not args.quiet,
+        dedup=args.dedup, near_dup=args.near_dup,
     )
     return 0
 

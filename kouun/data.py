@@ -646,6 +646,16 @@ def build_mixed_token_stream(paths: Sequence[str], tokenizer, mix_spec: Sequence
 # ---------------------------------------------------------------------------
 # トークン窓サンプラー (GPU 常駐 / pinned CPU fallback)
 # ---------------------------------------------------------------------------
+def doc_ids_from_tokens(input_ids: torch.Tensor, bos_id: int = 0) -> torch.Tensor:
+    """v5 ⑥ Sequence Packing + Boundary Masking 用の文書境界 ID をトークン列から作る。
+
+    各文書は [BOS] ... [EOS] で連続するので、BOS ごとに文書 ID を +1 する cumsum で
+    「同じ文書かどうか」を判定できる（追加メモリ・キャッシュ不要）。
+    input_ids: [B, T] → [B, T] int32。
+    """
+    return (input_ids == int(bos_id)).to(torch.int32).cumsum(dim=1)
+
+
 def gather_windows(flat: torch.Tensor, starts: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
     """flat:[N] int tensor, starts:[B], offsets:[T] → [B,T] の 2D gather。"""
     idx = starts.unsqueeze(1) + offsets.unsqueeze(0)
@@ -663,7 +673,8 @@ class CorpusSampler:
     """
 
     def __init__(self, flat_ids, seq_len: int, seed: int = 0, device=None,
-                 gpu_sampler: str = "auto", resident_reserve_bytes: Optional[int] = None):
+                 gpu_sampler: str = "auto", resident_reserve_bytes: Optional[int] = None,
+                 repetition_aware: bool = False):
         self.data_np = np.asarray(flat_ids, dtype=np.int32)
         self.seq_len = int(seq_len)
         if self.data_np.size < self.seq_len + 3:
@@ -680,6 +691,17 @@ class CorpusSampler:
         self.gpu_data: Optional[torch.Tensor] = None
         self.pin = False
         self._nbytes = int(self.data_np.nbytes)
+
+        # v5: ⓧ Repetition-Aware Sampling — コーパスを seq_len ごとのブロックに分け、
+        # エポックごとのシャッフル順に 1 回ずつ抽出する（同じ窓の連続抽出を押制）。
+        # 各抽出にはブロック内オフセットを加える。
+        self.repetition_aware = bool(repetition_aware)
+        if self.repetition_aware:
+            self._ra_rng = np.random.default_rng(int(seed) + 7919)
+            self._ra_blocks = np.arange(self.max_start // self.seq_len + 1, dtype=np.int64)
+            self._ra_order: Optional[np.ndarray] = None
+            self._ra_ptr = 0
+            self._ra_epoch = 0
 
         if self.device.type == "cuda" and want != "off":
             decide = (want == "on")
@@ -711,8 +733,42 @@ class CorpusSampler:
                 self.pin = False
                 self.mode = "cuda_cpu_fallback"
 
+    # ------------------------------------------------------------ repetition-aware
+    def _ra_next_starts(self, batch_size: int) -> np.ndarray:
+        """エポックシャッフル順で block を取り、ブロック内オフセットを加えた開始位置 [batch_size] を返す。"""
+        starts = np.empty(int(batch_size), dtype=np.int64)
+        filled = 0
+        while filled < batch_size:
+            if self._ra_order is None or self._ra_ptr >= self._ra_order.size:
+                self._ra_order = self._ra_rng.permutation(self._ra_blocks)
+                self._ra_ptr = 0
+                self._ra_epoch += 1
+            take = min(batch_size - filled, self._ra_order.size - self._ra_ptr)
+            blocks = self._ra_order[self._ra_ptr:self._ra_ptr + take]
+            self._ra_ptr += take
+            offs = self._ra_rng.integers(0, self.seq_len, size=take, dtype=np.int64)
+            s = blocks * self.seq_len + offs
+            starts[filled:filled + take] = np.minimum(s, self.max_start)
+            filled += take
+        return starts
+
     def sample(self, batch_size: int, device: Optional[torch.device] = None):
         target = torch.device(device) if device is not None else self.device
+        if self.repetition_aware:
+            starts_np = self._ra_next_starts(batch_size)
+            starts = torch.from_numpy(starts_np)
+            if target.type == "cpu":
+                starts = starts.to(torch.int64)
+                idx = starts.unsqueeze(1) + self.offsets.unsqueeze(0)
+                ids = self.data_t[idx].to(torch.int64)
+                return ids, ids.clone()
+            starts = starts.to(target, non_blocking=False)
+            idx = starts.unsqueeze(1) + self.offsets.to(target).unsqueeze(0)
+            if self.mode == "cuda_resident" and self.gpu_data is not None:
+                ids = self.gpu_data[idx].to(torch.int64)
+            else:
+                ids = self.data_t[idx.cpu()].to(target, non_blocking=self.pin).to(torch.int64)
+            return ids, ids.clone()
         if self.mode == "cuda_resident":
             starts = torch.randint(0, self.max_start + 1, (batch_size,),
                                    generator=self.gen, device=self.device)
@@ -731,10 +787,11 @@ class CorpusSampler:
 
     def describe(self) -> str:
         mib = self._nbytes / (1024 ** 2)
+        ra = " repetition_aware(epoch_shuffle)" if self.repetition_aware else ""
         if self.mode == "cuda_resident":
-            return f"cuda_resident (flat {self.data_np.size:,} tokens / {mib:.1f} MiB on {self.device})"
+            return f"cuda_resident (flat {self.data_np.size:,} tokens / {mib:.1f} MiB on {self.device}){ra}"
         if self.mode == "cuda_pinned_fallback":
-            return f"cuda_pinned_fallback (flat {mib:.1f} MiB pinned CPU → {self.device}, non_blocking)"
+            return f"cuda_pinned_fallback (flat {mib:.1f} MiB pinned CPU → {self.device}, non_blocking){ra}"
         if self.mode == "cuda_cpu_fallback":
-            return f"cuda_cpu_fallback (flat {mib:.1f} MiB CPU → {self.device})"
-        return f"cpu_fallback (flat {self.data_np.size:,} tokens)"
+            return f"cuda_cpu_fallback (flat {mib:.1f} MiB CPU → {self.device}){ra}"
+        return f"cpu_fallback (flat {self.data_np.size:,} tokens){ra}"

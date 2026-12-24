@@ -1,0 +1,126 @@
+{
+  "name": "goun-fixed-eval-v1",
+  "version": 1,
+  "description": "孤雲LLM v5 固定評価スイート (16 問)。scripts/eval_suite.py が固定シード・固定生成条件で実行し、終了理由・反復率・文字数などを JSON に保存する。",
+  "defaults": {
+    "max_new_tokens": 96,
+    "temperature": 0.0,
+    "top_k": 40,
+    "top_p": 0.9,
+    "repetition_penalty": 1.15
+  },
+  "items": [
+    {
+      "id": "greeting_ja",
+      "category": "greeting",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "こんにちは。あなたはどんなことができるの？"
+    },
+    {
+      "id": "greeting_en",
+      "category": "greeting",
+      "language": "en",
+      "mode": "qa_en",
+      "prompt": "Hello! How are you today?"
+    },
+    {
+      "id": "knowledge_ja_capital",
+      "category": "factual_knowledge",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "日本の首都はどこですか？"
+    },
+    {
+      "id": "knowledge_en_python",
+      "category": "factual_knowledge",
+      "language": "en",
+      "mode": "qa_en",
+      "prompt": "What is Python and who created it?"
+    },
+    {
+      "id": "explain_ja_seasons",
+      "category": "explanation",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "京都の四季の特徴をわかりやすく説明してください。"
+    },
+    {
+      "id": "explain_en_internet",
+      "category": "explanation",
+      "language": "en",
+      "mode": "qa_en",
+      "prompt": "Explain in simple words how the internet works."
+    },
+    {
+      "id": "code_ja_add",
+      "category": "code",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "2つの数を足すPython関数 add を書いてください。"
+    },
+    {
+      "id": "code_en_reverse",
+      "category": "code",
+      "language": "en",
+      "mode": "qa_code",
+      "prompt": "Write a Python function named reverse_string that reverses a string."
+    },
+    {
+      "id": "summary_ja_short",
+      "category": "summarization",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "次の文章を1文で要約してください。京都は古い寺社が多く、四季折々の景色が美しいことで知られる日本の都市です。春は桜、秋は紅葉を楽しめます。"
+    },
+    {
+      "id": "summary_en_short",
+      "category": "summarization",
+      "language": "en",
+      "mode": "qa_en",
+      "prompt": "Summarize this sentence in one short sentence: Kyoto is a Japanese city known for its many old temples and beautiful seasonal scenery."
+    },
+    {
+      "id": "repetition_ja_loop",
+      "category": "repetition_resistance",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "「ありがとう」と言うときの気持ちを2文で書いてください。"
+    },
+    {
+      "id": "repetition_en_loop",
+      "category": "repetition_resistance",
+      "language": "en",
+      "mode": "qa_en",
+      "prompt": "Write two short sentences about the importance of sleep."
+    },
+    {
+      "id": "conversation_ja_thanks",
+      "category": "conversation",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "手伝ってくれてありがとう。"
+    },
+    {
+      "id": "conversation_en_selfintro",
+      "category": "conversation",
+      "language": "en",
+      "mode": "qa_en",
+      "prompt": "Please introduce yourself in one sentence."
+    },
+    {
+      "id": "math_ja_add",
+      "category": "reasoning",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "15 + 27 はいくつですか？"
+    },
+    {
+      "id": "logic_en_next_day",
+      "category": "reasoning",
+      "language": "en",
+      "mode": "qa_en",
+      "prompt": "What day comes after Monday?"
+    }
+  ]
+}

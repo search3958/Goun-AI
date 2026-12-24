@@ -8,7 +8,7 @@
 #     Step 1  環境セットアップ (.venv が無ければ setup_mac.sh → 有効化 → MPS 確認)
 #     Step 2  学習データ準備     (多ソースコーパス starter ~150MB / xuexi-data-1 があれば掃除して追加)
 #     Step 3  トークナイザ学習   (Byte-level BPE, vocab 上限 16384)
-#     Step 4  本格学習           (preset 0.05b / steps 1000 / seq_len 256 / micro_batch 4)
+#     Step 4  本格学習           (preset 0.1b / steps 1000 / seq_len 256 / micro_batch 4)
 #     Step 5  対話 CLI           (python scripts/chat.py --bundle outputs/kouun-0.05b)
 #
 #   オプション・環境変数の一覧: ./start.sh --help
@@ -23,7 +23,7 @@ cd "$SCRIPT_DIR"
 # 既定値（環境変数で上書き可。コマンドライン引数が最優先）
 # ---------------------------------------------------------------------------
 PROFILE="${PROFILE:-starter}"
-PRESET="${PRESET:-0.05b}"
+PRESET="${PRESET:-0.1b}"
 STEPS="${STEPS:-1000}"
 VOCAB_SIZE="${VOCAB_SIZE:-16384}"
 SEQ_LEN="${SEQ_LEN:-256}"
@@ -58,7 +58,7 @@ usage() {
                              data/xuexi_clean.jsonl が無ければ clean_xuexi.py で掃除して学習データに追加
                              (xuexi-data-1 が無ければスキップしてそのまま続行)
   Step 3  トークナイザ学習   outputs/kouun-<preset>/tokenizer.json が無ければ学習 (既定 vocab 上限 16384)
-  Step 4  本格学習           scripts/train.py (既定 preset=0.05b, steps=1000, seq_len=256, micro_batch=4, save_every=200)
+  Step 4  本格学習           scripts/train.py (v5 既定 preset=0.1b, steps=1000, seq_len=256, micro_batch=4, save_every=200)
                              ・完了済み        → 学習をスキップして対話 CLI へ
                              ・途中チェックポイントだけ → --resume で残りの step 数だけ再開
                              ・--retrain       → 既存の重みを無視して最初から
@@ -66,7 +66,7 @@ usage() {
 
 オプション:
   --profile <名前>    多ソースコーパスの量: starter (既定, ~150MB) | standard (~750MB) | large (~2.2GB)
-  --preset <名前>     モデル規模プリセット (既定: 0.05b)
+  --preset <名前>     モデル規模プリセット (既定: 0.1b)
   --steps <N>         学習 step 数の目標 (既定: 1000)。途中再開時は残りの step 数を自動計算して渡す
   --vocab-size <N>    トークナイザの語彙サイズ上限 (既定: 16384)
   --seq-len <N>       系列長 (既定: 256)
@@ -79,7 +79,7 @@ usage() {
   -h, --help          このヘルプ
 
 環境変数 (同じ意味。コマンドライン引数が優先):
-  PROFILE=starter    PRESET=0.05b    STEPS=1000    VOCAB_SIZE=16384
+  PROFILE=starter    PRESET=0.1b    STEPS=1000    VOCAB_SIZE=16384
   SEQ_LEN=256        MICRO_BATCH=4   SAVE_EVERY=200
   OUT_DIR=outputs/kouun-<preset>
 
@@ -633,8 +633,17 @@ else
     --seq-len "$SEQ_LEN"
     --micro-batch "$MICRO_BATCH"
     --save-every "$SAVE_EVERY"
+    --lr 8e-4
     --lr-schedule wsd
+    --lr-schedule-unit tokens
     --z-loss 1e-4
+    --boundary-mask auto
+    --curriculum auto
+    --repetition-aware on
+    --save-state on
+    --sft-prompt-weight 0.2
+    --unlikelihood-weight 0.05
+    --unlikelihood-start-frac 0.6
     ${MIX_ARGS[@]+"${MIX_ARGS[@]}"})
   if [[ "$STATE" == "resume" ]]; then
     TRAIN_ARGS+=(--resume "$OUT_DIR")

@@ -165,6 +165,26 @@ class MuonAdamW(torch.optim.Optimizer):
             self._adamw.step()
         return loss
 
+    # ------------------------------------------------------------ state_dict (v5 ⑨ 完全 Resume)
+    def state_dict(self):
+        """Muon state (momentum_buffer) + 委譲先 AdamW state の両方を保存する。"""
+        sd = super().state_dict()
+        sd["_adamw_state"] = self._adamw.state_dict() if self._adamw is not None else None
+        return sd
+
+    def load_state_dict(self, state_dict):
+        sd = dict(state_dict)
+        adam_sd = sd.pop("_adamw_state", None)
+        super().load_state_dict(sd)
+        if adam_sd is not None and self._adamw is not None:
+            self._adamw.load_state_dict(adam_sd)
+        if self._adamw is not None:
+            adam_groups_out = [g for g in self.param_groups if not g.get("use_muon", False)]
+            for g_out, g_in in zip(adam_groups_out, self._adamw.param_groups):
+                g_in["lr"] = g_out["lr"]
+                g_in["weight_decay"] = g_out.get("weight_decay", 0.0)
+        return self
+
 
 class HybridMuonAdamW(MuonAdamW):
     """互換用エイリアス。"""

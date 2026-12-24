@@ -11,13 +11,110 @@
 """
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .head import AdaptiveLMHead
+
+
+# ---------------------------------------------------------------------------
+# v5: SFT 回答部分重み付け (Response-Weighted Loss) と Unlikelihood 用の補助
+# ---------------------------------------------------------------------------
+def _pattern_masks(ids: torch.Tensor, patterns: Sequence[Sequence[int]],
+                   max_len: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+    """ids [B,T] の中のトークン列パターン一致について (start_mask, end_mask) を返す。
+
+    start_mask[b, s] = パターンが位置 s から始まる; end_mask[b, p] = パターンが位置 p-1 で終わる
+    (p はパターン直後のトークン位置)。
+    """
+    B, T = ids.shape
+    start = torch.zeros((B, T), dtype=torch.bool, device=ids.device)
+    end = torch.zeros((B, T), dtype=torch.bool, device=ids.device)
+    for pat in patterns:
+        L = len(pat)
+        if L == 0 or T < L:
+            continue
+        pat_t = torch.tensor(list(pat), dtype=ids.dtype, device=ids.device)
+        win = ids.unfold(1, L, 1)                     # [B, T-L+1, L]
+        eq = (win == pat_t).all(dim=-1)                # [B, T-L+1]
+        start[:, :T - L + 1] |= eq
+        if T > L:
+            end[:, L:T] |= eq[:, :T - L]
+    return start, end
+
+
+def build_sft_token_weights(ids: torch.Tensor, answer_patterns: Sequence[Sequence[int]],
+                            instruction_patterns: Sequence[Sequence[int]],
+                            prompt_weight: float = 0.2, response_weight: float = 1.0,
+                            bos_id: Optional[int] = None) -> Optional[torch.Tensor]:
+    """テンプレート別のトークン損失重み [B,T] を作る (v5 ③ Response-Weighted Loss)。
+
+    - ``## 回答\\n`` / ``## Response\\n`` (answer_patterns) の直後から回答。回答トークンは response_weight
+    - 回答以外のテンプレート区間 (指示等) は prompt_weight
+    - ヘッダを含まない通常の事前学習文書は 1.0 のまま (bos_id で文書を区切って判定)
+    - prompt_weight == response_weight == 1.0 なら None (重み付け不要)
+
+    ids と同じ形のテンソルを返す (目標トークン位置 t に対して w[:, t] を使う)。
+    """
+    if float(prompt_weight) == 1.0 and float(response_weight) == 1.0:
+        return None
+    B, T = ids.shape
+    device = ids.device
+    ans_start, ans_end = _pattern_masks(ids, answer_patterns)
+    ins_start, _ins_end = _pattern_masks(ids, instruction_patterns)
+    pos = (torch.arange(T, device=device, dtype=torch.long) + 1) * 2   # 位置が大きいほど大きい
+
+    # 最新イベント (bos / 指示ヘッダ開始 / 回答ヘッダ終了) を cummax で追う
+    enc = torch.zeros((B, T), dtype=torch.long, device=device)
+    enc = torch.where(ins_start, pos, enc)           # type 0 = プロンプト
+    enc = torch.where(ans_end, pos + 1, enc)         # type 1 = 回答
+    if bos_id is not None:
+        enc = torch.where(ids == bos_id, pos, enc)   # 文書先頭で状態リセット
+    last = torch.cummax(enc, dim=1).values
+    in_response = ((last & 1) == 1) & (last > 0)
+
+    # この文書にヘッダがあるか (bos でリセットし、ヘッダイベントの type 1 を追う)
+    henc = torch.where(ans_end | ins_start, pos + 1, torch.zeros_like(pos).expand(B, T))
+    if bos_id is not None:
+        henc = torch.where(ids == bos_id, pos, henc)
+    hlast = torch.cummax(henc, dim=1).values
+    has_header = ((hlast & 1) == 1) & (hlast > 0)
+
+    w = torch.ones((B, T), dtype=torch.float32, device=device)
+    w = torch.where(has_header, torch.where(in_response, torch.tensor(float(response_weight), device=device),
+                                            torch.tensor(float(prompt_weight), device=device)), w)
+    return w
+
+
+def repeated_target_mask(ids: torch.Tensor, window: int = 32,
+                        bos_id: Optional[int] = None,
+                        ignore_ids: Sequence[int] = ()) -> torch.Tensor:
+    """直近 window トークン以内に既出のトークンを目標とする位置を True にする [B,T] bool (v5 ⑤)。
+
+    ids[:, t] が「目標トークン」となる位置 t に対して、ids[:, t-k] (1<=k<=window) と同じ文書内で
+    ids[:, t] が既に出ているなら True。bos_id を渡すと文書をまたいだ既出を無視する。
+    ignore_ids (bos/eos/pad など) は常に False。
+    """
+    B, T = ids.shape
+    m = torch.zeros((B, T), dtype=torch.bool, device=ids.device)
+    if T <= 1 or window <= 0:
+        return m
+    if bos_id is not None:
+        doc = (ids == int(bos_id)).to(torch.int32).cumsum(dim=1)
+    else:
+        doc = None
+    W = min(int(window), T - 1)
+    for k in range(1, W + 1):
+        eq = ids[:, k:] == ids[:, :-k]
+        if doc is not None:
+            eq = eq & (doc[:, k:] == doc[:, :-k])
+        m[:, k:] |= eq
+    for sp in ignore_ids:
+        m &= (ids != int(sp))
+    return m
 
 
 def z_loss_term(logits: torch.Tensor, labels: torch.Tensor, ignore_index: int = -100) -> torch.Tensor:
@@ -46,19 +143,35 @@ def _head_weight(head):
     return head
 
 
-def linear_ce_tensor(hidden: torch.Tensor, head, targets: torch.Tensor, *,
-                     ignore_index: int = -100, chunk_size: Optional[int] = None,
-                     z_loss: float = 0.0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """hidden [..., D] と targets [...] から (平均 CE+z-loss, z_loss 平均, 有効トークン数) を返す。
+def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
+                    ignore_index: int = -100, chunk_size: Optional[int] = None,
+                    z_loss: float = 0.0, loss_weights: Optional[torch.Tensor] = None,
+                    repeat_mask: Optional[torch.Tensor] = None,
+                    unlikelihood_weight: float = 0.0
+                    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """v5: 重み付き CE + z-loss + Unlikelihood をまとめて計算する。
 
-    すべてデバイス上のテンソルで、ホスト同期は行わない。
+    - ``loss_weights`` [N] (任意): トークン別の損失重み (SFT 回答部分重み付け)。None なら全有効トークン 1.0
+    - ``repeat_mask`` [N] bool (任意) と ``unlikelihood_weight`` > 0: 直近ウィンドウ内の既出トークンを
+      logits ベースで抑制する Unlikelihood 損失 ``-log(1 - p(y))`` を加算する。
+    - 戻り値: (total_loss, z_loss_mean, n_valid_tokens, unlikelihood_loss)
+
+    すべてデバイス上のテンソルでホスト同期しない。重みも Unlikelihood も無いときは従来の
+    F.cross_entropy 経路をそのまま使う (高速)。
     """
     hidden = hidden.reshape(-1, hidden.size(-1))
     targets = targets.reshape(-1)
+    # グラフ形状を毎 step 一定に保つ（DDP static_graph 対応）ため、repeat_mask があれば
+    # 重みが 0 の step でも Unlikelihood 項を計算し、係数だけスケジュールする。
+    ul_on = repeat_mask is not None and float(unlikelihood_weight) >= 0.0
+    w_flat = None
+    if loss_weights is not None:
+        w_flat = loss_weights.reshape(-1).to(dtype=torch.float32, device=hidden.device)
     if _is_adaptive(head):
+        # adaptive head: 階層的 softmax の平均 NLL (従来経路)。重み・unlikelihood は full head のみ対応
         loss = head.mean_nll(hidden, targets, ignore_index=ignore_index, chunk_size=chunk_size)
         zero = loss.new_zeros(())
-        return loss, zero, (targets != ignore_index).sum().to(loss.dtype)
+        return loss, zero, (targets != ignore_index).sum().to(loss.dtype), zero
     weight = _head_weight(head)
     if weight is None:
         raise TypeError(f"unsupported lm_head type: {type(head)!r}")
@@ -66,35 +179,93 @@ def linear_ce_tensor(hidden: torch.Tensor, head, targets: torch.Tensor, *,
     valid = targets != ignore_index
     n_valid_t = valid.sum().to(torch.float32)
     denom = n_valid_t.clamp(min=1.0)
-    if chunk_size is None or chunk_size >= N:
+    ul_mask_flat = None
+    if ul_on:
+        ul_mask_flat = (repeat_mask.reshape(-1).to(device=hidden.device) & valid).to(torch.float32)
+    weighted = w_flat is not None
+    safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
+
+    def _chunk_terms(lf: torch.Tensor, ys: torch.Tensor, vs: torch.Tensor, ws, um):
+        """1 チャンク分 [n, V] logits → (ce_sum, z_sum, ul_sum, ul_count)。"""
+        logZ = None
+        if weighted or ul_on:
+            logZ = torch.logsumexp(lf, dim=-1)
+            tgt_logit = lf.gather(-1, ys.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            ce_tok = logZ - tgt_logit
+            ce_tok = torch.where(vs, ce_tok, torch.zeros_like(ce_tok))
+            if weighted:
+                ce_s = (ce_tok * ws).sum()
+            else:
+                ce_s = ce_tok.sum()
+        else:
+            ce_s = F.cross_entropy(lf, ys, ignore_index=ignore_index, reduction="sum")
+        if z_loss:
+            lse = logZ if logZ is not None else torch.logsumexp(lf, dim=-1)
+            z_s = ((lse * lse) * vs.to(lf.dtype)).sum()
+        else:
+            z_s = lf.new_zeros(())
+        if ul_on:
+            tgt_logit = lf.gather(-1, ys.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            p = torch.exp(tgt_logit - (logZ if logZ is not None else torch.logsumexp(lf, dim=-1)))
+            p = torch.clamp(p, max=1.0 - 1e-6)
+            ul_tok = -torch.log1p(-p)
+            ul_s = (ul_tok * um).sum()
+            ul_c = um.sum()
+        else:
+            ul_s = lf.new_zeros(())
+            ul_c = lf.new_zeros(())
+        return ce_s, z_s, ul_s, ul_c
+
+    step = None if (chunk_size is None or chunk_size >= N) else int(chunk_size)
+    if step is None:
         logits = F.linear(hidden, weight)
         lf = logits.float()
-        ce_sum = F.cross_entropy(lf, targets, ignore_index=ignore_index, reduction="sum")
-        if z_loss:
-            zl_sum = z_loss_term(lf, targets, ignore_index=ignore_index) * n_valid_t
-        else:
-            zl_sum = lf.new_zeros(())
-        zl = zl_sum / denom
-        total = ce_sum / denom + (float(z_loss) * zl if z_loss else 0.0)
-        return total, zl, n_valid_t
-    step = int(chunk_size)
-    ce_sum = hidden.new_zeros((), dtype=torch.float32)
-    z_sum = hidden.new_zeros((), dtype=torch.float32)
-    for s in range(0, N, step):
-        e = min(N, s + step)
-        hs = hidden[s:e]
-        ys = targets[s:e]
-        logits = F.linear(hs, weight)
-        lf = logits.float()
-        ce_sum = ce_sum + F.cross_entropy(lf, ys, ignore_index=ignore_index, reduction="sum")
-        if z_loss:
-            # 有効トークンだけをホストで選ばず、マスク付きで lse^2 を足す（同期なし）
-            v = (ys != ignore_index).to(torch.float32)
-            lse = torch.logsumexp(lf, dim=-1)
-            z_sum = z_sum + ((lse * lse) * v).sum()
-    ce = ce_sum / denom
+        ws = None
+        if weighted:
+            ws = torch.where(valid, w_flat.to(lf.dtype), torch.zeros((), dtype=lf.dtype, device=lf.device))
+        ce_sum, z_sum, ul_sum, ul_cnt = _chunk_terms(lf, targets, valid, ws, ul_mask_flat)
+    else:
+        ce_sum = hidden.new_zeros((), dtype=torch.float32)
+        z_sum = hidden.new_zeros((), dtype=torch.float32)
+        ul_sum = hidden.new_zeros((), dtype=torch.float32)
+        ul_cnt = hidden.new_zeros((), dtype=torch.float32)
+        for s in range(0, N, step):
+            e = min(N, s + step)
+            logits = F.linear(hidden[s:e], weight)
+            lf = logits.float()
+            ys = targets[s:e]
+            vs = valid[s:e]
+            ws = None
+            if weighted:
+                ws = torch.where(vs, w_flat[s:e].to(lf.dtype),
+                                 torch.zeros((), dtype=lf.dtype, device=lf.device))
+            um = ul_mask_flat[s:e] if ul_mask_flat is not None else None
+            cs, zs, us, uc = _chunk_terms(lf, ys, vs, ws, um)
+            ce_sum = ce_sum + cs
+            z_sum = z_sum + zs
+            ul_sum = ul_sum + us
+            ul_cnt = ul_cnt + uc
+    if weighted:
+        w_all = torch.where(valid, w_flat, torch.zeros_like(w_flat))
+        wdenom = w_all.sum().clamp(min=1e-8)
+        ce = ce_sum / wdenom
+    else:
+        ce = ce_sum / denom
     zl = z_sum / denom
-    total = ce + (float(z_loss) * zl if z_loss else 0.0)
+    ul = ul_sum / ul_cnt.clamp(min=1.0) if ul_on else hidden.new_zeros(())
+    total = ce + (float(z_loss) * zl if z_loss else 0.0) + (float(unlikelihood_weight) * ul if ul_on else 0.0)
+    return total, zl, n_valid_t, ul
+
+
+def linear_ce_tensor(hidden: torch.Tensor, head, targets: torch.Tensor, *,
+                     ignore_index: int = -100, chunk_size: Optional[int] = None,
+                     z_loss: float = 0.0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """hidden [..., D] と targets [...] から (平均 CE+z-loss, z_loss 平均, 有効トークン数) を返す。
+
+    すべてデバイス上のテンソルで、ホスト同期は行わない。
+    """
+    total, zl, n_valid_t, _ul = linear_ce_terms(hidden, head, targets, ignore_index=ignore_index,
+                                                chunk_size=chunk_size, z_loss=z_loss)
     return total, zl, n_valid_t
 
 

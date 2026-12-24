@@ -10,7 +10,7 @@ import contextlib
 import inspect
 import math
 import warnings
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -277,13 +277,36 @@ class KouunAttention(nn.Module):
         return False, k, v
 
     # ------------------------------------------------------------ attention
-    def _attend_sdpa_sink(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    def _sink_doc_mask(self, doc_ids: torch.Tensor, device: torch.device,
+                       dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """v5 ⑥ Boundary Mask: [B,1,T,T+1]。同一文書 (doc_id が同じ) かつ causal の位置だけ許可し、
+        最後の sink 列は常に許可する (ブロック対角 + causal + sink 維持)。
+
+        doc_ids: [T] または [B,T] の int テンソル。
+        """
+        if doc_ids.dim() == 1:
+            doc_ids = doc_ids.unsqueeze(0)
+        B, T = int(doc_ids.shape[0]), int(doc_ids.shape[1])
+        same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)          # [B,T,T] (i, j) = doc_i == doc_j
+        rows = torch.arange(T, device=device).view(1, T, 1)
+        cols = torch.arange(T, device=device).view(1, 1, T)
+        allowed = same_doc & (cols <= rows)
+        neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
+        bias = torch.full((B, T, T + 1), float("-inf"), dtype=torch.float32, device=device)
+        bias[:, :, :T] = torch.where(allowed, torch.zeros((), dtype=torch.float32, device=device), neg_inf)
+        bias[:, :, T] = 0.0
+        mask = bias.view(B, 1, T, T + 1)
+        return mask.to(dtype) if dtype != torch.float32 else mask
+
+    def _attend_sdpa_sink(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                          doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         """PyTorch SDPA fallback。sink を zero-value key として分母に厳密に含める。
 
         - FP32 入力 (CPU/MPS 既定) は従来どおり FP32 で厳密計算する
         - autocast で FP16/BF16 になった入力は、その dtype のまま SDPA に渡す
           (GPU で flash / mem-efficient カーネルに乗せるため)
         - enable_gqa 対応なら GQA の K/V を repeat_interleave しない
+        - v5: doc_ids が渡されたときはブロック対角 (同一文書内のみ参照) の causal マスクを使う
         """
         B, H, T, D = q.shape
         a_dtype = q.dtype
@@ -298,7 +321,10 @@ class KouunAttention(nn.Module):
         k_aug = torch.cat([kf, zeros_k], dim=2)   # [B,Hkv,T+s,D]
         v_aug = torch.cat([vf, zeros_v], dim=2)
         # causal + sink 列バイアス (mask は [1,H,T,T+1] をブロードキャスト)
-        base = self._sink_base_mask(T, q.device, a_dtype)  # [1,1,T,T+1]
+        if doc_ids is not None:
+            base = self._sink_doc_mask(doc_ids.to(q.device), q.device, a_dtype)  # [B,1,T,T+1]
+        else:
+            base = self._sink_base_mask(T, q.device, a_dtype)  # [1,1,T,T+1]
         if s == 1:
             sink_col = torch.zeros(1, H, 1, T + 1, device=q.device, dtype=a_dtype)
             sink_col[..., -1] = self.sink_logits.to(a_dtype).view(1, H, 1)
@@ -326,7 +352,8 @@ class KouunAttention(nn.Module):
         )
         return out.transpose(1, 2)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """x: [B,T,D]。doc_ids [B,T] (任意): 文書境界 ID。渡すと別文書のトークンを参照しない。"""
         B, T, _ = x.shape
         q = self.q_proj(x).view(B, T, self.n_q_heads, self.head_dim).transpose(1, 2)   # [B,Hq,T,D]
         k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)  # [B,Hkv,T,D]
@@ -342,14 +369,15 @@ class KouunAttention(nn.Module):
         q = self.rotary.apply(q, cos, sin)
         k = self.rotary.apply(k, cos, sin)
 
-        if self.impl == "flash_attn":
+        if self.impl == "flash_attn" and doc_ids is None:
             try:
                 out = self._attend_flash_attn(q, k, v)
             except Exception as e:  # noqa: BLE001
                 warnings.warn(f"flash_attn forward に失敗したため SDPA fallback を使用: {e}")
-                out = self._attend_sdpa_sink(q, k, v)
+                out = self._attend_sdpa_sink(q, k, v, doc_ids=doc_ids)
         else:
-            out = self._attend_sdpa_sink(q, k, v)
+            # flash_attn は文書境界ブロックマスク非対応のため、doc_ids ありは SDPA 経路を使う
+            out = self._attend_sdpa_sink(q, k, v, doc_ids=doc_ids)
 
         out = out.transpose(1, 2).reshape(B, T, self.n_q_heads * self.head_dim)
         return self.o_proj(out)
@@ -493,7 +521,7 @@ def _ssd_masks(Q: int, nc: int, device: torch.device):
 
 def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.Tensor,
                 A: torch.Tensor, D: torch.Tensor, chunk_size: int = 64, ngroups: int = 1,
-                return_state: bool = False):
+                return_state: bool = False, doc_ids: Optional[torch.Tensor] = None):
     """純粋 PyTorch の Mamba-2 SSD (chunked scan)。上の逐次再帰と数値的に等価。
 
     x: [B,T,H,P]  dt: [B,T,H] (FP32, >0)  Bm/Cm: [B,T,G,N]  A: [H] (<0)  D: [H]
@@ -503,6 +531,9 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
         rep 次元を broadcast する (G=1 なら B/C の重複コピーと G 倍の無駄な CB 計算を削減)
       - einsum を batched matmul に置換、マスク・下三角行列をキャッシュ
       - return_state=True で最終 SSM 状態 [B,H,P,N] も返す (cached prefill の再計算を廃止)
+    v5 ⑥ Boundary Mask: ``doc_ids`` [B,T] を渡すと、文書 (doc_id) が切り替わった位置で SSM 状態を
+      リセットする。前文書の状態を次文書へ漏らさず、chunk をまたぐ境界も同じ再帰で処理する。
+      （doc_ids=None のときは従来と完全に同じ計算経路）
     """
     B, T, H, P = x.shape
     N = Bm.shape[-1]
@@ -517,12 +548,21 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
         Bm_f = Bm_f.float()
         Cm_f = Cm_f.float()
 
+    doc_all = None
+    if doc_ids is not None:
+        doc_all = doc_ids.to(device=x.device)
+        if doc_all.dim() == 1:
+            doc_all = doc_all.unsqueeze(0).expand(B, -1)
+        doc_all = doc_all.to(torch.int64)
+
     pad = (-T) % chunk_size
     if pad:
         xx_all = F.pad(xx_all, (0, 0, 0, 0, 0, pad))
         dt_all = F.pad(dt_all, (0, 0, 0, pad))
         Bm_f = F.pad(Bm_f, (0, 0, 0, 0, 0, pad))
         Cm_f = F.pad(Cm_f, (0, 0, 0, 0, 0, pad))
+        if doc_all is not None:
+            doc_all = torch.cat([doc_all, doc_all[:, -1:].expand(B, pad)], dim=1)
     L = T + pad
     Q = chunk_size
     nc = L // Q
@@ -531,6 +571,7 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
     dd = dt_all.permute(0, 2, 1).reshape(B, H, nc, Q)              # [B,H,C,Q]
     Bg = Bm_f.reshape(B, nc, Q, G, N).permute(0, 3, 1, 2, 4).contiguous()   # [B,G,C,Q,N]
     Cg = Cm_f.reshape(B, nc, Q, G, N).permute(0, 3, 1, 2, 4).contiguous()   # [B,G,C,Q,N]
+    doc_c = doc_all.reshape(B, nc, Q) if doc_all is not None else None
 
     dA = dd * A.view(1, H, 1, 1)                 # [B,H,C,Q]  (<= 0)
     dA_cs = dA.cumsum(dim=-1)                    # [B,H,C,Q]
@@ -541,7 +582,13 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
     # 上三角は masked_fill(-inf) → exp=0 で消す。clamp が保存していた [B,H,C,Q,Q] の
     # 中間テンソル (diff) が backward 用に残らず、mask (bool キャッシュ) だけで済む。
     diff = dA_cs.unsqueeze(-1) - dA_cs.unsqueeze(-2)      # [B,H,C,Q,Q]
-    decay = torch.exp(diff.masked_fill(~tril, float("-inf")))
+    if doc_c is not None:
+        # 同一文書のペアだけ許可 (tril と AND)。境界をまたぐ decay は exp(-inf) = 0
+        same = doc_c.unsqueeze(-1) == doc_c.unsqueeze(-2)                # [B,C,Q,Q]
+        pair_ok = tril.view(1, 1, 1, Q, Q) & same.unsqueeze(1)
+        decay = torch.exp(diff.masked_fill(~pair_ok, float("-inf")))
+    else:
+        decay = torch.exp(diff.masked_fill(~tril, float("-inf")))
     # C_i · B_j はグループ単位で 1 回だけ計算する (G=1 なら従来の head ごと計算より H 倍速い)
     CB = torch.matmul(Cg, Bg.transpose(-1, -2))            # [B,G,C,Q,Q]
     if rep > 1:
@@ -558,26 +605,56 @@ def ssd_chunked(x: torch.Tensor, dt: torch.Tensor, Bm: torch.Tensor, Cm: torch.T
 
     # --- chunk state ---
     decay_end = torch.exp(dA_cs[..., -1:] - dA_cs)        # [B,H,C,Q]
+    if doc_c is not None:
+        # チャンク末尾の文書と同じ文書のトークンだけが持ち越し状態 S に寄与する
+        same_end = (doc_c == doc_c[..., -1:]).unsqueeze(1).to(decay_end.dtype)   # [B,1,C,Q]
+        decay_end = decay_end * same_end
     x_scaled = xx * (dd * decay_end).unsqueeze(-1)        # [B,H,C,Q,P]
     S = torch.einsum("b h c j p, b h c j n -> b h c p n", x_scaled, Bx)   # [B,H,C,P,N]
 
-    # --- states entering each chunk (chunk 間の prefix scan) ---
-    chunk_log = dA_cs[..., -1]                            # [B,H,C]
-    cum = torch.cumsum(chunk_log, dim=-1)
-    # h_prev[c] = chunk c-1 終了時点の状態なので、累積は c-1 まで (cum_prev[c] = cum[c-1])
-    cum_prev = torch.cat([torch.zeros_like(cum[..., :1]), cum[..., :-1]], dim=-1)
-    cdiff = cum_prev.unsqueeze(-1) - cum.unsqueeze(-2)    # [B,H,C,C] (c, c') = Σ_{k=c'+1..c-1} chunk_log[k]
-    cmat = torch.exp(cdiff.masked_fill(~cmask, float("-inf")))
-    S_flat = S.reshape(B, H, nc, P * N)
-    S_prev = torch.matmul(cmat, S_flat).reshape(B, H, nc, P, N)   # [B,H,C,P,N]
+    if doc_c is None:
+        # --- states entering each chunk (chunk 間の prefix scan) ---
+        chunk_log = dA_cs[..., -1]                            # [B,H,C]
+        cum = torch.cumsum(chunk_log, dim=-1)
+        # h_prev[c] = chunk c-1 終了時点の状態なので、累積は c-1 まで (cum_prev[c] = cum[c-1])
+        cum_prev = torch.cat([torch.zeros_like(cum[..., :1]), cum[..., :-1]], dim=-1)
+        cdiff = cum_prev.unsqueeze(-1) - cum.unsqueeze(-2)    # [B,H,C,C] (c, c') = Σ_{k=c'+1..c-1} chunk_log[k]
+        cmat = torch.exp(cdiff.masked_fill(~cmask, float("-inf")))
+        S_flat = S.reshape(B, H, nc, P * N)
+        S_prev = torch.matmul(cmat, S_flat).reshape(B, H, nc, P, N)   # [B,H,C,P,N]
+        h_last_doc = None
+    else:
+        # --- 文書境界をまたぐ状態リセット付きの chunk 間キャリー (chunk 数は小さいので逐次で正確) ---
+        doc_first = doc_c[..., 0]        # [B,C]
+        doc_last = doc_c[..., -1]        # [B,C]
+        dec_total = torch.exp(dA_cs[..., -1])                 # [B,H,C]
+        h_cur = S.new_zeros(B, H, P, N)
+        S_prev_list = []
+        for c in range(nc):
+            if c == 0:
+                hs = torch.zeros_like(h_cur)
+            else:
+                carry = (doc_last[:, c - 1] == doc_first[:, c]).view(B, 1, 1, 1)
+                hs = torch.where(carry, h_cur, torch.zeros_like(h_cur))
+            S_prev_list.append(hs)
+            has_boundary_inside = (doc_last[:, c] != doc_first[:, c]).view(B, 1, 1, 1)
+            h_new = dec_total[:, :, c].view(B, H, 1, 1) * hs + S[:, :, c]
+            h_cur = torch.where(has_boundary_inside, S[:, :, c], h_new)
+        S_prev = torch.stack(S_prev_list, dim=2)              # [B,H,C,P,N]
+        h_last_doc = h_cur
 
     # --- off-chunk output ---
     y_off = torch.einsum("b h c i n, b h c p n -> b h c i p", Cx, S_prev) * torch.exp(dA_cs).unsqueeze(-1)
+    if doc_c is not None:
+        # チャンク先頭と同じ文書のトークンだけが前チャンクからの状態を受け取る
+        y_off = y_off * (doc_c == doc_c[..., :1]).unsqueeze(1).unsqueeze(-1).to(y_off.dtype)
     y = y_diag + y_off + xx * D.view(1, H, 1, 1, 1)
 
     y = y.permute(0, 2, 3, 1, 4).reshape(B, L, H, P)[:, :T]
     y = y if y.dtype == orig_dtype else y.to(orig_dtype)
     if return_state:
+        if doc_c is not None:
+            return y, h_last_doc
         # 最終チャンク終了時点の状態: Σ_d exp(cum[last] - cum[d]) S[d]
         decay_all = torch.exp((cum[..., -1:] - cum).clamp(max=0.0))     # [B,H,C]
         h_last = torch.matmul(decay_all.unsqueeze(-2), S_flat).reshape(B, H, P, N)
@@ -658,7 +735,7 @@ class KouunMamba2(nn.Module):
         self.A_log.fill_(float(a_init))
         self.D.fill_(1.0)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.impl == "mamba_ssm":
             return self.official(x)
 
@@ -677,7 +754,8 @@ class KouunMamba2(nn.Module):
         Bm_g = Bm.reshape(B, T, self.ngroups, self.d_state)
         Cm_g = Cm.reshape(B, T, self.ngroups, self.d_state)
         y = ssd_chunked(xh, dtf, Bm_g, Cm_g, A, self.D.float(),
-                        chunk_size=self.chunk_size, ngroups=self.ngroups)  # [B,T,H,P] fp32
+                        chunk_size=self.chunk_size, ngroups=self.ngroups,
+                        doc_ids=doc_ids)                           # [B,T,H,P] fp32
         y = y.to(x.dtype).reshape(B, T, self.d_inner)
         y = self.norm(y, z)
         return self.out_proj(y)
