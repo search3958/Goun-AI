@@ -1,0 +1,213 @@
+{
+  "generated_at": "2026-12-24T13:59:18.910752+00:00",
+  "device": "cpu",
+  "torch": "2.16.0+cpu",
+  "two_stage_lm_head": [
+    {
+      "vocab": 16384,
+      "d_model": 512,
+      "n_clusters": 256,
+      "top_clusters": 2,
+      "batch": 8,
+      "cluster_build_s": 0.369,
+      "full_ms": 2.318,
+      "two_stage_ms": 0.507,
+      "two_stage_argmax_ms": 0.402,
+      "speedup_dense": 4.57,
+      "speedup_argmax": 5.76,
+      "decode_batch1_full_ms": 2.405,
+      "decode_batch1_argmax_ms": 0.109,
+      "decode_batch1_speedup_argmax": 21.97,
+      "compute_ratio": 0.02344,
+      "compute_compression_x": 42.7,
+      "argmax_agreement": 0.0,
+      "argmax_agreement_by_top_clusters": {
+        "2": 0.0,
+        "4": 0.0,
+        "8": 0.0,
+        "16": 0.0
+      },
+      "note": "合成ランダム重みでは語彙が無構造なので argmax 一致率は低い (一致率は trained demo / 構造化重みで評価)",
+      "summary": {
+        "vocab_size": 16384,
+        "d_model": 512,
+        "n_clusters": 256,
+        "top_clusters": 2,
+        "max_cluster_size": 84
+      }
+    }
+  ],
+  "prompt_lookup": {
+    "model": "outputs/demo",
+    "max_new_tokens": 96,
+    "equal_to_greedy": true,
+    "base_tok_per_s": 249.5,
+    "lookup_tok_per_s": 668.5,
+    "speedup": 2.68,
+    "rounds": 25,
+    "drafted_tokens": 76,
+    "accepted_tokens": 70,
+    "backbone_forwards_base": 96,
+    "backbone_forwards_lookup": 28
+  },
+  "early_exit_mod": {
+    "base_ms_per_step": 9.443,
+    "early_exit_ms_per_step": 6.085,
+    "early_exit_speedup": 1.55,
+    "early_exit_stats": {
+      "tokens": 1,
+      "layers": 4,
+      "early_exit_tokens": 1,
+      "early_exit_layers_saved": 2,
+      "mod_skipped": 0,
+      "router_reused": 0,
+      "k_zero": 0,
+      "k_one": 0,
+      "k_two": 0,
+      "two_stage_lm_head": false
+    },
+    "mod_ms_per_step": 6.461,
+    "mod_speedup": 1.46,
+    "mod_stats": {
+      "tokens": 1,
+      "layers": 4,
+      "early_exit_tokens": 0,
+      "early_exit_layers_saved": 0,
+      "mod_skipped": 2,
+      "router_reused": 0,
+      "k_zero": 0,
+      "k_one": 0,
+      "k_two": 0,
+      "two_stage_lm_head": false
+    }
+  },
+  "router": {
+    "base": {
+      "ms_prefill": 26.62,
+      "stats": {},
+      "argmax": 16,
+      "speedup": 1.0
+    },
+    "router_reuse": {
+      "ms_prefill": 20.302,
+      "stats": {
+        "tokens": 32,
+        "layers": 4,
+        "early_exit_tokens": 0,
+        "early_exit_layers_saved": 0,
+        "mod_skipped": 0,
+        "router_reused": 96,
+        "k_zero": 0,
+        "k_one": 0,
+        "k_two": 0,
+        "two_stage_lm_head": false
+      },
+      "argmax": 245,
+      "speedup": 1.31
+    },
+    "k0_skip": {
+      "ms_prefill": 12.735,
+      "stats": {
+        "tokens": 32,
+        "layers": 4,
+        "early_exit_tokens": 0,
+        "early_exit_layers_saved": 0,
+        "mod_skipped": 0,
+        "router_reused": 0,
+        "k_zero": 128,
+        "k_one": 0,
+        "k_two": 0,
+        "two_stage_lm_head": false
+      },
+      "argmax": 16,
+      "speedup": 2.09
+    },
+    "dynamic_k_default": {
+      "ms_prefill": 19.671,
+      "stats": {
+        "tokens": 32,
+        "layers": 4,
+        "early_exit_tokens": 0,
+        "early_exit_layers_saved": 0,
+        "mod_skipped": 0,
+        "router_reused": 0,
+        "k_zero": 0,
+        "k_one": 0,
+        "k_two": 128,
+        "two_stage_lm_head": false
+      },
+      "argmax": 16,
+      "speedup": 1.35
+    },
+    "reuse_and_k0": {
+      "ms_prefill": 10.495,
+      "stats": {
+        "tokens": 32,
+        "layers": 4,
+        "early_exit_tokens": 0,
+        "early_exit_layers_saved": 0,
+        "mod_skipped": 0,
+        "router_reused": 96,
+        "k_zero": 128,
+        "k_one": 0,
+        "k_two": 0,
+        "two_stage_lm_head": false
+      },
+      "argmax": 16,
+      "speedup": 2.54
+    }
+  },
+  "multistage_mtp": {
+    "tiny_mtp_steps_1": {
+      "greedy_match": true,
+      "accepted": 1,
+      "rejected": 45,
+      "backbone_forwards": 92,
+      "mtp_forwards": 46,
+      "base_tok_per_s": 380.8,
+      "spec_tok_per_s": 105.5,
+      "speedup": 0.28,
+      "note": "未学習の乱数重みでは MTP 下書きは当たりにくい (一致検証のみ)"
+    },
+    "tiny_mtp_steps_3": {
+      "greedy_match": true,
+      "accepted": 0,
+      "rejected": 47,
+      "backbone_forwards": 95,
+      "mtp_forwards": 138,
+      "base_tok_per_s": 412.0,
+      "spec_tok_per_s": 108.9,
+      "speedup": 0.26,
+      "note": "未学習の乱数重みでは MTP 下書きは当たりにくい (一致検証のみ)"
+    },
+    "demo_model_mtp1": {
+      "greedy_match": true,
+      "accepted": 32,
+      "rejected": 0,
+      "backbone_forwards": 33,
+      "mtp_forwards": 32,
+      "base_tok_per_s": 476.1,
+      "spec_tok_per_s": 248.7,
+      "speedup": 0.52
+    }
+  },
+  "two_stage_on_demo": {
+    "vocab": 600,
+    "n_clusters": 75,
+    "top_clusters": 4,
+    "compute_ratio": 0.17833,
+    "compute_compression_x": 5.6,
+    "hidden_argmax_match_by_top_clusters": {
+      "2": 1.0,
+      "4": 1.0,
+      "8": 1.0,
+      "16": 1.0
+    },
+    "generated_len": 24,
+    "token_position_match_rate": 1.0,
+    "exact_sequence_match": true,
+    "base_ms": 51.53,
+    "two_stage_ms": 54.67,
+    "speedup": 0.94
+  }
+}

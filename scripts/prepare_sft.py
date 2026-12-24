@@ -341,15 +341,20 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 max_chars: int = DEFAULT_MAX_CHARS, dry_run: bool = False,
                 loader: Optional[Callable[[str, Optional[str], str], Iterable[Any]]] = None,
                 verbose: bool = True, dedup: bool = True, near_dup: bool = True,
-                include_practical: Optional[bool] = None) -> Dict[str, Any]:
+                include_practical: Optional[bool] = None,
+                include_v7_dense: Optional[bool] = None) -> Dict[str, Any]:
     """SFT データセット (JSONL: {"text": ..., "source": ...}) と manifest を作る。
 
     v5: ``dedup=True`` (既定) で正規化テキスト完全重複 + Shingle MinHash 近重複 + 壊れ文フィルタを通す。
     v6: ``include_practical`` (既定: 実運用 loader では True / 差し替え loader では False) で
         高品質・実用合成 SFT (scripts/build_practical_sft.py) を自動統合する。
+    v7: ``include_v7_dense`` (既定: 実運用 loader では True / 差し替え loader では False) で
+        10 分予算向け超高密度 SFT (scripts/build_v7_dense_sft.py) を自動統合する。
     """
     if include_practical is None:
         include_practical = (loader is None)
+    if include_v7_dense is None:
+        include_v7_dense = (loader is None)
     names = parse_source_names(sources)
     load = loader or default_loader
     out_dir = os.path.dirname(os.path.abspath(out_path))
@@ -473,6 +478,48 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
             if verbose:
                 print(f"  [practical_sft] {pro_w['status']}: {pro_w['docs']:,} docs, "
                       f"templates={pro_w['template_counts']}", flush=True)
+        # ---- v7: 超高密度 SFT (基礎知識 QA / 数学過程 / 挨拶 / Abstention / 形式タスク / 対訳) ----
+        v7_dense_docs = 0
+        if include_v7_dense:
+            from scripts.build_v7_dense_sft import iter_v7_dense_examples
+            v7_w = {"name": "v7_dense_sft", "dataset": "synthetic (scripts/build_v7_dense_sft.py)",
+                    "license": "project-origin (MIT 相当)", "url": None, "docs": 0, "skipped": 0,
+                    "bytes": 0, "template_counts": {"ja": 0, "en": 0, "mixed": 0, "raw": 0},
+                    "status": "dry_run", "error": None}
+            v7_cat_counts: Dict[str, int] = {}
+            for item in iter_v7_dense_examples():
+                text = (item.get("text") or "").strip()
+                if not text:
+                    continue
+                kind = _template_kind(text)
+                cat = str(item.get("category", "dense"))
+                if dry_run:
+                    v7_w["docs"] += 1
+                    v7_w["template_counts"][kind] += 1
+                    v7_cat_counts[cat] = v7_cat_counts.get(cat, 0) + 1
+                    continue
+                line = json.dumps({"text": text, "source": "v7_dense_sft", "category": cat},
+                                  ensure_ascii=False)
+                f_out.write(line + "\n")
+                v7_w["docs"] += 1
+                v7_dense_docs += 1
+                total_docs += 1
+                nb = len(line.encode("utf-8")) + 1
+                v7_w["bytes"] += nb
+                total_bytes += nb
+                v7_w["template_counts"][kind] += 1
+                template_counts[kind] += 1
+                v7_cat_counts[cat] = v7_cat_counts.get(cat, 0) + 1
+                if max_per_source is not None and v7_w["docs"] >= int(max_per_source):
+                    v7_w["status"] = "max_per_source"
+                    break
+            if v7_w["status"] != "max_per_source":
+                v7_w["status"] = "dry_run" if dry_run else "ok"
+            v7_w["categories"] = v7_cat_counts
+            stats_rows.append(v7_w)
+            if verbose:
+                print(f"  [v7_dense_sft] {v7_w['status']}: {v7_w['docs']:,} docs, "
+                      f"categories={v7_cat_counts}, templates={v7_w['template_counts']}", flush=True)
     finally:
         if f_out is not None:
             f_out.close()
@@ -493,6 +540,8 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
         "dry_run": dry_run,
         "include_practical": bool(include_practical),
         "practical_docs": practical_docs,
+        "include_v7_dense": bool(include_v7_dense),
+        "v7_dense_docs": v7_dense_docs,
         "total_docs": total_docs,
         "total_bytes": total_bytes,
         "template_counts": template_counts,
@@ -528,6 +577,8 @@ def main(argv=None) -> int:
     p.add_argument("--dry-run", action="store_true", help="取得せず対象ソースだけ表示")
     p.add_argument("--include-practical", action=argparse.BooleanOptionalAction, default=True,
                    help="v6: 高品質・実用合成 SFT (scripts/build_practical_sft.py) を自動統合 (既定 on)")
+    p.add_argument("--include-v7-dense", action=argparse.BooleanOptionalAction, default=True,
+                   help="v7: 超高密度合成 SFT (scripts/build_v7_dense_sft.py) を自動統合 (既定 on)")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
 
@@ -538,6 +589,7 @@ def main(argv=None) -> int:
         dry_run=args.dry_run, verbose=not args.quiet,
         dedup=args.dedup, near_dup=args.near_dup,
         include_practical=args.include_practical,
+        include_v7_dense=args.include_v7_dense,
     )
     return 0
 

@@ -25,6 +25,7 @@ from .components import (
     RMSNormGated,
     SwiGLU,
 )
+from .accel import SpeedOptions, next_token_margin
 from .config import KouunConfig
 from .engram import EngramLite
 from .head import AdaptiveLMHead
@@ -161,8 +162,12 @@ class KouunBlock(nn.Module):
         return x
 
     def forward_with_cache(self, x: torch.Tensor, layer_cache: "KouunLayerCache",
-                           past_len: int) -> torch.Tensor:
-        """状態キャッシュ付き forward (推論専用)。"""
+                           past_len: int, speed_ctx: Optional[dict] = None) -> torch.Tensor:
+        """状態キャッシュ付き forward (推論専用)。
+
+        v7: ``speed_ctx`` が渡されると ``DeepSeekMoE.forward_speed``
+        (Cross-Layer Router Reuse / Dynamic Top-K k=0/1/2) を使う。
+        """
         if self.mhc is not None:
             s0, s1 = x, x
             h_in = self.mhc.read(s0, s1)
@@ -179,7 +184,13 @@ class KouunBlock(nn.Module):
                 x = x + self.mixer.forward_with_cache(self.norm1(x), layer_cache.cache, past_len)
             else:
                 x = x + self.mixer.forward_with_cache(self.norm1(x), layer_cache.cache)
-            x = x + self.moe(self.norm2(x))
+            h2 = self.norm2(x)
+            moe = self.moe
+            if (speed_ctx is not None and not self.training and isinstance(moe, DeepSeekMoE)
+                    and getattr(moe, "controller", None) is None and not moe.dynamic_topk):
+                x = x + moe.forward_speed(h2, speed_ctx)
+            else:
+                x = x + moe(h2)
         if self.titans is not None:
             y, st = self.titans(self.norm_titans(x), state=layer_cache.titans_state)
             layer_cache.titans_state = st
@@ -248,8 +259,19 @@ class KouunLLM(nn.Module):
                                           init_std=cfg.initializer_range)
         else:
             self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
-        self.mtp = MTPHead(cfg) if cfg.mtp_stages >= 1 else None
+        self.mtp_steps = max(1, int(getattr(cfg, "mtp_steps", 1) or 1))
+        if cfg.mtp_stages >= 1 and self.mtp_steps <= 1:
+            self.mtp = MTPHead(cfg)                      # 1 段: 従来と同一の key (mtp.*)
+        elif cfg.mtp_stages >= 1:
+            # v7 多段 MTP: 段 d は token_{t+2+d} を予測 (modulelist key: mtp.{d}.*)
+            self.mtp = nn.ModuleList([MTPHead(cfg) for _ in range(self.mtp_steps)])
+        else:
+            self.mtp = None
         self.engram = EngramLite(cfg) if getattr(cfg, "use_engram", False) else None
+        # v7 推論高速化フック (既定 None = 無効。set_speed_options / attach_two_stage_head で有効化)
+        self.speed_options: Optional[SpeedOptions] = None
+        self.two_stage_head = None
+        self.last_speed_stats: Optional[dict] = None
         self._share_expert_banks(cfg)
 
         self.post_init()
@@ -295,11 +317,30 @@ class KouunLLM(nn.Module):
         return self.lm_head.weight is self.embed_tokens.weight
 
     # ------------------------------------------------------------------ project
-    def _project(self, h: torch.Tensor) -> torch.Tensor:
-        """最終隠れ状態 → logits。full は tied linear、adaptive は 2 段ヘッド。"""
+    def _project(self, h: torch.Tensor, use_two_stage: bool = False) -> torch.Tensor:
+        """最終隠れ状態 → logits。full は tied linear、adaptive は 2 段ヘッド。
+
+        v7: ``use_two_stage=True`` かつ ``model.two_stage_head`` があれば 2 段階層 lm_head
+        (クラスタ代表 → 上位クラスタ内だけ本計算) を使う。
+        """
+        ts = getattr(self, "two_stage_head", None)
+        if use_two_stage and ts is not None and isinstance(self.lm_head, nn.Linear):
+            return ts(h)
         if isinstance(self.lm_head, nn.Linear):
             return F.linear(h, self.lm_head.weight)
         return self.lm_head(h)
+
+    # ------------------------------------------------------------ v7 speed hooks
+    def set_speed_options(self, options) -> "SpeedOptions":
+        """推論高速化オプションをモデルに設定する (dict / SpeedOptions)。"""
+        if isinstance(options, SpeedOptions):
+            self.speed_options = options
+        else:
+            self.speed_options = SpeedOptions.from_dict(options) if isinstance(options, dict) else SpeedOptions()
+        return self.speed_options
+
+    def clear_speed_options(self) -> None:
+        self.speed_options = None
 
     # ------------------------------------------------------------------ init
     @torch.no_grad()
@@ -344,12 +385,34 @@ class KouunLLM(nn.Module):
         return tok_emb, h
 
     def _mtp_hidden(self, h: torch.Tensor, tok_emb: torch.Tensor, grad_checkpoint: bool = False,
-                    doc_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
-        # MTP 入力: 位置 t の隠れ状態 h_t と Emb(token_{t+1})。最後の位置は次トークンが無いので最終トークンで埋める
-        next_emb = torch.cat([tok_emb[:, 1:], tok_emb[:, -1:]], dim=1)
-        if grad_checkpoint:
-            return checkpoint(self.mtp, h, next_emb, doc_ids, use_reentrant=False)
-        return self.mtp(h, next_emb, doc_ids=doc_ids)
+                    doc_ids: Optional[torch.Tensor] = None):
+        """MTP 隠れ状態を返す。1 段は Tensor [B,T,D]、多段 (mtp_steps>=2) は List[Tensor]。
+
+        - 段 0: 位置 t の h_t と Emb(token_{t+1}) → token_{t+2} を予測
+        - 段 d (v7): 前段の隠れ状態と Emb(token_{t+1+d}) → token_{t+2+d} を予測
+        """
+        if self.mtp is None:
+            return None
+        if isinstance(self.mtp, MTPHead):
+            next_emb = torch.cat([tok_emb[:, 1:], tok_emb[:, -1:]], dim=1)
+            if grad_checkpoint:
+                return checkpoint(self.mtp, h, next_emb, doc_ids, use_reentrant=False)
+            return self.mtp(h, next_emb, doc_ids=doc_ids)
+        B, T, D = tok_emb.shape
+        outs = []
+        prev_h = h
+        for d, stage in enumerate(self.mtp):
+            shift = d + 1
+            if shift < T:
+                next_emb = torch.cat([tok_emb[:, shift:], tok_emb[:, -1:].expand(B, shift, D)], dim=1)
+            else:
+                next_emb = tok_emb[:, -1:].expand(B, T, D)
+            if grad_checkpoint:
+                prev_h = checkpoint(stage, prev_h, next_emb, doc_ids, use_reentrant=False)
+            else:
+                prev_h = stage(prev_h, next_emb, doc_ids=doc_ids)
+            outs.append(prev_h)
+        return outs
 
     def forward(self, input_ids: torch.Tensor, grad_checkpoint: bool = False,
                 checkpoint_layers: Optional[Set[int]] = None,
@@ -377,23 +440,63 @@ class KouunLLM(nn.Module):
         mtp_logits = None
         if include_mtp and self.mtp is not None:
             mtp_h = self._mtp_hidden(h, tok_emb, grad_checkpoint, doc_ids=doc_ids)
-            mtp_logits = self._project(mtp_h)
+            if isinstance(mtp_h, list):
+                mtp_logits = [self._project(mh) for mh in mtp_h]
+            else:
+                mtp_logits = self._project(mtp_h)
         h_out = h if logits_to_keep is None else h[:, -int(logits_to_keep):]
         logits = self._project(h_out)
         return logits, mtp_logits
 
     # ------------------------------------------------------- cached decode
+    def _state_only_layer(self, layer: "KouunBlock", x: torch.Tensor,
+                          layer_cache: "KouunLayerCache", past_len: int) -> None:
+        """v7 Early Exit / MoD: 出力を捨てて状態キャッシュ (KV / SSM) だけを更新する。
+
+        後続ステップのアテンション / SSM がこのトークンを見落とさないよう状態の整合を保つ。
+        MoE / Titans はスキップする（計算量の大きい部分を飛ばせる）。
+        """
+        h_in = layer.norm1(x)
+        mixer = layer.mixer
+        if layer.layer_type == "attn" and hasattr(mixer, "cache_only_update"):
+            mixer.cache_only_update(h_in, layer_cache.cache, past_len)
+        elif hasattr(mixer, "forward_with_cache_state_only"):
+            mixer.forward_with_cache_state_only(h_in, layer_cache.cache)
+        else:
+            # 未対応 mixer は通常更新して出力を捨てる (状態整合を優先)
+            if layer.layer_type == "attn":
+                mixer.forward_with_cache(h_in, layer_cache.cache, past_len)
+            else:
+                mixer.forward_with_cache(h_in, layer_cache.cache)
+
     def forward_with_cache(self, input_ids: torch.Tensor, cache: KouunCache,
                            logits_to_keep: Optional[int] = None,
-                           return_hidden: bool = False):
+                           return_hidden: bool = False,
+                           speed: Optional[SpeedOptions] = None):
         """キャッシュ付き forward (推論専用・MTP は計算しない)。
 
         既定の戻り値: logits [B,T,V]。``logits_to_keep=1`` で最後の 1 トークンだけ投影
         （形状 [B,1,V]）。``return_hidden=True`` なら (logits, h [B,T,D]) を返す
         （h は最終 RMSNorm 後で、MTP 自己投機の下書きに使う）。
+
+        v7 ``speed`` (省略時は ``self.speed_options``): すべて既定 off なら従来と同じ計算。
+          - early_exit_margin : top1-top2 マージン高 → 残り層を飛ばして出力 (深い層ほど大胆)
+          - mod_threshold     : 前層の残差変化量が小さいトークンは中間層の Attention/Expert をスキップ
+          - router_reuse_cos  : 直前層とコサイン類似度の高いトークンは前層 routing を再利用
+          - infer_dynamic_k   : 確信度の高いトークンは routed expert を k=0/1 に間引く
+          - two_stage_lm_head : model.two_stage_head があれば 2 段階層 lm_head を使う
+        統計は ``self.last_speed_stats`` に記録される。
         """
         if input_ids.dim() != 2:
             raise ValueError("input_ids must be [batch, seq]")
+        sp = speed if speed is not None else getattr(self, "speed_options", None)
+        if sp is None:
+            sp = SpeedOptions()
+        elif isinstance(sp, dict):
+            sp = SpeedOptions.from_dict(sp)
+        device = input_ids.device
+        B, T = input_ids.shape
+        N = B * T
         past_len = cache.seen
         x = self.embed_tokens(input_ids)
         if self.engram is not None:
@@ -402,12 +505,115 @@ class KouunLLM(nn.Module):
             k = max(self.engram.n_grams) - 1
             seq = input_ids if hist is None else torch.cat([hist, input_ids], dim=1)
             cache.token_tail = seq[:, -k:].detach().clone()
-        for layer, layer_cache in zip(self.layers, cache.layers):
-            x = layer.forward_with_cache(x, layer_cache, past_len)
+
+        n_layers = len(self.layers)
+        # Early Exit は decode (T=1) か極少トークンでのみ有効 (prefill 巨大 N で lm_head を毎層呼ばない)
+        early_on = bool(sp.early_exit_margin is not None and n_layers >= 2 and (T == 1 or N <= 64))
+        mod_on = bool(sp.mod_threshold is not None and n_layers >= 2)
+        mod_lo = max(0, int(sp.mod_min_layer))
+        mod_hi = (n_layers - 1) if sp.mod_max_layer is None else min(n_layers - 1, int(sp.mod_max_layer))
+        moe_speed_on = bool((sp.router_reuse_cos is not None) or sp.infer_dynamic_k)
+        ctx = {"speed": sp, "acc": {}, "prev_dir": None, "prev_idx": None, "prev_w": None} if moe_speed_on else None
+        use_two_stage = bool(sp.two_stage_lm_head and getattr(self, "two_stage_head", None) is not None
+                             and isinstance(self.lm_head, nn.Linear))
+        if not sp.enabled():
+            self.last_speed_stats = None
+
+        zero_t = torch.zeros((), device=device)
+        active = torch.ones(N, dtype=torch.bool, device=device)
+        movement = torch.ones(N, dtype=torch.float32, device=device)
+        early_tokens_t = zero_t
+        layers_saved_t = zero_t
+        mod_skipped_t = zero_t
+
+        for i, (layer, layer_cache) in enumerate(zip(self.layers, cache.layers)):
+            alive_any = bool(active.any().item()) if early_on else True
+            if early_on and not alive_any:
+                # 全トークン早期終了済み: 状態キャッシュのみ更新して残り層を丸ごと省略
+                if layer.mhc is None:
+                    self._state_only_layer(layer, x, layer_cache, past_len)
+                    layers_saved_t = layers_saved_t + float(N)
+                    continue
+            x_before = x
+            skip_mask = None
+            if mod_on and (mod_lo <= i <= mod_hi) and layer.mhc is None:
+                cand = movement < float(sp.mod_threshold)
+                if early_on:
+                    cand = cand & active
+                if bool(cand.any().item()):
+                    skip_mask = cand
+            if skip_mask is not None and T == 1 and bool(skip_mask.all().item()):
+                # 全バッチ行スキップ (T=1 decode): 状態キャッシュのみ更新
+                self._state_only_layer(layer, x, layer_cache, past_len)
+                mod_skipped_t = mod_skipped_t + skip_mask.float().sum()
+            elif early_on and T == 1 and not bool(active.all().item()) and layer.mhc is None:
+                # B>1 decode の一部行だけ active: 全行計算して非 active 行は出力を破棄
+                x_new = layer.forward_with_cache(x, layer_cache, past_len, speed_ctx=ctx)
+                x = torch.where(active.view(B, 1, 1), x_new, x)
+                if skip_mask is not None:
+                    x = torch.where((~skip_mask).view(B, 1, 1), x, x_before)
+                    mod_skipped_t = mod_skipped_t + skip_mask.float().sum()
+            else:
+                x_new = layer.forward_with_cache(x, layer_cache, past_len, speed_ctx=ctx)
+                if early_on and T != 1:
+                    x = torch.where(active.view(B, T, 1), x_new, x)
+                elif skip_mask is not None and T != 1:
+                    x = torch.where((~skip_mask).view(B, T, 1), x_new, x)
+                else:
+                    x = x_new
+                if skip_mask is not None:
+                    mod_skipped_t = mod_skipped_t + skip_mask.float().sum()
+            # 残差変化量 (||Δ|| / ||x||) を更新: 実際に層が適用されたトークンのみ
+            if layer.mhc is None and (mod_on or early_on):
+                with torch.no_grad():
+                    delta = (x - x_before).float()
+                    denom = x_before.float().norm(dim=-1) + 1e-6
+                    rel = (delta.norm(dim=-1) / denom).reshape(N).to(movement.dtype)
+                    changed = torch.ones(N, dtype=torch.bool, device=device)
+                    if skip_mask is not None:
+                        changed = changed & (~skip_mask)
+                    if early_on:
+                        changed = changed & active
+                    movement = torch.where(changed, rel, movement)
+            # 早期終了判定 (マージンがしきい値以上なら残り層を飛ばす)
+            if early_on and i >= max(1, int(sp.early_exit_min_layers)) and alive_any:
+                h_chk = self.norm(x).reshape(N, -1)
+                act_idx = torch.nonzero(active, as_tuple=False).squeeze(-1)
+                if act_idx.numel() > 0:
+                    logits_chk = self._project(h_chk.index_select(0, act_idx), use_two_stage=False)
+                    marg = next_token_margin(logits_chk)
+                    depth_frac = float(i) / float(max(1, n_layers - 1))
+                    thr = float(sp.early_exit_margin) * max(0.05, 1.0 - float(sp.early_exit_max_skip) * depth_frac)
+                    retire = marg >= thr
+                    if bool(retire.any().item()):
+                        new_active = active.clone()
+                        new_active[act_idx[retire]] = False
+                        active = new_active
+                        early_tokens_t = early_tokens_t + retire.float().sum()
+
         h = self.norm(x)
         h_out = h if logits_to_keep is None else h[:, -int(logits_to_keep):]
-        logits = self._project(h_out)
+        logits = self._project(h_out, use_two_stage=use_two_stage)
         cache.seen += input_ids.shape[1]
+        if sp.enabled():
+            acc = ctx.get("acc", {}) if ctx is not None else {}
+
+            def _f(v):
+                if torch.is_tensor(v):
+                    return float(v.item())
+                return float(v or 0.0)
+
+            self.last_speed_stats = {
+                "tokens": int(N), "layers": int(n_layers),
+                "early_exit_tokens": int(_f(early_tokens_t)),
+                "early_exit_layers_saved": int(_f(layers_saved_t)),
+                "mod_skipped": int(_f(mod_skipped_t)),
+                "router_reused": int(_f(acc.get("router_reused", 0))),
+                "k_zero": int(_f(acc.get("k_zero", 0))),
+                "k_one": int(_f(acc.get("k_one", 0))),
+                "k_two": int(_f(acc.get("k_two", 0))),
+                "two_stage_lm_head": bool(use_two_stage),
+            }
         if return_hidden:
             return logits, h
         return logits
@@ -543,7 +749,8 @@ def count_kouun_parameters(cfg: KouunConfig) -> Dict[str, int]:
     if cfg.mtp_stages >= 1:
         mtp_proj = 2 * d * d + 2 * d          # eh_proj (2d→d) + enorm + hnorm
         mtp_ffn = 3 * d * int(cfg.mtp_ff)     # dense SwiGLU FFN
-        mtp_total = mtp_proj + attn + mtp_ffn + 2 * d + d  # attn ブロック + norms + shared_head_norm
+        n_mtp = max(1, int(getattr(cfg, "mtp_steps", 1) or 1))   # v7 多段 MTP
+        mtp_total = (mtp_proj + attn + mtp_ffn + 2 * d + d) * n_mtp  # attn ブロック + norms + shared_head_norm
 
     total = emb + trunk_total + mtp_total
     active = emb + trunk_active + mtp_total

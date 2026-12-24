@@ -501,6 +501,26 @@ class KouunAttention(nn.Module):
         out = out.transpose(1, 2).reshape(B, T, self.n_q_heads * self.head_dim)
         return self.o_proj(out)
 
+    def cache_only_update(self, x: torch.Tensor, cache: AttentionCache, past_len: int) -> None:
+        """v7 Early Exit / MoD 用: KV キャッシュの更新だけを行う超軽量パス。
+
+        k/v 射影 + RoPE + キャッシュ追記だけを実行し、Q 射影・アテンション・出力射影は行わない。
+        後続ステップのアテンションがこのトークンを見落とさないよう、状態キャッシュの整合を保つ。
+        """
+        B, T, _ = x.shape
+        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm is not None:
+            k = self.k_norm(k)
+        cos, sin = self.rotary.cos_sin(T, x.device, offset=past_len, dtype=v.dtype)
+        k = self.rotary.apply(k, cos, sin)
+        if cache.k is None:
+            cache.k = k
+            cache.v = v
+        else:
+            cache.k = torch.cat([cache.k, k], dim=2)
+            cache.v = torch.cat([cache.v, v], dim=2)
+
     def extra_repr(self) -> str:
         return (f"n_q={self.n_q_heads}, n_kv={self.n_kv_heads}, head_dim={self.head_dim}, "
                 f"sink={self.n_sink}/head, qk_norm={self.q_norm is not None}, impl={self.impl}")
@@ -816,7 +836,7 @@ class KouunMamba2(nn.Module):
         return self.out_proj(y)
 
     # ------------------------------------------------------- cached decode
-    def _forward_prefill_cached(self, x: torch.Tensor, cache: Mamba2Cache) -> torch.Tensor:
+    def _forward_prefill_cached(self, x: torch.Tensor, cache: Mamba2Cache, state_only: bool = False) -> Optional[torch.Tensor]:
         """T>=1 の prefill (既存キャッシュがあればその続きから)。中心状態 (conv / SSM) を更新する。"""
         B, T, _ = x.shape
         proj = self.in_proj(x)  # [B,T,d_in_proj]
@@ -866,12 +886,15 @@ class KouunMamba2(nn.Module):
             decay_last = torch.exp(cum[:, -1:, :].clamp(max=0.0)).transpose(1, 2).reshape(B, H, 1, 1)
             h_new = h_new + decay_last * h_prev
         cache.ssm_state = h_new.contiguous()
+        if state_only:
+            return None
 
         y = y.to(x.dtype).reshape(B, T, self.d_inner)
         y = self.norm(y, z)
         return self.out_proj(y)
 
-    def _forward_step_cached(self, x: torch.Tensor, cache: Mamba2Cache) -> torch.Tensor:
+    def _forward_step_cached(self, x: torch.Tensor, cache: Mamba2Cache,
+                             state_only: bool = False) -> Optional[torch.Tensor]:
         """1 トークン分の再帰更新 (O(1))。x: [B,1,D]。"""
         B, T, _ = x.shape
         proj = self.in_proj(x)
@@ -914,6 +937,8 @@ class KouunMamba2(nn.Module):
         h_prev_g = cache.ssm_state.view(B, G, rep, P, Ns)
         h = a * h_prev_g + dt_g.view(B, G, rep, 1, 1) * xb
         cache.ssm_state = h.reshape(B, H, P, Ns).contiguous()
+        if state_only:
+            return None
         y = torch.matmul(h, C_g).reshape(B, H, P) + self.D.float().view(1, H, 1) * xt
         y = y.to(x.dtype).reshape(B, 1, self.d_inner)
         y = self.norm(y, z)
@@ -928,6 +953,15 @@ class KouunMamba2(nn.Module):
         if x.shape[1] == 1 and cache.ssm_state is not None:
             return self._forward_step_cached(x, cache)
         return self._forward_prefill_cached(x, cache)
+
+    def forward_with_cache_state_only(self, x: torch.Tensor, cache: Mamba2Cache) -> None:
+        """v7 Early Exit / MoD 用: conv/SSM 状態の更新だけを行い出力は捨てる軽量パス。"""
+        if self.impl != "torch":
+            raise NotImplementedError("state-only パスは pure-PyTorch SSM (ssm_impl='torch') のみ")
+        if x.shape[1] == 1 and cache.ssm_state is not None:
+            self._forward_step_cached(x, cache, state_only=True)
+        else:
+            self._forward_prefill_cached(x, cache, state_only=True)
 
     def extra_repr(self) -> str:
         return (f"d_model={self.d_model}, d_inner={self.d_inner}, nheads={self.nheads}, "

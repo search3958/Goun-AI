@@ -16,6 +16,8 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import torch
 from tokenizers import Tokenizer
 
+from .accel import PromptLookupIndex, SpeedOptions
+
 BOS_ID, EOS_ID, PAD_ID, UNK_ID = 0, 1, 2, 3
 REPLACEMENT_CHAR = "\ufffd"
 
@@ -243,7 +245,10 @@ def generate(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
              seed: Optional[int] = None,
              allowed_mask: Optional[torch.Tensor] = None, device: Optional[torch.device] = None,
              bos_id: int = BOS_ID, eos_id: int = EOS_ID,
-             on_text: Optional[Callable[[str], None]] = None) -> dict:
+             on_text: Optional[Callable[[str], None]] = None,
+             prompt_lookup: bool = False, prompt_lookup_max: int = 4,
+             prompt_lookup_min: int = 2,
+             speed: Optional[SpeedOptions] = None) -> dict:
     """自己回帰生成。戻り値: generated_ids / generated_text / stop_reason などの dict。
 
     追加パラメータ（すべて既定値で従来と同一動作）:
@@ -254,6 +259,8 @@ def generate(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int = 64,
       on_text            : v6.1 ストリーミング用コールバック。確定した差分テキストを逐次受け取る
                            (連結結果は generated_text と完全一致。不確定 UTF-8 / 停止文字列断片は保留)
     v6.1: inference_mode + 事前確保バッファ (毎 step の torch.cat を廃止) + device 側 Generator。
+    v7: ``prompt_lookup`` / ``speed`` は cached decode (``generate_cached``) 専用。
+        この非キャッシュ経路では互換のため受け取るだけ（無視）。
     """
     device = device or next(model.parameters()).device
     prompt_ids: List[int] = tok.encode(prompt, add_special_tokens=False).ids
@@ -364,12 +371,20 @@ def _fast_greedy_cached(model, tok: Tokenizer, prompt_ids: List[int], *,
                         max_new_tokens: int, rep_pen: float,
                         allowed_mask: Optional[torch.Tensor], stops: Sequence[str],
                         device: torch.device, eos_id: int, max_len: Optional[int],
-                        bos_id: int) -> dict:
+                        bos_id: int,
+                        prompt_lookup: bool = False, prompt_lookup_max: int = 4,
+                        prompt_lookup_min: int = 2,
+                        speed: Optional[SpeedOptions] = None) -> dict:
     """v6: greedy デコードをデバイス上だけで回す高速経路 (毎トークンの .item() 同期なし)。
 
     生成は max_new_tokens (または残り文脈長) まで止まらずに進め、最後に 1 回だけ
     host へ取り出して eos / 停止文字列 / max_seq_len / max_new_tokens を判定する。
     戻り値は ``generate_cached`` と同じ dict 形式 (greedy では従来と同一の出力)。
+
+    v7: ``prompt_lookup=True`` で Prompt Lookup Decoding（プロンプト＋生成済みの n-gram 一致から
+    最大 ``prompt_lookup_max`` トークンを下書きし、1 回の forward でまとめて検証・確定）。
+    repetition_penalty != 1.0 のときは下書き検証が単純化できないため通常経路に落ちる。
+    出力トークン列は従来の greedy と完全に一致する。
     """
     from .model import KouunCache
 
@@ -383,34 +398,114 @@ def _fast_greedy_cached(model, tok: Tokenizer, prompt_ids: List[int], *,
         return {"generated_ids": out_ids, "generated_text": text,
                 "generated_token_count": len(out_ids), "prompt_token_count": len(prompt_ids),
                 "stop_reason": sr, "matched_stop": mstop, "dropped_incomplete_tail": dropped,
-                "decode_syncs": 1}
+                "decode_syncs": 1, "prompt_lookup_rounds": 0, "prompt_lookup_draft": 0,
+                "prompt_lookup_accepted": 0, "backbone_forwards": 1}
     capped_by_len = (max_len is not None and max_steps < int(max_new_tokens))
     cache = KouunCache(model)
     prompt_tensor = torch.tensor([ids], dtype=torch.long, device=device)
-    logits = model.forward_with_cache(prompt_tensor, cache, logits_to_keep=1)
+    logits = model.forward_with_cache(prompt_tensor, cache, logits_to_keep=1, speed=speed)
     cur = logits[0, -1]
     gen = torch.empty(max_steps, dtype=torch.long, device=device)
     n_pref = len(ids)
     seen_buf = torch.empty(n_pref + max_steps, dtype=torch.long, device=device)
     seen_buf[:n_pref] = prompt_tensor[0]
     n_seen = n_pref
-    for step in range(max_steps):
-        sl = cur.float()
-        if rep_pen != 1.0:
-            uniq = torch.unique(seen_buf[:n_seen])
-            sel = sl.index_select(0, uniq)
-            sel = torch.where(sel > 0, sel / rep_pen, sel * rep_pen)
-            sl = sl.clone()
-            sl.index_copy_(0, uniq, sel)
-        if allowed_mask is not None:
-            sl = sl.masked_fill(~allowed_mask, float("-inf"))
-        nxt = torch.argmax(sl)
-        gen[step] = nxt
-        seen_buf[n_seen] = nxt
-        n_seen += 1
-        if step + 1 >= max_steps:
-            break
-        cur = model.forward_with_cache(nxt.view(1, 1), cache, logits_to_keep=1)[0, -1]
+    backbone_forwards = 1
+
+    use_lookup = bool(prompt_lookup and rep_pen == 1.0)
+    if not use_lookup:
+        for step in range(max_steps):
+            sl = cur.float()
+            if rep_pen != 1.0:
+                uniq = torch.unique(seen_buf[:n_seen])
+                sel = sl.index_select(0, uniq)
+                sel = torch.where(sel > 0, sel / rep_pen, sel * rep_pen)
+                sl = sl.clone()
+                sl.index_copy_(0, uniq, sel)
+            if allowed_mask is not None:
+                sl = sl.masked_fill(~allowed_mask, float("-inf"))
+            nxt = torch.argmax(sl)
+            gen[step] = nxt
+            seen_buf[n_seen] = nxt
+            n_seen += 1
+            if step + 1 >= max_steps:
+                break
+            cur = model.forward_with_cache(nxt.view(1, 1), cache, logits_to_keep=1, speed=speed)[0, -1]
+            backbone_forwards += 1
+        n_rounds = n_draft = n_accept = 0
+        decode_syncs = 1
+    else:
+        # ---- v7: Prompt Lookup Decoding (n-gram / suffix 投機・追加学習ゼロ) ----
+        index = PromptLookupIndex(min_ngram=int(prompt_lookup_min),
+                                  max_ngram=max(int(prompt_lookup_min), int(prompt_lookup_max)))
+        index.add_many(ids)
+        n_rounds = n_draft = n_accept = 0
+        decode_syncs = 0
+        step = 0
+        while step < max_steps:
+            sl = cur.float()
+            if allowed_mask is not None:
+                sl = sl.masked_fill(~allowed_mask, float("-inf"))
+            nxt = int(torch.argmax(sl).item())
+            decode_syncs += 1
+            gen[step] = nxt
+            index.add(nxt)
+            seen_buf[n_seen] = nxt
+            n_seen += 1
+            step += 1
+            if step >= max_steps:
+                break
+            draft = index.draft(max_draft=min(int(prompt_lookup_max), max_steps - step))
+            if not draft:
+                cur = model.forward_with_cache(
+                    torch.tensor([[nxt]], dtype=torch.long, device=device), cache,
+                    logits_to_keep=1, speed=speed)[0, -1]
+                backbone_forwards += 1
+                continue
+            n_rounds += 1
+            n_draft += len(draft)
+            snap = cache.snapshot()
+            inp = torch.tensor([[nxt] + draft], dtype=torch.long, device=device)
+            out_logits = model.forward_with_cache(inp, cache, logits_to_keep=None, speed=speed)
+            backbone_forwards += 1
+            m = len(draft)
+            k = 0
+            for j in range(m):
+                lg = out_logits[0, j].float()
+                if allowed_mask is not None:
+                    lg = lg.masked_fill(~allowed_mask, float("-inf"))
+                pred = int(torch.argmax(lg).item())
+                decode_syncs += 1
+                if pred == draft[j]:
+                    k += 1
+                else:
+                    break
+            n_accept += k
+            if k == m:
+                # 下書き全受理: まとめて確定し、最後の位置の logits が次の入力
+                for j in range(m):
+                    tok_d = draft[j]
+                    gen[step] = tok_d
+                    index.add(tok_d)
+                    seen_buf[n_seen] = tok_d
+                    n_seen += 1
+                    step += 1
+                cur = out_logits[0, m]
+            else:
+                # 途中拒否: キャッシュを戻して受理分だけ再 feed し、次のトークンを argmax に任せる
+                cache.restore(snap)
+                accepted = draft[:k]
+                for j in range(k):
+                    tok_d = accepted[j]
+                    gen[step] = tok_d
+                    index.add(tok_d)
+                    seen_buf[n_seen] = tok_d
+                    n_seen += 1
+                    step += 1
+                re_inp = torch.tensor([[nxt] + accepted], dtype=torch.long, device=device)
+                re_logits = model.forward_with_cache(re_inp, cache, logits_to_keep=1, speed=speed)
+                backbone_forwards += 1
+                cur = re_logits[0, -1]
     # ---- ここで初めて host へ出す (1 回だけの同期) ----
     gen_list = gen.tolist()
     eos_pos = None
@@ -428,7 +523,9 @@ def _fast_greedy_cached(model, tok: Tokenizer, prompt_ids: List[int], *,
     return {"generated_ids": out_ids, "generated_text": text,
             "generated_token_count": len(out_ids), "prompt_token_count": len(prompt_ids),
             "stop_reason": sr, "matched_stop": mstop,
-            "dropped_incomplete_tail": dropped, "decode_syncs": 1}
+            "dropped_incomplete_tail": dropped, "decode_syncs": int(decode_syncs),
+            "prompt_lookup_rounds": int(n_rounds), "prompt_lookup_draft": int(n_draft),
+            "prompt_lookup_accepted": int(n_accept), "backbone_forwards": int(backbone_forwards)}
 
 
 @torch.inference_mode()
@@ -440,7 +537,10 @@ def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int =
                     allowed_mask: Optional[torch.Tensor] = None,
                     device: Optional[torch.device] = None,
                     bos_id: int = BOS_ID, eos_id: int = EOS_ID,
-                    on_text: Optional[Callable[[str], None]] = None) -> dict:
+                    on_text: Optional[Callable[[str], None]] = None,
+                    prompt_lookup: bool = False, prompt_lookup_max: int = 4,
+                    prompt_lookup_min: int = 2,
+                    speed: Optional[SpeedOptions] = None) -> dict:
     """Attention KV キャッシュ + Mamba-2 conv/SSM 状態キャッシュを使った高速自己回帰生成。
 
     デコード 1 トークンあたり O(1) の状態更新で済み、全系列再 forward を行わない。
@@ -476,7 +576,9 @@ def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int =
             return _fast_greedy_cached(
                 model, tok, prompt_ids, max_new_tokens=int(max_new_tokens),
                 rep_pen=rep_pen, allowed_mask=allowed_mask, stops=stops,
-                device=device, eos_id=int(eos_id), max_len=max_len, bos_id=int(bos_id))
+                device=device, eos_id=int(eos_id), max_len=max_len, bos_id=int(bos_id),
+                prompt_lookup=bool(prompt_lookup), prompt_lookup_max=int(prompt_lookup_max),
+                prompt_lookup_min=int(prompt_lookup_min), speed=speed)
         ids = [bos_id] + prompt_ids
         max_steps = int(max_new_tokens)
         if max_len is not None:
@@ -501,7 +603,7 @@ def generate_cached(model, tok: Tokenizer, prompt: str, *, max_new_tokens: int =
                     step_in = prompt_tensor
                 else:
                     step_in = torch.tensor([[pending_id]], dtype=torch.long, device=device)
-                logits = model.forward_with_cache(step_in, cache, logits_to_keep=1)
+                logits = model.forward_with_cache(step_in, cache, logits_to_keep=1, speed=speed)
                 pending_id = None
             step_logits = logits[0, -1].float()
             seen_ids = seen_buf[:n_seen] if rep_pen != 1.0 else None
@@ -781,13 +883,16 @@ def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: 
                          allowed_mask: Optional[torch.Tensor] = None,
                          device: Optional[torch.device] = None,
                          bos_id: int = BOS_ID, eos_id: int = EOS_ID,
-                         verify_greedy: bool = False) -> dict:
+                         verify_greedy: bool = False,
+                         speed: Optional[SpeedOptions] = None) -> dict:
     """MTP ヘッド（t+2 予測）による自己投機（speculative）デコード。
 
     1 回の forward で候補 2 トークン（本体が選んだ p1 と、MTP が提案する p2）を進め、
     本体の出力で p2 を検証する。受理されれば 1 forward で 2 トークン進む。
+    v7: ``mtp_steps >= 2`` の多段 MTP では、段数分の下書きを連鎖生成して 1 回の forward で
+    まとめて検証する（貪欲では最大 1 + mtp_steps トークンを 1 forward で進める）。
     - greedy (temperature<=0) では ``generate_cached`` と**完全に同じトークン列**を返す。
-    - 棄却時はキャッシュをスナップショットに戻して p1 だけを fed し直す（Mamba 状態も復元）。
+    - 棄却時はキャッシュをスナップショットに戻して受理分を fed し直す（Mamba 状態も復元）。
     - temperature>0 / MTP なし / キャッシュ非対応のときは通常の ``generate_cached`` /
       ``generate`` にフォールバックする。
     """
@@ -803,7 +908,7 @@ def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: 
                               temperature=temperature, top_p=top_p, top_k=top_k,
                               repetition_penalty=repetition_penalty, stop_strings=stop_strings,
                               seed=seed, allowed_mask=allowed_mask, device=device,
-                              bos_id=bos_id, eos_id=eos_id)
+                              bos_id=bos_id, eos_id=eos_id, speed=speed)
         _el = _time.perf_counter() - _f0
         res.update({"spec_accepted": 0, "spec_rejected": 0, "accepted_tokens": 0,
                     "backbone_forwards": res.get("generated_token_count", 0) + 1,
@@ -840,10 +945,11 @@ def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: 
     else:
         prompt_tensor = torch.tensor([ids], dtype=torch.long, device=device)
         logits, hidden = model.forward_with_cache(prompt_tensor, cache, logits_to_keep=1,
-                                                  return_hidden=True)
+                                                  return_hidden=True, speed=speed)
         backbone_forwards += 1
         cur_logits = logits[0, -1].float()
         h_cur = hidden[:, -1:]
+        mtp_is_multi = isinstance(model.mtp, torch.nn.ModuleList)
         while len(out_ids) < max_new_tokens:
             if max_len is not None and len(ids) + len(out_ids) >= max_len:
                 stop_reason = "max_seq_len"
@@ -866,6 +972,90 @@ def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: 
             if max_len is not None and len(ids) + len(out_ids) >= max_len:
                 stop_reason = "max_seq_len"
                 break
+            if mtp_is_multi:
+                # ---- v7 多段 MTP: 段数分の下書きを連鎖生成 → 1 回の forward でまとめて検証 ----
+                draft: List[int] = []
+                h_prev = h_cur
+                tok_in = p1
+                for stage in model.mtp:
+                    if len(out_ids) + len(draft) >= max_new_tokens:
+                        break
+                    if max_len is not None and len(ids) + len(out_ids) + len(draft) >= max_len:
+                        break
+                    ne = model.embed_tokens(torch.tensor([[tok_in]], dtype=torch.long, device=device))
+                    hp = stage(h_prev, ne)
+                    mtp_forwards += 1
+                    dl = model._project(hp)[0, -1].float()
+                    if rep_pen != 1.0:
+                        seen_ctx = torch.tensor(ids + out_ids + draft, dtype=torch.long, device=device)
+                    else:
+                        seen_ctx = None
+                    pd = _select_next_token(dl, seen_ctx, rep_pen, allowed_mask, top_k,
+                                            temperature, top_p, gen)
+                    draft.append(pd)
+                    h_prev = hp
+                    tok_in = pd
+                    if pd == eos_id:
+                        break
+                snap = cache.snapshot()
+                inp = torch.tensor([[p1] + draft], dtype=torch.long, device=device)
+                out_logits, out_hidden = model.forward_with_cache(
+                    inp, cache, logits_to_keep=None, return_hidden=True, speed=speed)
+                backbone_forwards += 1
+                m = len(draft)
+                k = 0
+                for j in range(m):
+                    if rep_pen != 1.0:
+                        seen_j = torch.tensor(ids + out_ids + draft[:j], dtype=torch.long, device=device)
+                    else:
+                        seen_j = None
+                    pred = _select_next_token(out_logits[0, j].float(), seen_j, rep_pen, allowed_mask,
+                                              top_k, temperature, top_p, gen)
+                    if pred == draft[j]:
+                        k += 1
+                    else:
+                        break
+                if k > 0:
+                    accepted += k
+                    stop_now = False
+                    for j in range(k):
+                        dj = draft[j]
+                        if dj == eos_id:
+                            stop_reason = "eos"
+                            stop_now = True
+                            break
+                        out_ids.append(dj)
+                        if stops:
+                            hit = _find_stop(tok.decode(out_ids, skip_special_tokens=False), stops)
+                            if hit is not None:
+                                stop_reason = "stop_string"
+                                matched_stop = hit[1]
+                                stop_now = True
+                                break
+                        if len(out_ids) >= max_new_tokens:
+                            break
+                    if stop_now:
+                        break
+                if k == m:
+                    cur_logits = out_logits[0, m].float()
+                    h_cur = out_hidden[:, m:m + 1]
+                else:
+                    rejected += 1
+                    cache.restore(snap)
+                    acc_tokens = draft[:k]
+                    re_inp = torch.tensor([[p1] + acc_tokens], dtype=torch.long, device=device)
+                    if len(acc_tokens) == 0:
+                        lg_re, h_re = model.forward_with_cache(re_inp, cache, logits_to_keep=1,
+                                                               return_hidden=True, speed=speed)
+                        cur_logits = lg_re[0, -1].float()
+                        h_cur = h_re[:, -1:]
+                    else:
+                        lg_re, h_re = model.forward_with_cache(re_inp, cache, logits_to_keep=None,
+                                                               return_hidden=True, speed=speed)
+                        cur_logits = lg_re[0, -1].float()
+                        h_cur = h_re[:, -1:]
+                    backbone_forwards += 1
+                continue
             # ---- MTP 下書き: h_t と emb(p1) → token_{t+2} の候補 p2 ----
             p1_t = torch.tensor([[p1]], dtype=torch.long, device=device)
             next_emb = model.embed_tokens(p1_t)
@@ -879,7 +1069,7 @@ def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: 
             snap = cache.snapshot()
             two = torch.tensor([[p1, p2]], dtype=torch.long, device=device)
             out_logits, out_hidden = model.forward_with_cache(two, cache, logits_to_keep=None,
-                                                              return_hidden=True)
+                                                              return_hidden=True, speed=speed)
             backbone_forwards += 1
             p2_true = _select_next_token(out_logits[0, 0].float(), seen_after_p1, rep_pen,
                                          allowed_mask, top_k, temperature, top_p, gen)
@@ -902,7 +1092,7 @@ def generate_speculative(model, tok: Tokenizer, prompt: str, *, max_new_tokens: 
                 cache.restore(snap)
                 logits1, h1 = model.forward_with_cache(
                     torch.tensor([[p1]], dtype=torch.long, device=device), cache,
-                    logits_to_keep=1, return_hidden=True)
+                    logits_to_keep=1, return_hidden=True, speed=speed)
                 backbone_forwards += 1
                 cur_logits = logits1[0, -1].float()
                 h_cur = h1[:, -1:]

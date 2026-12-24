@@ -76,6 +76,37 @@ from kouun.optim import MuonAdamW, is_muon_parameter  # noqa: E402
 # ---------------------------------------------------------------------------
 # Loss: main next-token CE + MTP (t+2) CE × weight schedule (+ optional z-loss)
 # ---------------------------------------------------------------------------
+def _mtp_stage_list(mtp_logits):
+    """v7 多段 MTP 対応: 単一テンソル / list のどちらでも stage の list に正規化する。"""
+    if mtp_logits is None:
+        return []
+    if isinstance(mtp_logits, (list, tuple)):
+        return list(mtp_logits)
+    return [mtp_logits]
+
+
+def dynamic_micro_batch_at(progress: float, micro_batch: int, first: int = 16,
+                           second: int = 0, switch_frac: float = 0.55) -> int:
+    """v7 動的バッチスケジュール: progress < switch_frac は小バッチ (更新回数稼ぎ)、
+    以降は大バッチ (安定収束)。
+
+    second <= 0 なら --micro-batch を使う。first が second より大きい / 1 未満なら丸める。
+    OOM 降格で --micro-batch が小さくなっても、first <= second の範囲で安全に動く。
+    """
+    mb2 = int(micro_batch) if int(second or 0) <= 0 else int(second)
+    mb2 = max(1, mb2)
+    mb1 = max(1, min(int(first), mb2))
+    return mb1 if float(progress) < float(switch_frac) else mb2
+
+
+def router_bias_update_rate_at(progress: float, base_rate: float,
+                               start_mult: float = 2.5, end_mult: float = 0.35) -> float:
+    """v7 MoE 負荷分散: aux-free router bias の更新率を序盤強め→終盤減衰 (線形)。"""
+    t = min(max(float(progress), 0.0), 1.0)
+    mult = float(start_mult) + (float(end_mult) - float(start_mult)) * t
+    return float(base_rate) * max(0.0, mult)
+
+
 def mtp_loss_weight(step: int, total_steps: int, initial: float = 0.3, final: float = 0.1,
                     progress: Optional[float] = None) -> float:
     """MTP 損失重み: 学習初期 initial (0.3) → 後期 final (0.1) へ線形スケジュール。
@@ -180,17 +211,28 @@ def compute_kouun_loss_tensors(logits: torch.Tensor, mtp_logits: Optional[torch.
                                    selective_loss_alpha=selective_loss_alpha,
                                    token_ce_out=token_ce_out)
     z_lm = z_loss_term(lm_slice, lm_labels, ignore_index=ignore_index) if z_loss else logits.new_zeros(())
-    if mtp_logits is not None and labels.size(1) > 2:
-        mtp_slice = mtp_logits[:, :-2]
-        mtp_labels = labels[:, 2:]
-        mtp_w = loss_weights[:, 2:] if loss_weights is not None else None
-        mtp_loss, _ul_mtp = _causal_terms(mtp_slice, mtp_labels, ignore_index=ignore_index,
-                                          loss_weights=mtp_w)
-        z_mtp = z_loss_term(mtp_slice, mtp_labels, ignore_index=ignore_index) if z_loss else logits.new_zeros(())
+    mtp_list = _mtp_stage_list(mtp_logits)
+    mtp_parts = []
+    z_mtp_parts = []
+    for d, ml in enumerate(mtp_list):
+        shift = d + 2               # 段 0: t+2, 段 1: t+3, ...
+        if labels.size(1) <= shift:
+            continue
+        mtp_slice = ml[:, :-shift]
+        mtp_labels = labels[:, shift:]
+        mtp_w = loss_weights[:, shift:] if loss_weights is not None else None
+        l_d, _ul_mtp = _causal_terms(mtp_slice, mtp_labels, ignore_index=ignore_index,
+                                     loss_weights=mtp_w)
+        mtp_parts.append(l_d)
+        if z_loss:
+            z_mtp_parts.append(z_loss_term(mtp_slice, mtp_labels, ignore_index=ignore_index))
+    if mtp_parts:
+        mtp_loss = torch.stack(mtp_parts).mean()
+        z_mtp = torch.stack(z_mtp_parts).mean() if (z_loss and z_mtp_parts) else logits.new_zeros(())
     else:
         mtp_loss = logits.new_zeros(())
         z_mtp = logits.new_zeros(())
-    z_term = z_loss * (z_lm + (mtp_weight * z_mtp if mtp_logits is not None else 0.0)) if z_loss else logits.new_zeros(())
+    z_term = z_loss * (z_lm + (mtp_weight * z_mtp if mtp_parts else 0.0)) if z_loss else logits.new_zeros(())
     ul_term = float(unlikelihood_weight) * ul_lm if repeat_mask is not None else logits.new_zeros(())
     loss = lm_loss + mtp_weight * mtp_loss + z_term + ul_term
     metrics = {
@@ -242,13 +284,24 @@ def compute_kouun_loss_hidden_tensors(h: torch.Tensor, mtp_h: Optional[torch.Ten
         selective_loss_alpha=selective_loss_alpha,
         token_ce_out=token_ce_out,
     )
-    if mtp_h is not None and labels.size(1) > 2:
-        mtp_loss, z_mtp, _, _ul_mtp = linear_ce_terms(
-            mtp_h[:, :-2], lm_head, labels[:, 2:], ignore_index=ignore_index,
+    mtp_h_list = _mtp_stage_list(mtp_h)
+    mtp_h_parts = []
+    z_h_parts = []
+    for d, mh in enumerate(mtp_h_list):
+        shift = d + 2
+        if labels.size(1) <= shift:
+            continue
+        l_d, z_d, _, _ul = linear_ce_terms(
+            mh[:, :-shift], lm_head, labels[:, shift:], ignore_index=ignore_index,
             chunk_size=chunk_size, z_loss=z_loss,
-            loss_weights=(loss_weights[:, 2:] if loss_weights is not None else None),
+            loss_weights=(loss_weights[:, shift:] if loss_weights is not None else None),
             repeat_mask=None, unlikelihood_weight=0.0,
         )
+        mtp_h_parts.append(l_d)
+        z_h_parts.append(z_d)
+    if mtp_h_parts:
+        mtp_loss = torch.stack(mtp_h_parts).mean()
+        z_mtp = torch.stack(z_h_parts).mean() if z_loss else lm_loss.new_zeros(())
     else:
         mtp_loss = lm_loss.new_zeros(())
         z_mtp = lm_loss.new_zeros(())
@@ -520,27 +573,35 @@ def evaluate_loss(model: KouunLLM, eval_ids: torch.Tensor, eval_labels: torch.Te
     if adaptive:
         with torch.inference_mode(), autocast_ctx(device, compute_dtype):
             h, mtp_h = model(eval_ids, output_hidden_states=True, doc_ids=doc_ids)
+            mtp_list = _mtp_stage_list(mtp_h)
             loss, _ = compute_kouun_loss_hidden(h, mtp_h, model.lm_head, eval_labels, mtp_weight,
                                                z_loss=z_loss, chunk_size=chunk_size or 512)
             lm_loss, _ = linear_ce_mean(h[:, :-1], model.lm_head, eval_labels[:, 1:],
                                          chunk_size=chunk_size or 512)
-            if mtp_h is not None and eval_labels.size(1) > 2:
-                mtp_loss, _ = linear_ce_mean(mtp_h[:, :-2], model.lm_head, eval_labels[:, 2:],
-                                              chunk_size=chunk_size or 512)
-            else:
-                mtp_loss = lm_loss.new_zeros(())
+            stage_losses = []
+            for d, mh in enumerate(mtp_list):
+                shift = d + 2
+                if eval_labels.size(1) <= shift:
+                    continue
+                ml_d, _ = linear_ce_mean(mh[:, :-shift], model.lm_head, eval_labels[:, shift:],
+                                         chunk_size=chunk_size or 512)
+                stage_losses.append(ml_d)
+            mtp_loss = torch.stack(stage_losses).mean() if stage_losses else lm_loss.new_zeros(())
             met = {"loss": float(loss.detach().cpu()), "lm_loss": float(lm_loss.detach().cpu()),
                    "mtp_loss": float(mtp_loss.detach().cpu()), "mtp_weight": float(mtp_weight),
                    "z_loss": 0.0}
             logits = model._project(h)
             lm_pred = logits[:, :-1].argmax(-1)
             met["lm_top1_acc"] = float((lm_pred == eval_labels[:, 1:]).float().mean().cpu())
-            if mtp_h is not None and eval_labels.size(1) > 2:
-                mlogits = model._project(mtp_h)
-                mtp_pred = mlogits[:, :-2].argmax(-1)
-                met["mtp_top1_acc"] = float((mtp_pred == eval_labels[:, 2:]).float().mean().cpu())
-            else:
-                met["mtp_top1_acc"] = 0.0
+            accs = []
+            for d, mh in enumerate(mtp_list):
+                shift = d + 2
+                if eval_labels.size(1) <= shift:
+                    continue
+                mlogits = model._project(mh)
+                mtp_pred = mlogits[:, :-shift].argmax(-1)
+                accs.append((mtp_pred == eval_labels[:, shift:]).float().mean())
+            met["mtp_top1_acc"] = float(torch.stack(accs).mean().cpu()) if accs else 0.0
         if was_training:
             model.train()
         return met
@@ -550,11 +611,14 @@ def evaluate_loss(model: KouunLLM, eval_ids: torch.Tensor, eval_labels: torch.Te
     with torch.inference_mode():
         lm_pred = logits[:, :-1].argmax(-1)
         met["lm_top1_acc"] = float((lm_pred == eval_labels[:, 1:]).float().mean().cpu())
-        if mtp_logits is not None and eval_labels.size(1) > 2:
-            mtp_pred = mtp_logits[:, :-2].argmax(-1)
-            met["mtp_top1_acc"] = float((mtp_pred == eval_labels[:, 2:]).float().mean().cpu())
-        else:
-            met["mtp_top1_acc"] = 0.0
+        accs = []
+        for d, ml in enumerate(_mtp_stage_list(mtp_logits)):
+            shift = d + 2
+            if eval_labels.size(1) <= shift:
+                continue
+            mtp_pred = ml[:, :-shift].argmax(-1)
+            accs.append((mtp_pred == eval_labels[:, shift:]).float().mean())
+        met["mtp_top1_acc"] = float(torch.stack(accs).mean().cpu()) if accs else 0.0
     if was_training:
         model.train()
     return met
@@ -801,6 +865,27 @@ def build_parser() -> argparse.ArgumentParser:
                    help="v6 ④: 隣接何層で同一 Expert プールを共有するか (既定 0=off, 例 2)")
     p.add_argument("--moe-router-momentum", type=float, default=None,
                    help="v6 ⑤: 直前トークンの routing 確率を混ぜる Momentum Router の係数 (0=off, 例 0.5)")
+    # ---------------- v7 ----------------
+    p.add_argument("--eval-file", default=None,
+                   help="v7: 固定 eval 窓 (.pt) を読み込んで 100%% 同一バッチで評価 (バージョン間比較用)")
+    p.add_argument("--save-eval-windows", default=None,
+                   help="v7: 評価用トークン窓を .pt に固定保存し、この実行からその窓で評価")
+    p.add_argument("--dynamic-batch", action="store_true",
+                   help="v7: 動的バッチスケジュール (前半は小バッチで optimizer step を稼ぎ、後半は大バッチで安定収束)")
+    p.add_argument("--dynamic-batch-first", type=int, default=16,
+                   help="v7: 前半の micro_batch (既定 16。--micro-batch より大きければ丸める)")
+    p.add_argument("--dynamic-batch-second", type=int, default=0,
+                   help="v7: 後半の micro_batch (0 なら --micro-batch を使う)")
+    p.add_argument("--dynamic-batch-switch-frac", type=float, default=0.55,
+                   help="v7: 前半→後半の切替 progress (elapsed/time_limit、既定 0.55)")
+    p.add_argument("--router-bias-schedule", default="off", choices=["off", "linear"],
+                   help="v7: aux-free router bias 更新率のスケジュール (off=一定, linear=序盤強め→終盤減衰)")
+    p.add_argument("--router-bias-start-mult", type=float, default=2.5,
+                   help="v7: linear の序盤倍率 (既定 2.5)")
+    p.add_argument("--router-bias-end-mult", type=float, default=0.35,
+                   help="v7: linear の終盤倍率 (既定 0.35)")
+    p.add_argument("--mtp-steps", type=int, default=None,
+                   help="v7: 多段 MTP の段数 (1=従来と同一・既存チェックポイント互換, 2〜4 で多段自己投機)")
     return p
 
 # ---------------------------------------------------------------------------
@@ -923,6 +1008,8 @@ def main(argv=None):
             overrides["moe_shared_bank_size"] = args.moe_shared_bank_size
         if args.moe_router_momentum is not None:
             overrides["moe_router_momentum"] = args.moe_router_momentum
+        if args.mtp_steps is not None:
+            overrides["mtp_steps"] = int(args.mtp_steps)
         cfg = cfg.with_overrides(**overrides)
         if is_tpu and moe_mode_resolved != "capacity":
             log("[注意] --backend tpu では --moe-mode capacity を推奨します (sparse は動的 shape)")
@@ -1219,16 +1306,33 @@ def main(argv=None):
                 diff_sampler = None
         difficulty_active = ((diff_sampler is not None)
                              or (mixer is not None and getattr(mixer, "difficulty_sampling", False)))
+        # ---- v7 動的バッチスケジュール: 前半 (progress<switch_frac) は小バッチ → 後半は大バッチ ----
+        dynamic_batch_on = bool(args.dynamic_batch)
+        dyn_first = int(args.micro_batch)
+        dyn_second = int(args.micro_batch)
+        if dynamic_batch_on:
+            dyn_second = int(args.micro_batch) if int(args.dynamic_batch_second or 0) <= 0 else int(args.dynamic_batch_second)
+            dyn_first = max(1, min(int(args.dynamic_batch_first), dyn_second))
+            if dyn_first >= dyn_second:
+                dynamic_batch_on = False
+            else:
+                log(f"  dynamic-batch : on 前半 micro_batch={dyn_first} → 後半 {dyn_second} "
+                    f"(switch progress={float(args.dynamic_batch_switch_frac):.2f})")
         prefetch = None
+        prefetch_first = None
         prefetch_on = (args.data_prefetch == "on"
                        or (args.data_prefetch == "auto" and device.type == "cuda"))
         if prefetch_on and mixer is None and not prog_stages:
             try:
                 prefetch = PrefetchSampler(diff_sampler or sampler, args.micro_batch, device, depth=2)
                 log(f"  data-prefetch : on (depth=2 -> {prefetch.sampler.describe()})")
+                if dynamic_batch_on and dyn_first != int(args.micro_batch):
+                    prefetch_first = PrefetchSampler(diff_sampler or sampler, dyn_first, device, depth=2)
             except Exception as e:  # noqa: BLE001
                 log(f"  [data-prefetch] 初期化に失敗したため無効化: {e}")
                 prefetch = None
+                prefetch_first = None
+        prefetchers = [pf for pf in (prefetch, prefetch_first) if pf is not None]
         if prog_stages:
             log(f"  progressive   : seq_len stages = {prog_stages} (base {args.seq_len})")
         avg_seq = (sum(prog_stages) / len(prog_stages)) if prog_stages else float(args.seq_len)
@@ -1240,8 +1344,9 @@ def main(argv=None):
             """通常経路のサンプリング (mixer / difficulty / prefetch / 基本サンプラーの順に選択)。"""
             if mixer is not None:
                 return mixer.sample(n, dev)
-            if prefetch is not None and int(n) == args.micro_batch:
-                return prefetch.sample(int(n), dev)
+            for pf in prefetchers:
+                if int(n) == pf.batch_size:
+                    return pf.sample(int(n), dev)
             if diff_sampler is not None:
                 return diff_sampler.sample(int(n), dev)
             return sampler.sample(int(n), dev)
@@ -1367,13 +1472,38 @@ def main(argv=None):
 
         w_end = (float(args.mtp_weight_end) if args.mtp_weight_end is not None
                  else float(cfg.mtp_loss_weight_final))
+        # ---- v7 固定 eval 窓: --eval-file で読み込む / --save-eval-windows で保存して使う ----
+        ev_ids = ev_labels = None
+        fixed_eval_info = None
+        if args.eval_file:
+            from kouun.eval_windows import load_eval_windows, describe_eval_windows, eval_windows_sha
+            ew = load_eval_windows(args.eval_file)
+            ev_ids = ew["ids"].to(device)
+            ev_labels = ew["labels"].to(device)
+            fixed_eval_info = {"source": "file", "file": str(args.eval_file),
+                               "meta": ew.get("meta", {}), "sha": eval_windows_sha(ew)}
+            log(f"[eval] 固定 eval 窓を読み込み: {describe_eval_windows(ew)} file={args.eval_file}")
+        elif args.save_eval_windows:
+            from kouun.eval_windows import (make_eval_windows, save_eval_windows,
+                                            describe_eval_windows, eval_windows_sha)
+            ew = make_eval_windows(flat, args.seq_len, args.eval_batch, seed=args.seed,
+                                   bos_id=cfg.bos_token_id)
+            ev_ids = ew["ids"].to(device)
+            ev_labels = ew["labels"].to(device)
+            fixed_eval_info = {"source": "saved", "file": str(args.save_eval_windows),
+                               "meta": ew.get("meta", {}), "sha": eval_windows_sha(ew)}
+            if is_main:
+                save_eval_windows(args.save_eval_windows, ew)
+                log(f"[eval] 固定 eval 窓を保存して使用: {describe_eval_windows(ew)} → {args.save_eval_windows}")
         initial_eval = None
         if is_main:
-            ev_ids, ev_labels = eval_sampler.sample(args.eval_batch, device)
+            if ev_ids is None:
+                ev_ids, ev_labels = eval_sampler.sample(args.eval_batch, device)
+                fixed_eval_info = {"source": "sampled", "file": None, "meta": None, "sha": None}
             initial_eval = evaluate_loss(base_model, ev_ids, ev_labels, device, compute_dtype, w_end,
                                          z_loss=args.z_loss, chunk_size=args.ce_chunk_size,
                                          boundary_mask=boundary_mask_on)
-            log(f"[eval] 学習前 (固定 eval {args.eval_batch}x{args.seq_len}): "
+            log(f"[eval] 学習前 (固定 eval {int(ev_ids.shape[0])}x{int(ev_ids.shape[1])}): "
                 f"lm={initial_eval['lm_loss']:.4f} mtp={initial_eval['mtp_loss']:.4f} "
                 f"(lm_top1={initial_eval['lm_top1_acc']:.3f}, mtp_top1={initial_eval['mtp_top1_acc']:.3f})")
         if is_dist:
@@ -1463,6 +1593,15 @@ def main(argv=None):
                 "moe_dynamic_topk": bool(getattr(cfg, "moe_dynamic_topk", False)),
                 "moe_shared_bank_size": int(getattr(cfg, "moe_shared_bank_size", 0)),
                 "moe_router_momentum": float(getattr(cfg, "moe_router_momentum", 0.0)),
+                # ---- v7 ----
+                "mtp_steps": int(getattr(cfg, "mtp_steps", 1)),
+                "dynamic_batch": bool(dynamic_batch_on),
+                "dynamic_batch_first": int(dyn_first), "dynamic_batch_second": int(dyn_second),
+                "dynamic_batch_switch_frac": float(args.dynamic_batch_switch_frac),
+                "router_bias_schedule": str(args.router_bias_schedule),
+                "router_bias_start_mult": float(args.router_bias_start_mult),
+                "router_bias_end_mult": float(args.router_bias_end_mult),
+                "eval_windows": fixed_eval_info,
             },
             "data": {"corpus_tokens": int(flat.size), "tokenizer_vocab_size": tokenizer_vocab,
                      "vocab_size_embedding": cfg.vocab_size},
@@ -1655,6 +1794,9 @@ def main(argv=None):
                 f"z_loss={args.z_loss} head={cfg.head_mode} router={cfg.moe_router}")
 
         active_seq_len = int(args.seq_len)
+        active_micro_batch = dyn_first if dynamic_batch_on else int(args.micro_batch)
+        if dynamic_batch_on:
+            log(f"[dynamic-batch] 開始: micro_batch={active_micro_batch} (後半 {dyn_second} へ切替 progress={args.dynamic_batch_switch_frac:.2f})")
         for step in range(start_step, steps_cap):
             optimizer.zero_grad(set_to_none=True)
             elapsed_now = time.time() - t_start
@@ -1665,6 +1807,25 @@ def main(argv=None):
             else:
                 progress_now = max(step / max(1, args.steps - 1), elapsed_frac or 0.0)
             progress_now = min(max(progress_now, 0.0), 1.0)
+            # ---- v7 動的バッチスケジュール (DDP 全 rank 一致: 小→大は全員が切替点を越えてから) ----
+            mb_now = int(args.micro_batch)
+            if dynamic_batch_on:
+                small_local = progress_now < float(args.dynamic_batch_switch_frac)
+                if is_dist:
+                    fl = torch.tensor(1 if small_local else 0, device=device)
+                    dist.all_reduce(fl, op=dist.ReduceOp.MAX)
+                    small_local = bool(fl.item() > 0)
+                mb_now = dyn_first if small_local else dyn_second
+                if mb_now != active_micro_batch:
+                    log(f"[dynamic-batch] step {step} (progress={progress_now:.2f}): micro_batch {active_micro_batch} -> {mb_now}")
+                    active_micro_batch = mb_now
+            # ---- v7 router bias 更新率 (序盤強め→終盤減衰) ----
+            if args.router_bias_schedule == "linear":
+                bias_rate_now = router_bias_update_rate_at(
+                    progress_now, cfg.router_bias_update_rate,
+                    args.router_bias_start_mult, args.router_bias_end_mult)
+            else:
+                bias_rate_now = float(cfg.router_bias_update_rate)
             w = mtp_loss_weight(step, args.steps, cfg.mtp_loss_weight_initial, w_end, progress=progress_now)
             # ---- v6 Progressive SeqLen: 進行度に応じて窓長を段階的に伸ばす ----
             cur_seq_len = int(args.seq_len)
@@ -1695,46 +1856,46 @@ def main(argv=None):
             loss_finite_t = torch.ones((), dtype=torch.bool, device=device)
 
             for micro in range(args.grad_accum):
-                primary_n = args.micro_batch
+                primary_n = mb_now
                 if sft_phase and sft_sampler is not None:
                     sft_ratio_eff = args.sft_ratio
                     if mixer is not None and getattr(mixer, "curriculum", False):
                         sft_ratio_eff = max(sft_ratio_eff, 0.8)   # 後半は SFT 80%
-                    nb = max(0, min(args.micro_batch, int(round(args.micro_batch * sft_ratio_eff))))
-                    if nb >= args.micro_batch:
-                        ids, labels = sft_sampler.sample(args.micro_batch, device)
+                    nb = max(0, min(mb_now, int(round(mb_now * sft_ratio_eff))))
+                    if nb >= mb_now:
+                        ids, labels = sft_sampler.sample(mb_now, device)
                         primary_n = 0
                     elif nb > 0:
-                        ids_m, labels_m = _primary_sample(args.micro_batch - nb, device)
+                        ids_m, labels_m = _primary_sample(mb_now - nb, device)
                         ids_s, labels_s = sft_sampler.sample(nb, device)
                         ids = torch.cat([ids_m, ids_s], dim=0)
                         labels = torch.cat([labels_m, labels_s], dim=0)
-                        primary_n = args.micro_batch - nb
+                        primary_n = mb_now - nb
                     else:
-                        ids, labels = _primary_sample(args.micro_batch, device)
-                        primary_n = args.micro_batch
+                        ids, labels = _primary_sample(mb_now, device)
+                        primary_n = mb_now
                 elif mixer is not None:
-                    ids, labels = mixer.sample(args.micro_batch, device)
-                    primary_n = args.micro_batch
+                    ids, labels = mixer.sample(mb_now, device)
+                    primary_n = mb_now
                 elif final_phase:
-                    nb = max(0, min(args.micro_batch, int(round(args.micro_batch * args.final_mix_ratio))))
-                    if nb >= args.micro_batch:
-                        ids, labels = boost_sampler.sample(args.micro_batch, device)
+                    nb = max(0, min(mb_now, int(round(mb_now * args.final_mix_ratio))))
+                    if nb >= mb_now:
+                        ids, labels = boost_sampler.sample(mb_now, device)
                         primary_n = 0
                     elif nb > 0:
-                        ids_m, labels_m = _primary_sample(args.micro_batch - nb, device)
+                        ids_m, labels_m = _primary_sample(mb_now - nb, device)
                         ids_b, labels_b = boost_sampler.sample(nb, device)
                         ids = torch.cat([ids_m, ids_b], dim=0)
                         labels = torch.cat([labels_m, labels_b], dim=0)
-                        primary_n = args.micro_batch - nb
+                        primary_n = mb_now - nb
                     else:
-                        ids, labels = _primary_sample(args.micro_batch, device)
-                        primary_n = args.micro_batch
+                        ids, labels = _primary_sample(mb_now, device)
+                        primary_n = mb_now
                 else:
-                    ids, labels = _primary_sample(args.micro_batch, device)
-                    primary_n = args.micro_batch
-                tokens_seen += args.micro_batch * cur_seq_len * world_size
-                step_tokens += args.micro_batch * cur_seq_len * world_size
+                    ids, labels = _primary_sample(mb_now, device)
+                    primary_n = mb_now
+                tokens_seen += mb_now * cur_seq_len * world_size
+                step_tokens += mb_now * cur_seq_len * world_size
                 # ---- v5 ⑥ 文書境界 ID / ③ 回答重み / ⑤ Unlikelihood マスク ----
                 doc_ids = doc_ids_from_tokens(ids, bos_id=cfg.bos_token_id) if boundary_mask_on else None
                 loss_weights = None
@@ -1836,7 +1997,7 @@ def main(argv=None):
                 continue
 
             # --- aux-loss-free router bias 更新 (全層の負荷統計を 1 回の all_reduce にまとめる) ---
-            base_model.update_router_bias(cfg.router_bias_update_rate, sync_dist=is_dist)
+            base_model.update_router_bias(bias_rate_now, sync_dist=is_dist)
             moe_mods = base_model.moe_modules()
             if moe_mods:
                 all_bias = torch.cat([m.router.e_score_correction_bias.detach() for m in moe_mods])
@@ -1928,6 +2089,8 @@ def main(argv=None):
                 "seq_len": int(cur_seq_len),
                 "unlikelihood_weight_now": float(ul_weight_now),
                 "curriculum_stage": (mixer.last_stage if (mixer is not None and getattr(mixer, "curriculum", False)) else None),
+                "micro_batch": int(mb_now),
+                "router_bias_rate": float(bias_rate_now),
             })
             if is_main and logger is not None:
                 logger.log(row)
@@ -2093,6 +2256,13 @@ def main(argv=None):
                             "moe_dynamic_topk": bool(getattr(cfg, "moe_dynamic_topk", False)),
                             "moe_shared_bank_size": int(getattr(cfg, "moe_shared_bank_size", 0)),
                             "moe_router_momentum": float(getattr(cfg, "moe_router_momentum", 0.0)),
+                            "mtp_steps": int(getattr(cfg, "mtp_steps", 1)),
+                            "dynamic_batch": bool(dynamic_batch_on),
+                            "dynamic_batch_first": int(dyn_first),
+                            "dynamic_batch_second": int(dyn_second),
+                            "dynamic_batch_switch_frac": float(args.dynamic_batch_switch_frac),
+                            "router_bias_schedule": str(args.router_bias_schedule),
+                            "eval_windows": fixed_eval_info,
                             "compile_active": bool(compile_used),
                             "engram_stats": (base_model.engram.last_stats if getattr(base_model, "engram", None) is not None else None)})
         if is_dist:
@@ -2108,11 +2278,11 @@ def main(argv=None):
             print(f"\n対話テスト: python scripts/chat.py --bundle {out_dir}")
 
     finally:
-        try:
-            if prefetch is not None:
-                prefetch.close()
-        except Exception:  # noqa: BLE001
-            pass
+        for pf in (prefetchers if "prefetchers" in locals() else []):
+            try:
+                pf.close()
+            except Exception:  # noqa: BLE001
+                pass
         if is_dist and dist.is_available() and dist.is_initialized():
             try:
                 dist.destroy_process_group()

@@ -930,6 +930,119 @@ class DeepSeekMoE(nn.Module):
 
         return out.reshape(B, T, D).to(x.dtype)
 
+    # ------------------------------------------------------------ v7 speed path
+    @staticmethod
+    def _acc(ctx: dict, key: str, value: torch.Tensor) -> None:
+        acc = ctx.setdefault("acc", {})
+        v = value.detach().float().sum()
+        acc[key] = acc[key] + v if key in acc else v
+
+    def forward_speed(self, x: torch.Tensor, ctx: dict) -> torch.Tensor:
+        """v7 推論専用の軽量ルーティング経路（Cross-Layer Router Reuse + Dynamic Top-K k=0/1/2）。
+
+        - Cross-Layer Router Reuse: 直前層の routing 入力 (norm2(x)) と現在の入力のコサイン類似度が
+          ``speed.router_reuse_cos`` 以上なら、前層の routing 候補・重みをそのまま再利用し、
+          router のスコア計算と top-k 選択を省く。
+        - Dynamic Top-K (推論時): 正規化 top-1 重みが ``k0_conf_thr`` 以上なら routed expert を
+          k=0（shared expert のみ）でスキップ、``k1_conf_thr`` 以上なら k=1、それ以外は k=2。
+        - ルーティング候補を保存するので、層をまたいで同じトークンの再利用ができる。
+
+        学習経路 (``forward``) とは分離されており、既定では一切呼ばれない。
+        """
+        B, T, D = x.shape
+        N = B * T
+        flat = x.reshape(N, D)
+        speed = ctx["speed"]
+        reuse_cos = speed.router_reuse_cos
+        dynk = bool(getattr(speed, "infer_dynamic_k", False))
+        k_max = 2 if self.top_k >= 2 else self.top_k
+
+        cur_dir = None
+        reuse_mask = None
+        if reuse_cos is not None:
+            cur_dir = F.normalize(flat.float(), dim=-1, eps=1e-6)
+            prev_dir = ctx.get("prev_dir")
+            if prev_dir is not None and prev_dir.shape == cur_dir.shape:
+                cos = (cur_dir * prev_dir).sum(dim=-1)
+                mask = cos >= float(reuse_cos)
+                if bool(mask.any()):
+                    reuse_mask = mask
+
+        idx_full = torch.zeros(N, k_max, dtype=torch.long, device=flat.device)
+        w_full = torch.zeros(N, k_max, dtype=torch.float32, device=flat.device)
+        have_route = torch.zeros(N, dtype=torch.bool, device=flat.device)
+        if reuse_mask is not None and ctx.get("prev_idx") is not None:
+            pi = ctx["prev_idx"].to(idx_full.device)
+            pw = ctx["prev_w"].to(w_full.device)
+            idx_full[reuse_mask] = pi[reuse_mask][:, :k_max]
+            w_full[reuse_mask] = pw[reuse_mask][:, :k_max]
+            have_route = have_route | reuse_mask
+            self._acc(ctx, "router_reused", reuse_mask.float())
+        need = ~have_route
+        if bool(need.any()):
+            rows = torch.nonzero(need, as_tuple=False).squeeze(-1)
+            sub = flat.index_select(0, rows)
+            scores = self.router.scores(sub)                       # 再利用分はスコア計算を省く
+            si, sw = self.router.select_from_scores(scores, k=k_max)
+            idx_full[rows] = si
+            w_full[rows] = sw.float()
+
+        # ---- Dynamic Top-K (k=0/1/2): 確信度の高いトークンは routed expert を間引く ----
+        keep_slots = torch.ones(N, k_max, dtype=torch.bool, device=flat.device)
+        if dynk:
+            conf = w_full[:, 0]
+            k0 = conf >= float(speed.k0_conf_thr)
+            k1 = (~k0) & (conf >= float(speed.k1_conf_thr))
+            k2 = ~(k0 | k1)
+            keep_slots.zero_()
+            keep_slots[:, 0] = ~k0
+            if k_max >= 2:
+                # slot 1 は top_k>=2 のときだけ。k=2 トークンは 2 スロットとも使う。
+                keep_slots[:, 1] = k2
+            self._acc(ctx, "k_zero", k0.float())
+            self._acc(ctx, "k_one", (k1 & (k_max == 1)).float() + (k1 & (k_max >= 2)).float())
+            self._acc(ctx, "k_two", (k2 & (k_max >= 2)).float())
+
+        out = self.shared_experts(flat)
+        if k_max >= 2:
+            tok_ids = torch.arange(N, device=flat.device).unsqueeze(1).expand(N, k_max)
+        else:
+            tok_ids = torch.arange(N, device=flat.device).unsqueeze(1)
+        valid = keep_slots.clone()
+        if k_max >= 2:
+            valid[:, 1] = valid[:, 1] & keep_slots[:, 0]   # slot0 が無効なら slot1 も無効 (k=0)
+        sel_tok = tok_ids[valid]
+        if sel_tok.numel() > 0:
+            sel_exp = idx_full[valid]
+            sel_w = w_full[valid]
+            if flat.device.type == "cpu":
+                # CPU: expert ごとにまとめて実行 (N が大きくても gather bmm より速い)
+                order, _e_sorted, _pos, counts = _group_sort(sel_exp, sel_w, self.n_routed)
+                counts_list = counts.tolist()
+                routed_acc = flat.new_zeros(N, D).to(flat.dtype)
+                off = 0
+                for e, c in enumerate(counts_list):
+                    c = int(c)
+                    if c == 0:
+                        continue
+                    a_idx = order[off:off + c]
+                    tok_e = sel_tok[a_idx]
+                    y = self.experts.expert_forward(e, flat.index_select(0, tok_e))
+                    w_e = sel_w[a_idx].to(y.dtype).unsqueeze(-1)
+                    routed_acc = routed_acc.index_add(0, tok_e, (y * w_e).to(routed_acc.dtype))
+                    off += c
+                routed = routed_acc
+            else:
+                routed = self._dynamic_dispatch_assign(flat, sel_tok, sel_exp, sel_w, N, D)
+            out = out + routed
+
+        # 次層用の routing 文脈を保存
+        if cur_dir is not None:
+            ctx["prev_dir"] = cur_dir.detach()
+        ctx["prev_idx"] = idx_full.detach()
+        ctx["prev_w"] = w_full.detach()
+        return out.reshape(B, T, D).to(x.dtype)
+
     @torch.no_grad()
     def update_router_bias(self, update_rate: Optional[float] = None, sync_dist: bool = False):
         """学習ループの backward 後に呼ぶ: FP32 router bias をオンライン更新。

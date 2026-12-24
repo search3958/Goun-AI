@@ -106,8 +106,10 @@ class KouunConfig:
     controller_easy_thr: float = 0.35   # sigmoid 難易度 < これで Easy (Top-1)
     controller_hard_thr: float = 0.65   # sigmoid 難易度 > これで Hard (Top-k+1)
 
-    # ---- MTP (DeepSeek-V3 方式・逐次 1 段) ----
+    # ---- MTP (DeepSeek-V3 方式・逐次 1 段 / v7: mtp_steps で 2〜4 段に拡張) ----
     mtp_stages: int = 1
+    # v7: MTP の予測段数 (1=従来の 1 段と同じ重み構造・既存チェックポイント互換, 2〜4 で多段自己投機)
+    mtp_steps: int = 1
     mtp_loss_weight_initial: float = 0.3
     mtp_loss_weight_final: float = 0.1
     mtp_ff: Optional[int] = None       # None → expert_ff * (1 + top_k)
@@ -154,7 +156,9 @@ class KouunConfig:
             if self.top_k < 1 or self.top_k > self.n_routed_experts:
                 errs.append("top_k out of range")
         if self.mtp_stages not in (0, 1):
-            errs.append("mtp_stages must be 0 or 1 (逐次 1 段)")
+            errs.append("mtp_stages must be 0 or 1 (逐次 MTP の有効/無効; 段数は mtp_steps で指定)")
+        if int(self.mtp_steps) not in (1, 2, 3, 4):
+            errs.append("mtp_steps must be 1..4 (v7 多段 MTP)")
         if self.moe_mode not in ("sparse", "capacity", "lora"):
             errs.append(f"moe_mode must be 'sparse', 'capacity' or 'lora' (got {self.moe_mode!r})")
         if self.ssm_mode not in ("mamba2", "mamba3", "kda"):
@@ -311,7 +315,7 @@ class KouunConfig:
             f"q/kv={self.n_q_heads}/{self.n_kv_heads}x{self.head_dim}, "
             f"moe={self.n_routed_experts}+{self.n_shared_experts} top{self.top_k} ff={self.expert_ff} "
             f"groups={self.n_expert_groups}/top{self.top_k_groups}, "
-            f"mtp={self.mtp_stages} (w {self.mtp_loss_weight_initial}->{self.mtp_loss_weight_final}), "
+            f"mtp={self.mtp_stages}x{int(self.mtp_steps)} (w {self.mtp_loss_weight_initial}->{self.mtp_loss_weight_final}), "
             f"vocab={self.vocab_size})"
         )
 

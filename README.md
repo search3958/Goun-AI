@@ -1032,3 +1032,59 @@ python scripts/eval_suite.py --bundle outputs/kouun-0.1b \
   - Apple Silicon 実機 MLX (`kouun/mlx_model.py` / `chat_mlx.py` / `export_mlx.py --quantize int4`) の数値一致・M2 Pro tok/s（目標 3,000+ tok/s）は **未計測**（Linux sandbox に MLX なし）。
   - Kaggle T4×2 実走（10分プリセット・DDP・fused AdamW・torch.compile 実行時 fallback・CUDA での difficulty sampling / prefetch）は **未実施**（ローカル CPU 検証のみ）。
   - 外部 HF データセット 4 ソースは API と実 row で実在・ライセンス・非 gated を確認済みだが、大規模ダウンロードしての学習は未実施。
+
+---
+
+## 10. v7 アップデート（高密度データ・動的バッチ・MoE改善・純アルゴリズム高速化）
+
+すべてハードウェア依存ゼロ・`--ten-min` 10 分厳守設計。既定はすべて従来と互換（既存チェックポイントそのまま）。
+
+### 10-1. データ: 徹底掃除 + 超高密度 SFT + 固定 eval 窓
+
+- **徹底掃除** (`kouun/dedup.py` `v7_clean_document`, `scripts/prepare_corpus.py --v7-clean` 既定 on):
+  超長文カット（既定 12000 字）/ 記号羅列・装飾線の除去 / 文字化け文書の破棄 / 反復行の除去（同一行 2 回まで・反復だらけの文書は破棄）/ 硬すぎる文語比率の抑制。
+- **超高密度 SFT** (`scripts/build_v7_dense_sft.py`, `prepare_sft.py --include-v7-dense` 既定 on で自動統合):
+  3,618 件 = 基礎知識 QA 1,008（国・首都・都道府県・化学式・元素・科学/歴史/文化・用語定義・言い回しバリエーション）
+  + 数学過程 1,762（四則・括弧・分数・小数・割合・一次方程式・数列・文章題をルールベースで正確生成）
+  + 挨拶/雑談 258 + Abstention 156 + 形式タスク 84（要約/箇条書き/言い換え/タグ）+ 対訳 350（日英 340・韓中 10）。
+- **固定 eval 窓** (`kouun/eval_windows.py`): `--save-eval-windows eval/fixed_eval_windows.pt` で評価用トークン窓を固定保存し、
+  以後 `--eval-file eval/fixed_eval_windows.pt` で **100% 同一バッチ比較**（コーパスが変わっても同じ窓）。`training_log.json` の
+  `hyperparameters.eval_windows.sha` に指紋を記録。
+
+### 10-2. 学習ボトルネック解消
+
+- **動的バッチ** (`--dynamic-batch`, `--dynamic-batch-first 16`, `--dynamic-batch-switch-frac 0.55`):
+  `progress = elapsed/time_limit` の前半は micro_batch=16 で optimizer step 数を稼ぎ、55% 以降は 32 で安定収束。
+  DDP は all_reduce で全 rank 一致。OOM 降格（24→16）でも `first=min(16, micro_batch)` で安全。`--ten-min` で既定 on。
+- **aux-free router bias スケジュール** (`--router-bias-schedule linear`, `--router-bias-start-mult 2.5`, `--router-bias-end-mult 0.35`):
+  更新率を序盤強め→終盤減衰させ、短ランでも一部 Expert が遊ばないよう追従を改善。`--ten-min` で既定 on。
+- **永続データセットキャッシュ** (`--dataset-cache <dir>` / `--export-cache-dir <dir>`):
+  読み専用キャッシュから corpus / sft / tokenizer / eval_windows.pt を数秒でリンク/コピーし前処理を丸ごとスキップ。
+
+### 10-3. 純アルゴリズム高速化（推論・すべて既定 off のフラグ切替）
+
+| 機能 | 場所 | 使い方 |
+|---|---|---|
+| Prompt Lookup Decoding | `kouun/generate.py` (`generate_cached(..., prompt_lookup=True)`) | プロンプト＋生成済みの n-gram 一致から 2〜4 トークン下書き → 1 forward で検証・確定。greedy と完全一致 |
+| 多段 MTP | `config.mtp_steps=1..4`, `kouun/model.py`, `generate_speculative`, `--mtp-steps` | 段 d が token_{t+2+d} を予測。既定 1 段は従来 key (`mtp.*`) 互換、2 段以上は `mtp.{d}.*` |
+| Adaptive Early Exit | `SpeedOptions(early_exit_margin=...)` (`kouun/accel.py` + `forward_with_cache`) | top1-top2 マージン高 → 残り層を飛躍。深い層ほど大胆。KV/SSM は state-only 更新で整合 |
+| Margin-Driven MoD | `SpeedOptions(mod_threshold=...)` | 前層の残差変化量（\|\|Δ\|\|/\|\|x\|\|）が小さいトークンは中間層の Attention/Expert をスキップ |
+| 2 段階層 lm_head | `TwoStageLMHead` / `attach_two_stage_head` / `SpeedOptions(two_stage_lm_head=True)` | 球面 k-means で代表 256 クラスタ → 上位クラスタ内だけ本計算。`scripts/export_two_stage_head.py` で保存可 |
+| Cross-Layer Router Reuse | `SpeedOptions(router_reuse_cos=...)` | 前層 routing 入力とのコサイン類似度が高いトークンは前層 routing を再利用 |
+| Dynamic Top-K (k=0/1/2) | `SpeedOptions(infer_dynamic_k=True, k0_conf_thr=0.85, k1_conf_thr=0.62)` | 確信度の高いトークンは routed expert を k=0（shared のみ）/ k=1 に間引き |
+
+`SpeedOptions` は `generate_cached(..., speed=SpeedOptions(...))` か `model.set_speed_options(...)` で有効化。統計は `model.last_speed_stats`。
+
+### 10-4. v7 ベンチ (`scripts/bench_v7.py` → `eval/bench_v7_cpu.json`)
+
+```bash
+python scripts/bench_v7.py --out eval/bench_v7_cpu.json
+```
+
+`--ten-min` の既定: `--dynamic-batch`（16→32）+ `--router-bias-schedule linear` + `--save-eval-windows outputs/kouun-0.1b/fixed_eval_windows.pt`
+（キャッシュに `eval_windows.pt` があれば `--eval-file` で読み込み）+ `--include-v7-dense`。
+
+### 10-5. v7 テスト
+
+`tests/test_v7_features.py`（30 テスト）: 高密度データ・掃除・固定 eval 窓・動的バッチ・bias スケジュール・Prompt Lookup 一致・
+2 段 lm_head 精度/速度・Early Exit/MoD・Router Reuse・k=0/1/2・多段 MTP・kaggle スクリプトの v7 フラグ。

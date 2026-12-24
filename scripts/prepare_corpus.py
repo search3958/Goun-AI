@@ -611,7 +611,8 @@ def build_plan(profile: str, selected: List[str], scale: float = 1.0,
 
 def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = None,
                  min_chars: int = 20, dry_run: bool = False, retries: int = 1,
-                 verbose: bool = True, dedup_filter: Any = None) -> Dict[str, Any]:
+                 verbose: bool = True, dedup_filter: Any = None,
+                 v7_clean: bool = True, v7_max_chars: int = 12000) -> Dict[str, Any]:
     """1 ソースをストリーミング取得して {name}.jsonl に書く。例外は dict で返す。
 
     ``dedup_filter`` (kouun.dedup.NearDuplicateFilter) を渡すと、完全重複・
@@ -637,6 +638,8 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
         "error": None,
         "duration_s": 0.0,
         "dedup_skipped": {"short_or_noise": 0, "exact_duplicates": 0, "near_duplicates": 0},
+        "v7_cleaned": {"enabled": bool(v7_clean), "dropped": 0, "reasons": {},
+                       "cut_long": 0, "noise_lines": 0, "repeat_lines": 0},
     }
     if dry_run:
         return result
@@ -648,6 +651,8 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
     skipped_near = 0
     nbytes = 0
     nchars = 0
+    v7_stats = {"enabled": bool(v7_clean), "dropped": 0, "reasons": {},
+                "cut_long": 0, "noise_lines": 0, "repeat_lines": 0}
     status = "exhausted"      # データセットを最後まで読み切った
     err: Optional[str] = None
     ds = None
@@ -676,6 +681,18 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
                         text = clean_code_text(text)
                     # v6.1: 「もちろんです。」等の低情報量な定型先頭句を整える (本文が続く場合だけ)
                     text = strip_filler_prefix(text)
+                    # v7: 徹底掃除 (超長文カット / 記号羅列 / 文字化け / 反復行 / 硬すぎる文語の抑制)
+                    if v7_clean and text:
+                        from kouun.dedup import v7_clean_document
+                        text, v7_info = v7_clean_document(text, max_chars=int(v7_max_chars), min_chars=0)
+                        v7_stats["cut_long"] += int(bool(v7_info.cut_long))
+                        v7_stats["noise_lines"] += int(v7_info.noise_lines)
+                        v7_stats["repeat_lines"] += int(v7_info.repeat_lines)
+                        if v7_info.dropped:
+                            v7_stats["dropped"] += 1
+                            r = str(v7_info.reason or "dropped")
+                            v7_stats["reasons"][r] = int(v7_stats["reasons"].get(r, 0)) + 1
+                            continue
                     if not text or len(text) < min_chars:
                         skipped_short += 1
                         continue
@@ -719,6 +736,7 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
         "duration_s": round(time.time() - t0, 2),
         "dedup_skipped": {"short_or_noise": skipped_short, "exact_duplicates": skipped_exact,
                           "near_duplicates": skipped_near},
+        "v7_cleaned": v7_stats,
     })
     if verbose:
         msg = f"[{name}] {status}: {docs:,} docs, {nbytes / MIB:.2f} MiB, {result['duration_s']}s"
@@ -734,7 +752,8 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
                    scale: float = 1.0, max_docs: Optional[str] = None,
                    weights: Optional[str] = None, min_chars: int = 20,
                    dry_run: bool = False, retries: int = 1, verbose: bool = True,
-                   dedup: bool = True, near_dup: bool = True) -> Dict[str, Any]:
+                   dedup: bool = True, near_dup: bool = True,
+                   v7_clean: bool = True, v7_max_chars: int = 12000) -> Dict[str, Any]:
     """多ソースコーパスを取得して manifest.json を書く。manifest dict を返す。
 
     v5: ``dedup=True`` (既定) で全ソース共通の完全重複 + MinHash 近重複 + 壊れ文フィルタを通す。
@@ -766,7 +785,8 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
         try:
             res = fetch_source(p, out_dir, max_docs=per_cap, min_chars=min_chars,
                                dry_run=dry_run, retries=retries, verbose=verbose,
-                               dedup_filter=dedup_filter)
+                               dedup_filter=dedup_filter,
+                               v7_clean=v7_clean, v7_max_chars=v7_max_chars)
         except Exception as e:  # noqa: BLE001  (想定外の例外でも残りソースを続行)
             res = {
                 "name": p["name"], "dataset": p["dataset"], "config": p.get("config"),
@@ -793,6 +813,7 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
             "enabled": bool(dedup), "near_dup": bool(near_dup and dedup),
             "stats": (dedup_filter.stats.as_dict() if dedup_filter is not None else None),
         },
+        "v7_clean": {"enabled": bool(v7_clean), "max_chars": int(v7_max_chars)},
         "total_target_bytes": sum(p["target_bytes"] for p in plan),
         "total_docs": sum(s["docs"] for s in sources_out),
         "total_bytes": sum(s["bytes"] for s in sources_out),
@@ -834,6 +855,10 @@ def main(argv=None) -> int:
                    help="v5 データ純化: 正規化テキスト完全重複 + Shingle 近重複 + 壊れ文ノイズを除外 (既定 on)")
     p.add_argument("--near-dup", action=argparse.BooleanOptionalAction, default=True,
                    help="Shingle (n-gram ハッシュ) MinHash の近重複排除も行う (既定 on)")
+    p.add_argument("--v7-clean", action=argparse.BooleanOptionalAction, default=True,
+                   help="v7 徹底掃除: 超長文カット・記号羅列/文字化け/反復行除去・硬すぎる文語比率の抑制 (既定 on)")
+    p.add_argument("--v7-max-chars", type=int, default=12000,
+                   help="v7 徹底掃除の 1 文書あたり最大文字数 (超長文はここでカット, 既定 12000)")
     p.add_argument("--dry-run", action="store_true",
                    help="取得せずに計画（ソース・ライセンス・予算）と manifest だけ出力")
     p.add_argument("--retries", type=int, default=1, help="ソース読込失敗時の再試行回数 (既定 1)")
@@ -845,6 +870,7 @@ def main(argv=None) -> int:
         max_docs=args.max_docs, weights=args.weights, min_chars=args.min_chars,
         dry_run=args.dry_run, retries=args.retries, verbose=not args.quiet,
         dedup=args.dedup, near_dup=args.near_dup,
+        v7_clean=args.v7_clean, v7_max_chars=args.v7_max_chars,
     )
     return 0
 

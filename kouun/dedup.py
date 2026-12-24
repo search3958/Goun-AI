@@ -368,3 +368,216 @@ class NearDuplicateFilter:
         self.add(text)
         self.stats.kept += 1
         return True, "ok"
+
+
+# ---------------------------------------------------------------------------
+# v7: 徹底掃除 (超長文カット / 記号羅列 / 文字化け / 反復行 / 過剰な文語比率)
+# ---------------------------------------------------------------------------
+#: 文字化けの典型パターン (U+FFFD / Latin-1→UTF-8 化け / Shift_JIS 化けの断片)
+_V7_MOJIBAKE_RE = re.compile(r"\ufffd|Ã[\x80-\xbf]|Â[\x80-\xbf]|ðŸ|â€|ã[\x80-\xbf]|ï»¿")
+#: 硬すぎる文語・古語の目印 (現代語と衝突しにくいものだけ。なり/よし 等は除外)
+_V7_CLASSICAL_MARKERS = (
+    "てふ", "けり", "べし", "ごとし", "すなはち", "ゐ", "ゑ", "候ふ", "まうす",
+    "御座候", "しかるに", "されども", "きこゆ", "をり", "あはれ", "いとをかし",
+)
+_V7_JP_CHAR_RE = re.compile(r"[ぁ-んァ-ヶー一-龯]")
+
+
+@dataclass
+class V7CleanInfo:
+    dropped: bool = False
+    reason: Optional[str] = None
+    cut_long: bool = False
+    noise_lines: int = 0
+    repeat_lines: int = 0
+    mojibake: bool = False
+    classical: bool = False
+    symbol_spam: bool = False
+    orig_chars: int = 0
+    chars: int = 0
+
+    def as_dict(self) -> Dict[str, object]:
+        return {
+            "dropped": self.dropped, "reason": self.reason, "cut_long": self.cut_long,
+            "noise_lines": self.noise_lines, "repeat_lines": self.repeat_lines,
+            "mojibake": self.mojibake, "classical": self.classical,
+            "symbol_spam": self.symbol_spam,
+            "orig_chars": self.orig_chars, "chars": self.chars,
+        }
+
+
+def mojibake_ratio(text: str) -> float:
+    """文字化け (U+FFFD / 典型化けパターン) のおおよその割合 (0〜1)。"""
+    if not text:
+        return 0.0
+    hits = len(_V7_MOJIBAKE_RE.findall(text))
+    return hits / float(max(1, len(text)))
+
+
+def is_mojibake_text(text: str, max_ratio: float = 0.01, max_replacement: int = 2) -> bool:
+    """文字化け文書か。U+FFFD が複数、または化けパターンの比率が高いなら True。"""
+    if not text:
+        return False
+    if text.count("\ufffd") >= int(max_replacement) and mojibake_ratio(text) >= 0.005:
+        return True
+    return mojibake_ratio(text) > float(max_ratio)
+
+
+def is_symbol_spam_line(line: str, max_symbol_ratio: float = 0.75, min_len: int = 6,
+                        max_char_run: int = 8) -> bool:
+    """記号だけの行・記号羅列の行・同じ記号の異常連続を含む行なら True。"""
+    s = str(line or "").strip()
+    if not s:
+        return False
+    non_ws = [c for c in s if not c.isspace()]
+    if not non_ws:
+        return True
+    meaningful = sum(1 for c in non_ws if _MEANINGFUL_RE.match(c))
+    if len(non_ws) >= int(min_len) and meaningful / float(len(non_ws)) < (1.0 - float(max_symbol_ratio)):
+        return True
+    # 区切り線・装飾線 (----, ====, ……, ※※※※ 等)
+    if meaningful == 0 and len(non_ws) >= 3:
+        return True
+    run = 1
+    prev = ""
+    for c in non_ws:
+        if c == prev:
+            run += 1
+            if run >= int(max_char_run) and not _MEANINGFUL_RE.match(c):
+                return True
+        else:
+            run = 1
+            prev = c
+    return False
+
+
+def classical_japanese_ratio(text: str) -> float:
+    """文語・古語の目印が日本語文字あたりどれくらい現れるか (0〜1 目安)。"""
+    if not text:
+        return 0.0
+    hits = sum(text.count(m) * len(m) for m in _V7_CLASSICAL_MARKERS)
+    if hits == 0:
+        return 0.0
+    jp = len(_V7_JP_CHAR_RE.findall(text))
+    return hits / float(max(1, jp))
+
+
+def is_classical_heavy(text: str, max_ratio: float = 0.03) -> bool:
+    """硬すぎる文語・古語の比率が高いなら True (現代日本語の学習を邪魔しないよう抑制)。"""
+    return classical_japanese_ratio(text) > float(max_ratio)
+
+
+def dedupe_repeated_lines(lines, max_line_repeats: int = 2) -> Tuple[list, int, float]:
+    """同一行の繰り返しを max_line_repeats 回までに抑える。
+
+    戻り値: (kept_lines, dropped_count, unique_ratio)
+      unique_ratio は元の非空行に対する「ユニーク行数 / 非空行数」(重複の多さを見る)。
+    """
+    kept = []
+    counts: Dict[str, int] = {}
+    orig_counts: Dict[str, int] = {}
+    dropped = 0
+    non_empty = 0
+    for ln in lines:
+        key = normalize_text(ln, lowercase=True)
+        if not key:
+            # 空行は 1 回だけ残す
+            if kept and kept[-1] == "":
+                continue
+            kept.append("")
+            continue
+        non_empty += 1
+        orig_counts[key] = orig_counts.get(key, 0) + 1
+        c = counts.get(key, 0)
+        if c >= int(max_line_repeats):
+            dropped += 1
+            continue
+        counts[key] = c + 1
+        kept.append(ln.rstrip())
+    unique_ratio = (len(orig_counts) / float(max(1, non_empty))) if non_empty else 1.0
+    return kept, dropped, unique_ratio
+
+
+def v7_clean_document(text: str, *, max_chars: int = 12000, min_chars: int = 0,
+                      max_line_repeats: int = 2, max_symbol_ratio: float = 0.72,
+                      drop_mojibake: bool = True, drop_classical: bool = True,
+                      classical_ratio_thr: float = 0.03,
+                      repeated_doc_min_lines: int = 6,
+                      repeated_doc_unique_ratio: float = 0.5) -> Tuple[str, V7CleanInfo]:
+    """v7 徹底掃除の 1 文書処理。戻り値: (cleaned_text, V7CleanInfo)。
+
+    - 超長文カット (max_chars。改行/文末の近くで切る)
+    - 記号羅列・文字化けの行を除去
+    - 反復行の除去 (同一行は max_line_repeats 回まで) / 反復だらけの文書は破棄
+    - 文字化け文書・硬すぎる文語比率の文書は破棄
+    - 記号過多の文書は破棄
+    破棄時は cleaned_text == ""。
+    """
+    info = V7CleanInfo()
+    if not isinstance(text, str) or not text.strip():
+        info.dropped = True
+        info.reason = "empty"
+        return "", info
+    info.orig_chars = len(text)
+    t = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if drop_mojibake and is_mojibake_text(t):
+        info.dropped = True
+        info.reason = "mojibake"
+        info.mojibake = True
+        return "", info
+    if drop_classical and is_classical_heavy(t, classical_ratio_thr):
+        info.dropped = True
+        info.reason = "classical"
+        info.classical = True
+        return "", info
+    # ---- 超長文カット ----
+    if max_chars and len(t) > int(max_chars):
+        limit = int(max_chars)
+        window = t[max(int(limit * 0.8), 0):limit]
+        cut_at = max(window.rfind("\n"), window.rfind("。"), window.rfind(". "), window.rfind("！"), window.rfind("？"))
+        if cut_at >= 0:
+            cut_pos = max(int(limit * 0.8), 0) + cut_at + 1
+        else:
+            cut_pos = limit
+        t = t[:cut_pos].rstrip()
+        info.cut_long = True
+    # ---- 行単位の掃除 ----
+    raw_lines = t.split("\n")
+    kept = []
+    for ln in raw_lines:
+        if not ln.strip():
+            kept.append("")
+            continue
+        if is_symbol_spam_line(ln, max_symbol_ratio=max_symbol_ratio):
+            info.noise_lines += 1
+            continue
+        if drop_mojibake and is_mojibake_text(ln, max_ratio=0.05, max_replacement=1):
+            info.noise_lines += 1
+            info.mojibake = True
+            continue
+        kept.append(ln.rstrip())
+    orig_non_empty = sum(1 for ln in kept if ln.strip())
+    deduped, dropped_repeats, unique_ratio = dedupe_repeated_lines(kept, max_line_repeats=max_line_repeats)
+    info.repeat_lines = int(dropped_repeats)
+    if (orig_non_empty >= int(repeated_doc_min_lines)
+            and unique_ratio < float(repeated_doc_unique_ratio)):
+        info.dropped = True
+        info.reason = "repeated_lines"
+        return "", info
+    cleaned = "\n".join(deduped).strip()
+    # 空行の連続を 2 つまでに圧縮
+    while "\n\n\n" in cleaned:
+        cleaned = cleaned.replace("\n\n\n", "\n\n")
+    if not cleaned or (min_chars and len(cleaned) < int(min_chars)):
+        info.dropped = True
+        info.reason = "too_short"
+        return "", info
+    non_ws = [c for c in cleaned if not c.isspace()]
+    meaningful = sum(1 for c in non_ws if _MEANINGFUL_RE.match(c))
+    if non_ws and meaningful / float(len(non_ws)) < (1.0 - float(max_symbol_ratio)):
+        info.dropped = True
+        info.reason = "symbol_spam"
+        info.symbol_spam = True
+        return "", info
+    info.chars = len(cleaned)
+    return cleaned, info

@@ -77,6 +77,9 @@ done
 for _k in LR LR_SCHEDULE WSD_DECAY_FRAC WARMUP_FRAC EMA_DECAY EMA_EVERY EMA_START_FRAC MTP_WEIGHT_END PROGRESSIVE_SEQLEN SELECTIVE_LOSS_ALPHA DIFFICULTY_SAMPLING SFT_FRAC SFT_RATIO SFT_MAX_PER_SOURCE SFT_SOURCES CORPUS_WEIGHTS COMPILE; do
   [[ -n "${!_k+x}" ]] && mark_set "$_k"
 done
+for _k in DYNAMIC_BATCH ROUTER_BIAS_SCHEDULE MTP_STEPS EVAL_FILE SAVE_EVAL_WINDOWS INCLUDE_V7_DENSE; do
+  [[ -n "${!_k+x}" ]] && mark_set "$_k"
+done
 
 PROFILE="${PROFILE:-starter}"
 PRESET="${PRESET:-0.1b}"
@@ -156,6 +159,20 @@ MOE_ROUTER_MOMENTUM="${MOE_ROUTER_MOMENTUM:-}"
 EVAL_SUITE_FILE="${EVAL_SUITE_FILE:-}"
 OUT_DIR="${OUT_DIR:-}"
 NPROC="${NPROC:-auto}"
+# ---- v7 ----
+DYNAMIC_BATCH="${DYNAMIC_BATCH:-0}"
+DYNAMIC_BATCH_FIRST="${DYNAMIC_BATCH_FIRST:-16}"
+DYNAMIC_BATCH_SWITCH_FRAC="${DYNAMIC_BATCH_SWITCH_FRAC:-0.55}"
+ROUTER_BIAS_SCHEDULE="${ROUTER_BIAS_SCHEDULE:-off}"
+ROUTER_BIAS_START_MULT="${ROUTER_BIAS_START_MULT:-2.5}"
+ROUTER_BIAS_END_MULT="${ROUTER_BIAS_END_MULT:-0.35}"
+MTP_STEPS="${MTP_STEPS:-}"
+DATASET_CACHE_DIR="${DATASET_CACHE_DIR:-}"
+EXPORT_CACHE_DIR="${EXPORT_CACHE_DIR:-}"
+CACHE_LINK=0
+EVAL_FILE="${EVAL_FILE:-}"
+SAVE_EVAL_WINDOWS="${SAVE_EVAL_WINDOWS:-}"
+INCLUDE_V7_DENSE="${INCLUDE_V7_DENSE:-1}"
 DRY_RUN=0
 
 CORPUS_DIR="data/corpus"
@@ -277,6 +294,18 @@ v6 オプション (--ten-min で一括設定可):
   --sft-sources <list>              prepare_sft.py の --sources (ten-min は知識解説/自然日本語対話/実用コード説明寄り)
   --no-practical                    prepare_sft の実用合成 SFT (scripts/build_practical_sft.py) 統合を無効化
   --eval-suite-file <path>          評価スイート JSON (既定 eval/fixed_eval_suite_v6.json があればそれ)
+
+v7 オプション (--ten-min で dynamic-batch と router-bias linear が既定 on):
+  --dataset-cache <dir>   読み専用の前処理キャッシュ (corpus/sft/tokenizer/eval_windows.pt) から
+                           数秒でリンク/コピーして前処理を丸ごとスキップ
+  --export-cache-dir <dir> 前処理成果物 + 固定 eval 窓を <dir> に書き出して Kaggle Dataset 化
+  --dynamic-batch         動的バッチ: 前半 (progress<0.55) micro_batch=16 → 後半 32 (更新回数を約 1.4〜1.8×)
+  --dynamic-batch-first <N> / --dynamic-batch-switch-frac <f>  前半バッチ / 切替 progress
+  --router-bias-schedule <linear|off>  aux-free router bias 更新率を序盤強め→終盤減衰
+  --mtp-steps <N>         多段 MTP (1=従来, 2〜4)
+  --eval-file <path>      固定 eval 窓 (.pt) を読み込んで 100% 同一バッチ比較
+  --save-eval-windows <path>  評価用トークン窓を固定保存し、この実行からその窓で評価
+  --no-v7-dense           prepare_sft の v7 超高密度合成 SFT 統合を無効化
 
 例:
   ./scripts/kaggle_train_t4x2.sh
@@ -401,6 +430,26 @@ while [[ $# -gt 0 ]]; do
     --no-practical)     INCLUDE_PRACTICAL=0 ;;
     --eval-suite-file)  need_value "$1" "$#"; EVAL_SUITE_FILE="$2"; shift ;;
     --eval-suite-file=*) EVAL_SUITE_FILE="${1#*=}" ;;
+    --dataset-cache)    need_value "$1" "$#"; DATASET_CACHE_DIR="$2"; CACHE_DIR="$2"; CACHE_LINK=1; shift ;;
+    --dataset-cache=*)  DATASET_CACHE_DIR="${1#*=}"; CACHE_DIR="$DATASET_CACHE_DIR"; CACHE_LINK=1 ;;
+    --export-cache-dir) need_value "$1" "$#"; EXPORT_CACHE_DIR="$2"; SAVE_CACHE_DIR="$2"; shift ;;
+    --export-cache-dir=*) EXPORT_CACHE_DIR="${1#*=}"; SAVE_CACHE_DIR="$EXPORT_CACHE_DIR" ;;
+    --dynamic-batch)    DYNAMIC_BATCH=1 ; mark_set DYNAMIC_BATCH ;;
+    --no-dynamic-batch) DYNAMIC_BATCH=0 ; mark_set DYNAMIC_BATCH ;;
+    --dynamic-batch-first) need_value "$1" "$#"; DYNAMIC_BATCH_FIRST="$2"; shift ;;
+    --dynamic-batch-first=*) DYNAMIC_BATCH_FIRST="${1#*=}" ;;
+    --dynamic-batch-switch-frac) need_value "$1" "$#"; DYNAMIC_BATCH_SWITCH_FRAC="$2"; shift ;;
+    --dynamic-batch-switch-frac=*) DYNAMIC_BATCH_SWITCH_FRAC="${1#*=}" ;;
+    --router-bias-schedule) need_value "$1" "$#"; ROUTER_BIAS_SCHEDULE="$2"; mark_set ROUTER_BIAS_SCHEDULE; shift ;;
+    --router-bias-schedule=*) ROUTER_BIAS_SCHEDULE="${1#*=}"; mark_set ROUTER_BIAS_SCHEDULE ;;
+    --mtp-steps)        need_value "$1" "$#"; MTP_STEPS="$2"; shift ;;
+    --mtp-steps=*)      MTP_STEPS="${1#*=}" ;;
+    --eval-file)        need_value "$1" "$#"; EVAL_FILE="$2"; shift ;;
+    --eval-file=*)      EVAL_FILE="${1#*=}" ;;
+    --save-eval-windows) need_value "$1" "$#"; SAVE_EVAL_WINDOWS="$2"; shift ;;
+    --save-eval-windows=*) SAVE_EVAL_WINDOWS="${1#*=}" ;;
+    --no-v7-dense)      INCLUDE_V7_DENSE=0 ;;
+    --include-v7-dense) INCLUDE_V7_DENSE=1 ;;
     --dry-run)          DRY_RUN=1 ;;
     *) die "未知のオプション: $1" ;;
   esac
@@ -451,9 +500,12 @@ if [[ "$TEN_MIN" == "1" ]]; then
   is_set SFT_MAX_PER_SOURCE || SFT_MAX_PER_SOURCE=4000
   is_set SFT_SOURCES || SFT_SOURCES="jp_curated_chat,jp_qa_reasoning,smol_smoltalk,dolly_ja,oasst_ja,code_ja,gsm8k_en"
   is_set CORPUS_WEIGHTS || CORPUS_WEIGHTS="wiki_ja=36,fineweb_ja=28,oasst_ja=18,jp_qa_reasoning=12,jp_curated_chat=10,dolly_ja=8,wiki_en=8,fineweb_edu=10,code_ja=5,stack_python=3,code_en=2,oasst_en=6,dolly_en=4,alpaca_en=5,smol_smoltalk=6,gsm8k_en=2,tinystories=1"
-  # 10分プリセットで VOCAB_SIZE は 16384 維持 (scripts/check_vocab_fertility.py の実測根拠)
+  # 10分予算で optimizer step 数を稼ぐため、前半 16 → 後半 32 の動的バッチを既定 on。
+  # aux-free router bias は序盤強め→終盤減衰 (短ランでも一部 Expert が遊ばないように)。
+  is_set DYNAMIC_BATCH || DYNAMIC_BATCH=1
+  is_set ROUTER_BIAS_SCHEDULE || ROUTER_BIAS_SCHEDULE=linear
   is_set VOCAB_SIZE || VOCAB_SIZE=16384
-  echo "[ten-min] TIME_LIMIT=$TIME_LIMIT STEPS=$STEPS SEQ_LEN=$SEQ_LEN LR=$LR warmup_frac=$WARMUP_FRAC ema_decay=$EMA_DECAY ema_every=$EMA_EVERY mtp_weight_end=$MTP_WEIGHT_END progressive=$PROGRESSIVE_SEQLEN selective=$SELECTIVE_LOSS_ALPHA difficulty=$DIFFICULTY_SAMPLING"
+  echo "[ten-min] TIME_LIMIT=$TIME_LIMIT STEPS=$STEPS SEQ_LEN=$SEQ_LEN LR=$LR warmup_frac=$WARMUP_FRAC ema_decay=$EMA_DECAY ema_every=$EMA_EVERY mtp_weight_end=$MTP_WEIGHT_END progressive=$PROGRESSIVE_SEQLEN selective=$SELECTIVE_LOSS_ALPHA difficulty=$DIFFICULTY_SAMPLING dynamic_batch=$DYNAMIC_BATCH router_bias=$ROUTER_BIAS_SCHEDULE"
 fi
 
 # ===========================================================================
@@ -469,13 +521,41 @@ if [[ -z "$CACHE_DIR" && "$DRY_RUN" -eq 0 ]]; then
   done
   shopt -u nullglob
 fi
+if [[ -n "$DATASET_CACHE_DIR" && "$DRY_RUN" -eq 0 && ! -d "$DATASET_CACHE_DIR" ]]; then
+  die "--dataset-cache のフォルダが見つかりません: $DATASET_CACHE_DIR"
+fi
 if [[ -n "$CACHE_DIR" ]]; then
   [[ -f "$CACHE_DIR/corpus/manifest.json" ]] && CACHE_CORPUS_DIR="$CACHE_DIR/corpus"
   [[ -f "$CACHE_DIR/sft/sft.jsonl" ]] && CACHE_SFT_DATA="$CACHE_DIR/sft/sft.jsonl"
   if [[ -f "$CACHE_DIR/tokenizer.json" ]]; then CACHE_TOKENIZER="$CACHE_DIR/tokenizer.json"; fi
+  # v7: --dataset-cache (読み専用キャッシュ) は数秒でリンク/コピーして前処理を丸ごとスキップ
+  if [[ "$CACHE_LINK" == "1" && "$DRY_RUN" -eq 0 ]]; then
+    LINK_DIR="data/v7_cache_link"
+    mkdir -p "$LINK_DIR/corpus" "$LINK_DIR/sft"
+    if [[ -d "$CACHE_CORPUS_DIR" ]]; then
+      for _f in "$CACHE_CORPUS_DIR"/*; do
+        [[ -f "$_f" ]] || continue
+        ln -sfn "$_f" "$LINK_DIR/corpus/$(basename "$_f")" 2>/dev/null || cp -f "$_f" "$LINK_DIR/corpus/" 2>/dev/null || true
+      done
+      CACHE_CORPUS_DIR="$LINK_DIR/corpus"
+    fi
+    if [[ -n "$CACHE_SFT_DATA" && -f "$CACHE_SFT_DATA" ]]; then
+      ln -sfn "$CACHE_SFT_DATA" "$LINK_DIR/sft/sft.jsonl" 2>/dev/null || cp -f "$CACHE_SFT_DATA" "$LINK_DIR/sft/sft.jsonl" 2>/dev/null || true
+      CACHE_SFT_DATA="$LINK_DIR/sft/sft.jsonl"
+    fi
+    echo "[cache] --dataset-cache: リンク/コピー済み $LINK_DIR (corpus=${CACHE_CORPUS_DIR:-none} sft=${CACHE_SFT_DATA:-none})"
+  fi
+  if [[ -z "$EVAL_FILE" && -f "$CACHE_DIR/eval_windows.pt" ]]; then
+    EVAL_FILE="$CACHE_DIR/eval_windows.pt"
+    echo "[cache] 固定 eval 窓をキャッシュから使用: $EVAL_FILE"
+  fi
   echo "[cache] CACHE_DIR=$CACHE_DIR  corpus=${CACHE_CORPUS_DIR:-none}  sft=${CACHE_SFT_DATA:-none}  tokenizer=${CACHE_TOKENIZER:-none}"
 fi
 if [[ -z "$OUT_DIR" ]]; then OUT_DIR="outputs/kouun-$PRESET"; fi
+# v7: ten-min で eval 窓が未指定なら、この実行の窓を $OUT_DIR に固定保存して以後の比較に使う
+if [[ "$TEN_MIN" == "1" && -z "$EVAL_FILE" && -z "$SAVE_EVAL_WINDOWS" ]]; then
+  SAVE_EVAL_WINDOWS="$OUT_DIR/fixed_eval_windows.pt"
+fi
 # xuexi を使うか (0.0 なら不使用)
 USE_XUEXI=1
 case "$XUEXI_MAX_RATIO" in 0|0.0|0.00) USE_XUEXI=0 ;; esac
@@ -501,6 +581,7 @@ echo "  v5               : boundary_mask=$BOUNDARY_MASK unlikelihood=$UNLIKELIHO
 echo "  v6               : ten_min=$TEN_MIN warmup_frac=${WARMUP_FRAC:-off} wsd_decay=$WSD_DECAY_FRAC ema_every=${EMA_EVERY:-1} mtp_end=${MTP_WEIGHT_END:-cfg} progressive=${PROGRESSIVE_SEQLEN:-off} selective_alpha=${SELECTIVE_LOSS_ALPHA:-0} difficulty=${DIFFICULTY_SAMPLING:-off} prefetch=$DATA_PREFETCH compile=$COMPILE"
 echo "  v6 sft/corpus    : sft_sources=${SFT_SOURCES:-all} practical=$INCLUDE_PRACTICAL corpus_weights=${CORPUS_WEIGHTS:-default}"
 echo "  v6 cache         : cache_dir=${CACHE_DIR:-auto-detect} save_cache=${SAVE_CACHE_DIR:-off}"
+echo "  v7               : dynamic_batch=$DYNAMIC_BATCH(first=$DYNAMIC_BATCH_FIRST,switch=$DYNAMIC_BATCH_SWITCH_FRAC) router_bias_schedule=$ROUTER_BIAS_SCHEDULE mtp_steps=${MTP_STEPS:-cfg} eval_file=${EVAL_FILE:-none} save_eval_windows=${SAVE_EVAL_WINDOWS:-off} v7_dense=$INCLUDE_V7_DENSE"
 echo "  save-every       : $SAVE_EVERY"
 echo "  out              : $OUT_DIR"
 echo "  dry-run          : $DRY_RUN"
@@ -611,10 +692,11 @@ if [[ "$SFT_ENABLE" == "1" ]]; then
   elif [[ -f "$SFT_DATA" ]]; then
     echo "[OK] 既存の SFT データを使います: $SFT_DATA"
   else
-    echo "[情報] $SFT_DATA が無いので prepare_sft.py で生成します (sources=${SFT_SOURCES:-all} max-per-source=$SFT_MAX_PER_SOURCE practical=$INCLUDE_PRACTICAL)"
+    echo "[情報] $SFT_DATA が無いので prepare_sft.py で生成します (sources=${SFT_SOURCES:-all} max-per-source=$SFT_MAX_PER_SOURCE practical=$INCLUDE_PRACTICAL v7_dense=$INCLUDE_V7_DENSE)"
     SFT_EXTRA=(--out "$SFT_DATA" --max-per-source "$SFT_MAX_PER_SOURCE")
     if [[ -n "$SFT_SOURCES" ]]; then SFT_EXTRA+=(--sources "$SFT_SOURCES"); fi
     if [[ "$INCLUDE_PRACTICAL" == "1" ]]; then SFT_EXTRA+=(--include-practical); else SFT_EXTRA+=(--no-practical); fi
+    if [[ "$INCLUDE_V7_DENSE" == "1" ]]; then SFT_EXTRA+=(--include-v7-dense); else SFT_EXTRA+=(--no-v7-dense); fi
     run "$PY" scripts/prepare_sft.py "${SFT_EXTRA[@]}"
   fi
 else
@@ -649,7 +731,10 @@ if [[ -n "$SAVE_CACHE_DIR" ]]; then
     if [[ -d "$CORPUS_DIR" ]]; then cp -f "$CORPUS_DIR"/*.jsonl "$CORPUS_DIR"/manifest.json "$SAVE_CACHE_DIR/corpus/" 2>/dev/null || true; fi
     if [[ -f "$SFT_DATA" ]]; then cp -f "$SFT_DATA" "$SAVE_CACHE_DIR/sft/sft.jsonl"; fi
     if [[ -f "$TOKENIZER" ]]; then cp -f "$TOKENIZER" "$SAVE_CACHE_DIR/tokenizer.json"; fi
-    echo "  [cache] 保存完了: $SAVE_CACHE_DIR (次回は --cache-dir <アップロード先> で前処理をスキップ)"
+    # v7: 固定 eval 窓もキャッシュに同梱 (次回から 100% 同一バッチで評価)
+    if [[ -n "$EVAL_FILE" && -f "$EVAL_FILE" ]]; then cp -f "$EVAL_FILE" "$SAVE_CACHE_DIR/eval_windows.pt"; fi
+    if [[ -n "$SAVE_EVAL_WINDOWS" && -f "$SAVE_EVAL_WINDOWS" ]]; then cp -f "$SAVE_EVAL_WINDOWS" "$SAVE_CACHE_DIR/eval_windows.pt"; fi
+    echo "  [cache] 保存完了: $SAVE_CACHE_DIR (次回は --dataset-cache <アップロード先> で前処理をスキップ)"
   fi
 fi
 
@@ -751,6 +836,16 @@ if [[ -n "$MOE_SPLIT_HEADS" ]]; then EXTRA_ARGS+=(--moe-split-heads "$MOE_SPLIT_
 if [[ "$MOE_DYNAMIC_TOPK" == "1" ]]; then EXTRA_ARGS+=(--moe-dynamic-topk); fi
 if [[ -n "$MOE_SHARED_BANK_SIZE" ]]; then EXTRA_ARGS+=(--moe-shared-bank-size "$MOE_SHARED_BANK_SIZE"); fi
 if [[ -n "$MOE_ROUTER_MOMENTUM" ]]; then EXTRA_ARGS+=(--moe-router-momentum "$MOE_ROUTER_MOMENTUM"); fi
+# ---- v7 ----
+if [[ "$DYNAMIC_BATCH" == "1" ]]; then
+  EXTRA_ARGS+=(--dynamic-batch --dynamic-batch-first "$DYNAMIC_BATCH_FIRST" --dynamic-batch-switch-frac "$DYNAMIC_BATCH_SWITCH_FRAC")
+fi
+if [[ -n "$ROUTER_BIAS_SCHEDULE" && "$ROUTER_BIAS_SCHEDULE" != "off" ]]; then
+  EXTRA_ARGS+=(--router-bias-schedule "$ROUTER_BIAS_SCHEDULE" --router-bias-start-mult "$ROUTER_BIAS_START_MULT" --router-bias-end-mult "$ROUTER_BIAS_END_MULT")
+fi
+if [[ -n "$MTP_STEPS" ]]; then EXTRA_ARGS+=(--mtp-steps "$MTP_STEPS"); fi
+if [[ -n "$EVAL_FILE" ]]; then EXTRA_ARGS+=(--eval-file "$EVAL_FILE"); fi
+if [[ -n "$SAVE_EVAL_WINDOWS" && -z "$EVAL_FILE" ]]; then EXTRA_ARGS+=(--save-eval-windows "$SAVE_EVAL_WINDOWS"); fi
 
 BASE_TRAIN_ARGS=(
   "${TORCHRUN_CMD[@]}" --standalone --nproc_per_node="$NPROC" scripts/train.py
