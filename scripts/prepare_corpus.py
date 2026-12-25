@@ -290,6 +290,20 @@ V8_QUALITY_WEIGHTS: Dict[str, float] = {
     "jp_qa_reasoning": 14.0, "jp_curated_chat": 14.0, "smol_smoltalk": 12.0, "gsm8k_en": 4.0,
 }
 V8_QUALITY_WEIGHTS_STR = "wiki_ja=30,fineweb_ja=12,fineweb_edu=12,wiki_en=10,tinystories=1,stack_python=4,code_ja=5,oasst_ja=14,dolly_ja=8,oasst_en=4,dolly_en=3,alpaca_en=4,code_en=2,jp_qa_reasoning=14,jp_curated_chat=14,smol_smoltalk=12,gsm8k_en=4"
+
+#: v8.1: 知識密度をさらに強化したバランス (Wikipedia JA/EN・教育・高品質 QA を増量し、
+#: Web ノイズとコード単体を削減。実在する既存 17 ソースのみ、gated 追加なし)。
+#: 内訳: 知識/QA/教育系 = 132/167 (79.0%)、コード系 = 7/167 (4.2%)、Web 雑多 = 8/167 (4.8%)。
+V8_1_QUALITY_WEIGHTS: Dict[str, float] = {
+    "wiki_ja": 40.0, "fineweb_ja": 8.0, "fineweb_edu": 18.0, "wiki_en": 16.0,
+    "tinystories": 1.0, "stack_python": 3.0, "code_ja": 3.0, "oasst_ja": 10.0,
+    "dolly_ja": 8.0, "oasst_en": 3.0, "dolly_en": 3.0, "alpaca_en": 3.0, "code_en": 1.0,
+    "jp_qa_reasoning": 18.0, "jp_curated_chat": 16.0, "smol_smoltalk": 10.0, "gsm8k_en": 6.0,
+}
+V8_1_QUALITY_WEIGHTS_STR = ("wiki_ja=40,fineweb_ja=8,fineweb_edu=18,wiki_en=16,tinystories=1,"
+                            "stack_python=3,code_ja=3,oasst_ja=10,dolly_ja=8,oasst_en=3,dolly_en=3,"
+                            "alpaca_en=3,code_en=1,jp_qa_reasoning=18,jp_curated_chat=16,"
+                            "smol_smoltalk=10,gsm8k_en=6")
 MIB = 1024 * 1024
 
 
@@ -597,13 +611,17 @@ def build_plan(profile: str, selected: List[str], scale: float = 1.0,
                weights_profile: Optional[str] = None) -> List[Dict[str, Any]]:
     """選択ソースごとの目標バイト数（予算）を比率から計算する。
 
-    v8: profile="scale30g" または weights_profile="v8" のとき V8_QUALITY_WEIGHTS を使う。
+    v8: weights_profile="v8" で V8_QUALITY_WEIGHTS。
+    v8.1: weights_profile="v8_1" または (未指定で) profile="scale30g" のとき V8_1_QUALITY_WEIGHTS
+    (知識系・Wikipedia・高品質 QA を厚くし、コード単体・Web ノイズを下げたバランス)。
     weights_override (--weights) は常に最優先。
     """
     if profile not in PROFILES:
         raise SystemExit(f"エラー: 未知の profile: {profile!r} (利用可能: {list(PROFILES)})")
     total_bytes = int(PROFILES[profile]["target_mib"] * MIB * float(scale))
-    if weights_profile == "v8" or (weights_profile is None and profile == "scale30g"):
+    if weights_profile == "v8_1" or (weights_profile is None and profile == "scale30g"):
+        weights = {name: float(V8_1_QUALITY_WEIGHTS.get(name, SOURCES[name]["weight"])) for name in selected}
+    elif weights_profile == "v8":
         weights = {name: float(V8_QUALITY_WEIGHTS.get(name, SOURCES[name]["weight"])) for name in selected}
     else:
         weights = {name: float(SOURCES[name]["weight"]) for name in selected}
@@ -777,7 +795,8 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
     """多ソースコーパスを取得して manifest.json を書く。manifest dict を返す。
 
     v5: ``dedup=True`` (既定) で全ソース共通の完全重複 + MinHash 近重複 + 壊れ文フィルタを通す。
-    v8: write_profile / profile="scale30g" で高品質バランス (V8_QUALITY_WEIGHTS) を使う。
+    v8.1: profile="scale30g" 既定または weights_profile="v8_1" で V8_1_QUALITY_WEIGHTS、
+    weights_profile="v8" で従来の V8_QUALITY_WEIGHTS を使う。
     """
     selected = parse_sources(sources)
     plan = build_plan(profile, selected, scale=scale, weights_override=parse_weights(weights),
@@ -827,7 +846,7 @@ def prepare_corpus(profile: str, out_dir: str, sources: Optional[str] = None,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "profile": profile,
         "profile_target_mib": PROFILES[profile]["target_mib"],
-        "weights_profile": weights_profile or ("v8" if profile == "scale30g" else "default"),
+        "weights_profile": weights_profile or ("v8_1" if profile == "scale30g" else "default"),
         "scale": scale,
         "min_chars": min_chars,
         "max_docs": max_docs,
@@ -863,8 +882,8 @@ def main(argv=None) -> int:
         description="多ソース学習データ取得（HF datasets streaming, 非 gated 13 ソース）")
     p.add_argument("--profile", default="starter", choices=list(PROFILES.keys()),
                    help="starter (~150MB) | standard (~750MB) | large (~2200MB) | scale30g (30GB, rolling shards)")
-    p.add_argument("--weights-profile", default=None, choices=["default", "v8"],
-                   help="v8: 高品質バランス (v8) を選択。未指定でも scale30g なら v8")
+    p.add_argument("--weights-profile", default=None, choices=["default", "v8", "v8_1"],
+                   help="v8.1: 知識密度重視バランス (v8_1; scale30g の既定) / v8: 従来バランス")
     p.add_argument("--out-dir", default=os.path.join("data", "corpus"),
                    help="出力先ディレクトリ (既定: data/corpus)")
     p.add_argument("--sources", default=None,

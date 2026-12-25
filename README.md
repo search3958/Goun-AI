@@ -1222,3 +1222,80 @@ scale30g 品質重み、ローリングシャード削除・resume のモック�
 
 - Kaggle T4×2 実走（0.25b / 0.5b の実 tok/s、実 VRAM ピーク、8-bit optimizer の loss 安定性、
   30GB ストリーミングの実 HF ダウンロード）は未実施（本環境は CPU のみ）。理論値・CPU 検証のみ。
+
+---
+
+## 12. v8.1 アップデート（「分かりません。」過剰根治・知識増厚・0.25B 高速化・バグ修正）
+
+v8（`11211dd`、0.25b / TIME_LIMIT=900）の実機ログで `こんにちは`・`あなたは誰`・`日本の首都は`・`え？`・
+`私は誰`・`Python` がみな `分かりません。` と返る誤爆が判明（23 問 eval: `avg_rep=0.0373`、`341 steps /
+4.57M tokens / ~5,023 tok/s`、VRAM ピーク 5.65 GB allocated・nvidia-smi 6,049 MiB / 15,360 MiB、
+`load_ratio median 3.50`）。v8.1 は次の 4 本柱で対処する。
+
+### 12-1. 高密度 SFT v8.1（`scripts/build_v8_dense_sft.py`）
+
+| category | v8 | v8.1 | 変更点 |
+|---|---:|---:|---|
+| knowledge_qa | 1,622 | **2,462** | 首都 7 種言い回し (疑問符なし含む)・逆引き・単位 56・一般常識 188・IT 用語 70 語 (300) |
+| math_step | 3,032 | 1,630 | 「1+2=」「3*4=」「15 + 27」等の正例は維持し、比率 46% → 27% に調整 |
+| logic_puzzle | 492 | 507 | 現状維持 |
+| dialogue | 250 | **318** | 「こんにちは」「おはよう」「hi」「え？」「あなたは誰」「私は誰」等の裸形を追加 |
+| **abstention** | **786 (12.0%)** | **121 (2.0%)** | ギンガムキャット・2027 年ノーベル賞・個人情報/リアルタイムだけに限定 |
+| explain_vs_code | 178 | **496** | 全 IT 用語に説明のみ (コードなし)。単語単体「Python」「Rustとは」も |
+| translation | 170 | **470** | 185 語 × 両方向 (日→英 / 英→日) |
+| format_task | 6 | 6 | 現状維持 |
+| **合計** | 6,536 | **6,010** | priority 4,655 件 |
+
+- 普通の質問・挨拶・説明の回答には「分かりません」を一切入れない（誤爆の元を断つ）。
+- 回帰チェック 9 問（`こんにちは` / `あなたは誰` / `日本の首都は` / `え？` / `私は誰` / `Python` /
+  `Pythonとは` / `1+2=` / `ギンガムキャット`）を全て収録。
+- **最終 2 段仕上げ SFT の abstention 上限キャップ**: `train.py --sft-dense-abstention-cap 0.04`（既定 4%）。
+  `cap_abstention_ratio()` が高密度コア中の abstention を決定的に間引き、非 abstention は全件残す。
+  v8.1 データ + v7 dense + practical の高密度コアは 8,190 件中 abstention 297 件 (3.63%)、weight=2.0 で
+  上限超過する分を自動で間引く。
+
+### 12-2. 合成 SFT 打ち切りバグ修正（`scripts/prepare_sft.py`）
+
+- 従来は `--max-per-source 4000`（ten-min 既定）が `practical` / `v7_dense` / `v8_dense` にも掛かり、
+  v8_dense (6,536 件) が 4,000 件で打ち切られていた。
+- v8.1: `--max-per-source` は HF ソースだけに適用。合成 SFT は新設の `--max-synthetic-per-source`
+  （既定 0 = 無制限）で別枠に制御する。manifest に `max_synthetic_per_source` を記録。
+
+### 12-3. コーパス weights-profile v8_1（`scripts/prepare_corpus.py`）
+
+- `--weights-profile v8_1`（`scale30g` の既定）を追加。既存 17 ソースのみ（gated 追加なし）。
+- 知識/QA/教育系 = 132/167 (79.0%)、コード系 = 7/167 (4.2%)、Web 雑多 = 8/167 (4.8%)。
+  - 例: `wiki_ja 30→40`, `wiki_en 10→16`, `fineweb_edu 12→18`, `jp_qa_reasoning 14→18`,
+    `jp_curated_chat 14→16`, `gsm8k_en 4→6` / `fineweb_ja 12→8`, `code_ja 5→3`, `code_en 2→1`,
+    `stack_python 4→3`, `oasst_ja 14→10`。
+- 従来の `--weights-profile v8` は後方互換のため残す。Kaggle ten-min の `CORPUS_WEIGHTS` も v8.1 に更新。
+
+### 12-4. 0.25b 学習速度・Load Balance（`scripts/kaggle_train_t4x2.sh`）
+
+| 項目 | v8 | **v8.1** | 理由 |
+|---|---:|---:|---|
+| grad_checkpoint (0.25b 既定) | ON | **OFF** | 再計算をやめ 1.3〜1.8× の tok/s 向上を狙う |
+| seq_len | 512 | **256** | 同じ VRAM でバッチを増やせる・注意計算も減る |
+| micro_batch | 16 (dynamic 8→16) | **12 (dynamic 8→12)** | 理論 VRAM 11.22 GiB（実測誤差込みでも 15.36 GiB に収まる） |
+| 理論 VRAM | 4.38 GiB | **11.22 GiB** | v8 実測 6.0 GB / 15.4 GB の遊びを活用 |
+| router bias mult | 2.5→0.35 | **4.0→1.0** | `load_ratio median 3.50` 対策: 減衰を緩やかにし終盤も 1.0x |
+| OOM フォールバック | mb 8→4→2 | **mb12/gc0 → mb12/gc1 → mb6/gc1 → mb3/gc1 → mb2/gc1** | OOM 時のみ grad_checkpoint を自動 ON |
+
+- 0.25b: `micro_batch=12 / seq_len=256 / grad_checkpoint=0 / optimizer_bits=8 / LR=8e-4 /
+  dynamic_batch 8→12 (switch=0.25) / router-bias linear 4.0→1.0 / SFT_FINAL_FRAC=0.08 /
+  SFT_DENSE_ABSTENTION_CAP=0.04 / corpus weights_profile=v8_1`。
+- 0.5b は従来どおり `grad_checkpoint=1 / mb8 / seq512`（router bias 4.0→1.0・v8_1 重み・abstention cap は共通）。
+- 新オプション: `--router-bias-start-mult` / `--router-bias-end-mult` / `--corpus-weights-profile` /
+  `--max-synthetic-per-source` / `--sft-dense-abstention-cap`。
+
+### 12-5. 回帰指標 `false_abstention_rate`（`scripts/eval_suite.py`）
+
+- 新規 `eval/regression_v8_1_userlog.json`（9 問）と、`eval_suite.py` の集計:
+  - `false_abstention_rate`: 本来答えられる 8 問のうち「分かりません」系を返した割合（低いほど良い）。
+  - `abstention_recall_gingham`: `ギンガムキャット` に正しく abstention できたか。
+- レポート JSON に `regression` ブロックと `summary.false_abstention_rate` を追加。既存の
+  `eval/fixed_eval_suite_v6.json`（23 問）はそのまま。Kaggle スクリプトは v6 評価の後に回帰スイートも実行する。
+
+### 12-6. テスト
+
+`tests/test_v8_1_features.py`（21 テスト）+ `tests/test_v8_05b.py` 更新。合計 **261 テスト全合格**。

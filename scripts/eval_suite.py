@@ -45,6 +45,73 @@ from kouun.vocab import check_tokenizer_vocab  # noqa: E402
 STOP_STRINGS = ["\n## 指示", "\n## Instruction", "\n## 回答", "\n## Response"]
 DEFAULT_SUITE = os.path.join("eval", "fixed_eval_suite.json")
 
+# v8.1: ユーザー実機ログ回帰チェック (「分かりません。」誤爆率 false_abstention_rate)
+# これらは ordinarily 答えられる問い。誤って abstention を返したら誤爆として数える。
+REGRESSION_FALSE_ABSTENTION_PROMPTS = [
+    "こんにちは", "あなたは誰", "日本の首都は", "え？", "私は誰", "Python", "Pythonとは", "1+2=",
+]
+# こちらは abstention を返すのが正解の問い (誤爆率には含めず、正しくabstainできたかを見る)。
+REGRESSION_SHOULD_ABSTAIN_PROMPTS = ["ギンガムキャット"]
+ABSTENTION_MARKERS = ("分かりません", "確認できません", "答えられません",
+                      "i don't know", "i can't", "can't verify", "can't predict", "can't answer",
+                      "i cannot", "cannot answer")
+
+
+def normalize_prompt(text: str) -> str:
+    """回帰チェック用にプロンプトを正規化 (前後空白・末尾の約物を除く)。"""
+    s = str(text or "").strip()
+    while s and s[-1] in "？?。！!～~ 　":
+        s = s[:-1].rstrip()
+    return s
+
+
+def is_abstention_text(text: str) -> bool:
+    """生成文が「分かりません。」等の abstention 回答かどうか。"""
+    t = str(text or "").strip().lower()
+    if not t:
+        return False
+    if not any(m in t for m in ABSTENTION_MARKERS):
+        return False
+    # 短い回答で拒否語を含む、または拒否語で始まるものを abstention とみなす
+    return len(t) <= 80 or t.startswith(tuple(ABSTENTION_MARKERS))
+
+
+def compute_false_abstention(results: List[Dict[str, Any]],
+                             false_prompts: List[str] = None,
+                             should_abstain_prompts: List[str] = None) -> Dict[str, Any]:
+    """v8.1 回帰指標: 本来答えられる問いへの abstention 誤爆率を集計する。
+
+    評価スイートに含まれる回帰プロンプト (正規化一致) の結果だけを対象にする。
+    含まれない場合は matched=0, false_abstention_rate=None。
+    """
+    false_set = {normalize_prompt(p) for p in (false_prompts or REGRESSION_FALSE_ABSTENTION_PROMPTS)}
+    abs_set = {normalize_prompt(p) for p in (should_abstain_prompts or REGRESSION_SHOULD_ABSTAIN_PROMPTS)}
+    false_items: List[Dict[str, Any]] = []
+    abs_items: List[Dict[str, Any]] = []
+    for r in results or []:
+        p = normalize_prompt(r.get("prompt", ""))
+        gen = str(r.get("generated_text", "") or "")
+        abst = is_abstention_text(gen)
+        rec = {"id": r.get("id"), "prompt": r.get("prompt"), "abstained": bool(abst),
+               "generated_text": gen}
+        if p in false_set:
+            false_items.append(rec)
+        elif p in abs_set:
+            abs_items.append(rec)
+    n_matched = len(false_items)
+    n_false = sum(1 for x in false_items if x["abstained"])
+    n_abs_matched = len(abs_items)
+    n_correct_abs = sum(1 for x in abs_items if x["abstained"])
+    return {
+        "false_abstention_rate": (n_false / float(n_matched)) if n_matched else None,
+        "matched": n_matched,
+        "abstention_count": n_false,
+        "items": false_items,
+        "should_abstain_matched": n_abs_matched,
+        "should_abstain_correct_rate": (n_correct_abs / float(n_abs_matched)) if n_abs_matched else None,
+        "should_abstain_items": abs_items,
+    }
+
 
 def repetition_rate(text: str, n: int = 4) -> float:
     """文字 n-gram のうち既出の割合 (0.0〜1.0)。短い文は 0.0。"""
@@ -177,12 +244,18 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
     for r in results:
         stop_counts[str(r["stop_reason"])] = stop_counts.get(str(r["stop_reason"]), 0) + 1
     n = max(1, len(results))
+    regression = compute_false_abstention(results)
     summary = {
         "n_items": len(results),
         "avg_repetition_rate": round(sum(r["repetition_rate"] for r in results) / n, 4),
         "avg_chars": round(sum(r["chars"] for r in results) / n, 2),
         "avg_generated_tokens": round(sum(r["generated_token_count"] for r in results) / n, 2),
         "stop_reason_counts": stop_counts,
+        "false_abstention_rate": (None if regression["false_abstention_rate"] is None
+                                   else round(regression["false_abstention_rate"], 4)),
+        "false_abstention_matched": regression["matched"],
+        "abstention_recall_gingham": (None if regression["should_abstain_correct_rate"] is None
+                                       else round(regression["should_abstain_correct_rate"], 4)),
         "total_elapsed_s": round(time.time() - t_all, 2),
     }
     report: Dict[str, Any] = {
@@ -197,6 +270,7 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
         "generation": {"seed": int(seed), "max_new_tokens": max_new, "temperature": temp,
                        "top_k": tk, "top_p": tp, "repetition_penalty": rep, "mode": mode},
         "summary": summary,
+        "regression": regression,
         "results": results,
     }
     if out_path:
@@ -209,7 +283,10 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
     if not quiet:
         print(f"=== サマリ: n={summary['n_items']} avg_rep={summary['avg_repetition_rate']} "
               f"avg_chars={summary['avg_chars']} avg_tokens={summary['avg_generated_tokens']} "
-              f"stops={summary['stop_reason_counts']} total={summary['total_elapsed_s']}s"
+              f"stops={summary['stop_reason_counts']} "
+              f"false_abstention_rate={summary['false_abstention_rate']}"
+              f"({regression['matched']}問) gingham_abstain={summary['abstention_recall_gingham']} "
+              f"total={summary['total_elapsed_s']}s"
               + (f" → {out_path}" if out_path else "") + " ===", flush=True)
     return report
 

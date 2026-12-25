@@ -344,7 +344,8 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 include_practical: Optional[bool] = None,
                 include_v7_dense: Optional[bool] = None,
                 include_v8_dense: Optional[bool] = None,
-                v8_dense_weight: float = 1.0) -> Dict[str, Any]:
+                v8_dense_weight: float = 1.0,
+                max_synthetic_per_source: Optional[int] = None) -> Dict[str, Any]:
     """SFT データセット (JSONL: {"text": ..., "source": ...}) と manifest を作る。
 
     v5: ``dedup=True`` (既定) で正規化テキスト完全重複 + Shingle MinHash 近重複 + 壊れ文フィルタを通す。
@@ -352,6 +353,9 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
         高品質・実用合成 SFT (scripts/build_practical_sft.py) を自動統合する。
     v7: ``include_v7_dense`` (既定: 実運用 loader では True / 差し替え loader では False) で
         10 分予算向け超高密度 SFT (scripts/build_v7_dense_sft.py) を自動統合する。
+    v8.1: 合成 SFT (practical / v7_dense / v8_dense) には ``max_per_source`` を掛けず、
+        ``max_synthetic_per_source`` (既定 None = 無制限) で別枠に制御する
+        (以前は --max-per-source 4000 で v8_dense が途中で打ち切られていたバグを修正)。
     """
     if include_practical is None:
         include_practical = (loader is None)
@@ -377,7 +381,8 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
 
     if verbose:
         print(f"=== prepare_sft: {len(names)} ソース → {out_path} "
-              f"(max_per_source={max_per_source}, min_chars={min_chars}, max_chars={max_chars}, "
+              f"(max_per_source={max_per_source}, max_synthetic_per_source={max_synthetic_per_source}, "
+              f"min_chars={min_chars}, max_chars={max_chars}, "
               f"dedup={'on' if dedup else 'off'}, dry_run={dry_run}) ===", flush=True)
         for n in names:
             sp = SFT_SOURCES[n]
@@ -473,10 +478,10 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 total_bytes += nb
                 pro_w["template_counts"][kind] += 1
                 template_counts[kind] += 1
-                if max_per_source is not None and pro_w["docs"] >= int(max_per_source):
-                    pro_w["status"] = "max_per_source"
+                if max_synthetic_per_source is not None and pro_w["docs"] >= int(max_synthetic_per_source):
+                    pro_w["status"] = "max_synthetic_per_source"
                     break
-            if pro_w["status"] != "max_per_source":
+            if pro_w["status"] not in ("max_synthetic_per_source",):
                 pro_w["status"] = "dry_run" if dry_run else "ok"
             stats_rows.append(pro_w)
             if verbose:
@@ -514,10 +519,10 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 v7_w["template_counts"][kind] += 1
                 template_counts[kind] += 1
                 v7_cat_counts[cat] = v7_cat_counts.get(cat, 0) + 1
-                if max_per_source is not None and v7_w["docs"] >= int(max_per_source):
-                    v7_w["status"] = "max_per_source"
+                if max_synthetic_per_source is not None and v7_w["docs"] >= int(max_synthetic_per_source):
+                    v7_w["status"] = "max_synthetic_per_source"
                     break
-            if v7_w["status"] != "max_per_source":
+            if v7_w["status"] not in ("max_synthetic_per_source",):
                 v7_w["status"] = "dry_run" if dry_run else "ok"
             v7_w["categories"] = v7_cat_counts
             stats_rows.append(v7_w)
@@ -563,10 +568,10 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 v8_cat_counts[cat] = v8_cat_counts.get(cat, 0) + 1
                 if prio:
                     v8_prio += 1
-                if max_per_source is not None and v8_w["docs"] >= int(max_per_source):
-                    v8_w["status"] = "max_per_source"
+                if max_synthetic_per_source is not None and v8_w["docs"] >= int(max_synthetic_per_source):
+                    v8_w["status"] = "max_synthetic_per_source"
                     break
-            if v8_w["status"] != "max_per_source":
+            if v8_w["status"] not in ("max_synthetic_per_source",):
                 v8_w["status"] = "dry_run" if dry_run else "ok"
             v8_w["categories"] = v8_cat_counts
             v8_w["priority_docs"] = v8_prio
@@ -586,6 +591,7 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
         "profile": profile,
         "sources": names,
         "max_per_source": max_per_source,
+        "max_synthetic_per_source": max_synthetic_per_source,
         "min_chars": min_chars,
         "max_chars": max_chars,
         "dedup": {
@@ -624,7 +630,10 @@ def main(argv=None) -> int:
     p.add_argument("--sources", default=None,
                    help="使うソースをカンマ区切りで指定 (既定: 全 7 ソース)")
     p.add_argument("--max-per-source", type=int, default=12000,
-                   help="1 ソースあたりの最大件数 (既定 12000, 0 以下で無制限)")
+                   help="1 ソースあたりの最大件数 (既定 12000, 0 以下で無制限。HF ソースだけに適用)")
+    p.add_argument("--max-synthetic-per-source", type=int, default=0,
+                   help="v8.1: 合成 SFT (practical/v7_dense/v8_dense) の 1 ソースあたり上限 (既定 0=無制限。"
+                        "--max-per-source では打ち切らない)")
     p.add_argument("--min-chars", type=int, default=DEFAULT_MIN_CHARS)
     p.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     p.add_argument("--profile", default="default")
@@ -645,6 +654,8 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
 
     caps = args.max_per_source if (args.max_per_source is not None and args.max_per_source > 0) else None
+    syn_caps = (args.max_synthetic_per_source
+                if (args.max_synthetic_per_source is not None and args.max_synthetic_per_source > 0) else None)
     prepare_sft(
         out_path=args.out, sources=args.sources, profile=args.profile,
         max_per_source=caps, min_chars=args.min_chars, max_chars=args.max_chars,
@@ -654,6 +665,7 @@ def main(argv=None) -> int:
         include_v7_dense=args.include_v7_dense,
         include_v8_dense=args.include_v8_dense,
         v8_dense_weight=args.v8_dense_weight,
+        max_synthetic_per_source=syn_caps,
     )
     return 0
 

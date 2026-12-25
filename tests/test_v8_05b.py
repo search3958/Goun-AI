@@ -261,14 +261,17 @@ class V8DenseSFTDataTests(unittest.TestCase):
         return cats
 
     def test_counts_format_priority_and_unique(self):
+        # v8.1: abstention を 100〜140 件 (全体の ~2%) に絞り、知識・対話・IT 用語を増厚した
         cats = self._cats()
-        self.assertGreaterEqual(cats["knowledge_qa"], 1500)
-        self.assertGreaterEqual(cats["math_step"], 2500)
+        self.assertGreaterEqual(cats["knowledge_qa"], 2000)
+        self.assertGreaterEqual(cats["math_step"], 1500)
         self.assertGreaterEqual(cats["logic_puzzle"], 400)
-        self.assertGreaterEqual(cats["dialogue"], 220)
-        self.assertGreaterEqual(cats["abstention"], 700)
+        self.assertGreaterEqual(cats["dialogue"], 300)
+        self.assertGreaterEqual(cats["abstention"], 100)
+        self.assertLessEqual(cats["abstention"], 140)
+        self.assertLessEqual(cats["abstention"] / float(len(self.items)), 0.03)
         self.assertGreaterEqual(cats["explain_vs_code"], 150)
-        self.assertGreaterEqual(sum(1 for it in self.items if it["priority"]), 5000)
+        self.assertGreaterEqual(sum(1 for it in self.items if it["priority"]), 4000)
         texts = [it["text"] for it in self.items]
         self.assertEqual(len(texts), len(set(texts)))
         for it in self.items:
@@ -284,8 +287,8 @@ class V8DenseSFTDataTests(unittest.TestCase):
         self.assertGreaterEqual(subs.get("element", 0), 80)
         self.assertGreaterEqual(subs.get("history", 0), 70)
         self.assertGreaterEqual(subs.get("it_term", 0), 90)
-        self.assertGreaterEqual(subs.get("short_expr", 0), 1000)
-        self.assertGreaterEqual(subs.get("sentence_expr", 0), 700)
+        self.assertGreaterEqual(subs.get("short_expr", 0), 550)
+        self.assertGreaterEqual(subs.get("sentence_expr", 0), 350)
         self.assertGreaterEqual(subs.get("weekday", 0), 80)
 
     def test_math_short_expr_and_sentence_accuracy(self):
@@ -341,7 +344,8 @@ class V8DenseSFTDataTests(unittest.TestCase):
 
     def test_abstention_patterns_and_short_answers(self):
         abst = [it for it in self.items if it["category"] == "abstention"]
-        self.assertGreaterEqual(len(abst), 700)
+        self.assertGreaterEqual(len(abst), 100)
+        self.assertLessEqual(len(abst), 140)
         self.assertTrue(any("ギンガムキャット" in it["text"] for it in abst))
         self.assertTrue(any("2027年のノーベル賞" in it["text"] for it in abst))
         self.assertTrue(any("分かりません。" in it["text"] for it in abst))
@@ -546,14 +550,18 @@ class V8KaggleScriptTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             out = res.stdout
             for needle in (
-                "--preset 0.25b", "--micro-batch 16", "--seq-len 512", "--grad-checkpoint",
+                "--preset 0.25b", "--micro-batch 12", "--seq-len 256",
                 "--optimizer-bits 8", "--dynamic-batch --dynamic-batch-first 8 --dynamic-batch-switch-frac 0.25",
-                "--router-bias-schedule linear", "--lr 8e-4", "--sft-final-frac 0.08",
-                "--sft-dense-ratio 0.8", "--include-v8-dense", "--v8-dense-weight 2.0",
-                "--save-eval-windows", "micro-batch 8 4 2", "[v8 0.25b]",
+                "--router-bias-schedule linear --router-bias-start-mult 4.0 --router-bias-end-mult 1.0",
+                "--lr 8e-4", "--sft-final-frac 0.08",
+                "--sft-dense-ratio 0.8", "--sft-dense-abstention-cap 0.04",
+                "--weights-profile v8_1", "--include-v8-dense", "--v8-dense-weight 2.0",
+                "--save-eval-windows", "mb=12/gc=1", "[v8 0.25b]",
             ):
                 self.assertIn(needle, out, needle)
             self.assertIn("--time-limit 600", out)
+            # v8.1: 0.25b は grad_checkpoint 既定 OFF (OOM 時のみ自動で ON へ降格)
+            self.assertNotIn("--grad-checkpoint", out)
 
     def test_05b_dry_run(self):
         with tempfile.TemporaryDirectory() as td:
@@ -567,7 +575,7 @@ class V8KaggleScriptTests(unittest.TestCase):
                 "--preset 0.5b", "--micro-batch 8", "--seq-len 512", "--grad-checkpoint",
                 "--optimizer-bits 8", "--dynamic-batch --dynamic-batch-first 4 --dynamic-batch-switch-frac 0.25",
                 "--router-bias-schedule linear", "--lr 6e-4", "--sft-final-frac 0.08",
-                "micro-batch 4 2", "[v8 0.5b]",
+                "mb=4/gc=1", "mb=2/gc=1", "[v8 0.5b]",
             ):
                 self.assertIn(needle, out, needle)
             # --model-size の CLI 指定も同じ
@@ -598,9 +606,12 @@ class V8KaggleScriptTests(unittest.TestCase):
             res025 = run(["bash", str(td / "scripts" / "kaggle_train_t4x2.sh"), "--preset", "0.25b",
                           "--dry-run"], cwd=td)
             self.assertEqual(res025.returncode, 0, res025.stderr)
-            for needle in ("--preset 0.25b", "--grad-checkpoint", "--optimizer-bits 8",
-                           "--micro-batch 16", "--dynamic-batch --dynamic-batch-first 8"):
+            for needle in ("--preset 0.25b", "--optimizer-bits 8",
+                           "--micro-batch 12", "--seq-len 256",
+                           "--dynamic-batch --dynamic-batch-first 8",
+                           "corpus_weights_profile=v8_1"):
                 self.assertIn(needle, res025.stdout, needle)
+            self.assertNotIn("--grad-checkpoint", res025.stdout)
 
 
 if __name__ == "__main__":

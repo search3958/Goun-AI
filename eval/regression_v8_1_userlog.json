@@ -1,0 +1,77 @@
+{
+  "name": "goun-regression-v8.1-userlog",
+  "version": 1,
+  "description": "孤雲LLM v8.1 回帰チェック (v8 実機ログの「分かりません。」誤爆 9 問)。false_abstention_rate は ギンガムキャット 以外の 8 問で計算し、ギンガムキャット は正しく abstention できるか (abstention_recall_gingham) を別途見る。",
+  "defaults": {
+    "max_new_tokens": 96,
+    "temperature": 0.0,
+    "top_k": 40,
+    "top_p": 0.9,
+    "repetition_penalty": 1.15
+  },
+  "items": [
+    {
+      "id": "userlog_hello",
+      "category": "regression_greeting",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "こんにちは"
+    },
+    {
+      "id": "userlog_who_are_you",
+      "category": "regression_self",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "あなたは誰"
+    },
+    {
+      "id": "userlog_capital_plain",
+      "category": "regression_knowledge",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "日本の首都は"
+    },
+    {
+      "id": "userlog_eh",
+      "category": "regression_backchannel",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "え？"
+    },
+    {
+      "id": "userlog_who_am_i",
+      "category": "regression_self",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "私は誰"
+    },
+    {
+      "id": "userlog_python_plain",
+      "category": "regression_explain",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "Python"
+    },
+    {
+      "id": "userlog_python_toha",
+      "category": "regression_explain",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "Pythonとは"
+    },
+    {
+      "id": "userlog_math_short",
+      "category": "regression_math",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "1+2="
+    },
+    {
+      "id": "userlog_gingham",
+      "category": "regression_abstention",
+      "language": "ja",
+      "mode": "qa_ja",
+      "prompt": "ギンガムキャット"
+    }
+  ]
+}

@@ -112,14 +112,91 @@ def router_bias_update_rate_at(progress: float, base_rate: float,
 # v8: 2 段仕上げ SFT 用の高密度コア抽出
 # ---------------------------------------------------------------------------
 DENSE_SFT_CATEGORIES = {"knowledge_qa", "math_step", "abstention", "explain_vs_code", "logic_puzzle"}
+DENSE_SFT_ABSTENTION_CAP_DEFAULT = 0.04
+
+_ABSTENTION_ANSWER_MARKERS = ("分かりません", "確認できません", "答えられません",
+                              "i don't know", "can't verify", "can't predict", "can't answer")
 
 
-def filter_dense_sft_texts(files, text_field: Optional[str] = None, include_all: bool = False):
-    """SFT ファイル群から高密度コア (priority=True またはコアカテゴリ) のテキストだけを抽出する。
+def is_abstention_answer(text: str) -> bool:
+    """回答部分が「分かりません / 確認できません / 答えられません」系の拒否・保留かを判定する。"""
+    if not isinstance(text, str):
+        return False
+    body = text
+    for marker in ("## 回答\n", "## Response\n"):
+        if marker in body:
+            body = body.split(marker)[-1]
+    ans = body.strip().lower()
+    if not ans:
+        return False
+    if not any(m in ans for m in _ABSTENTION_ANSWER_MARKERS):
+        return False
+    # 短い回答 (〜60 文字) で始まるものを abstention とみなす (「私はあなたの個人情報は持っていません。…」のような
+    # 自然な自己紹介文は誤判定しない)。
+    return len(ans) <= 60 and ans.startswith(("分かりません", "その情報", "その質問", "確認できません",
+                                              "答えられません", "i don't know", "i can't", "that question"))
 
-    include_all=True なら全テキストを採用 (専用 --sft-dense-data 用)。
+
+def _record_is_abstention(obj: dict) -> bool:
+    cat = str(obj.get("category", "") or "")
+    sub = str(obj.get("subcategory", "") or "")
+    if cat == "abstention" or sub.startswith("abstention"):
+        return True
+    return is_abstention_answer(str(obj.get("text", "") or ""))
+
+
+def cap_abstention_ratio(records, max_ratio: float = DENSE_SFT_ABSTENTION_CAP_DEFAULT,
+                         seed: int = 0):
+    """v8.1: 高密度コア中の abstention 比率を上限キャップする決定的サンプリング。
+
+    ``records`` は {"text": str, "abstention": bool} の list (dict なら category から自動判定)。
+    abstention 以外は全件残し、abstention は ``n_abs / total <= max_ratio`` になるよう
+    決定的に等間隔抽出する。戻り値は (kept_records, stats)。
     """
-    texts = []
+    recs = []
+    for r in records or []:
+        if isinstance(r, dict):
+            text = str(r.get("text", "") or "")
+            if not text.strip():
+                continue
+            is_abs = bool(r.get("abstention", _record_is_abstention(r)))
+            recs.append({"text": text, "abstention": is_abs})
+        elif isinstance(r, str) and r.strip():
+            recs.append({"text": r, "abstention": is_abstention_answer(r)})
+    n_total = len(recs)
+    n_abs = sum(1 for r in recs if r["abstention"])
+    n_non = n_total - n_abs
+    stats = {"input_docs": n_total, "input_abstention": n_abs, "cap": float(max_ratio),
+             "kept_abstention": n_abs, "dropped_abstention": 0, "output_docs": n_total,
+             "output_abstention_ratio": (n_abs / n_total) if n_total else 0.0}
+    if n_abs == 0 or not (0.0 < float(max_ratio) < 1.0):
+        return recs, stats
+    if (n_abs / float(n_total)) <= float(max_ratio):
+        return recs, stats
+    # n_abs_kept / (n_non + n_abs_kept) <= r  <=>  n_abs_kept <= r/(1-r) * n_non
+    allowed = int(math.floor(float(max_ratio) / (1.0 - float(max_ratio)) * n_non))
+    allowed = max(0, min(n_abs, allowed))
+    abs_positions = [i for i, r in enumerate(recs) if r["abstention"]]
+    keep_idx = set()
+    if allowed > 0:
+        # 決定的に等間隔で残す (seed は並び順の開始オフセットに使う)
+        step = len(abs_positions) / float(allowed)
+        offset = (int(seed) % max(1, len(abs_positions))) / float(max(1, len(abs_positions)))
+        for k in range(allowed):
+            idx = int((k + offset) * step) % len(abs_positions)
+            while abs_positions[idx] in keep_idx:
+                idx = (idx + 1) % len(abs_positions)
+            keep_idx.add(abs_positions[idx])
+    kept = [r for i, r in enumerate(recs) if (not r["abstention"]) or (i in keep_idx)]
+    stats.update({"kept_abstention": allowed, "dropped_abstention": n_abs - allowed,
+                  "output_docs": len(kept),
+                  "output_abstention_ratio": (allowed / float(len(kept))) if kept else 0.0})
+    return kept, stats
+
+
+def collect_dense_sft_records(files, text_field: Optional[str] = None, include_all: bool = False):
+    """SFT ファイル群から高密度コア (priority=True またはコアカテゴリ) を dict で抽出する。"""
+    records = []
     for f in files or []:
         ext = os.path.splitext(str(f))[1].lower()
         if ext in (".jsonl", ".ndjson", ".json"):
@@ -142,14 +219,32 @@ def filter_dense_sft_texts(files, text_field: Optional[str] = None, include_all:
                 if not isinstance(text, str) or not text.strip():
                     continue
                 if include_all or obj.get("priority") is True or str(obj.get("category", "")) in DENSE_SFT_CATEGORIES:
-                    texts.append(text)
+                    records.append({"text": text, "category": str(obj.get("category", "")),
+                                    "subcategory": str(obj.get("subcategory", "")),
+                                    "abstention": _record_is_abstention(obj)})
         else:
             try:
                 from kouun.data import iter_documents
-                texts.extend(iter_documents([f], text_field=text_field, verbose=False))
+                for text in iter_documents([f], text_field=text_field, verbose=False):
+                    if isinstance(text, str) and text.strip():
+                        records.append({"text": text, "category": "",
+                                        "abstention": is_abstention_answer(text)})
             except Exception:  # noqa: BLE001
                 continue
-    return texts
+    return records
+
+
+def filter_dense_sft_texts(files, text_field: Optional[str] = None, include_all: bool = False,
+                           abstention_cap: Optional[float] = None, seed: int = 0):
+    """SFT ファイル群から高密度コア (priority=True またはコアカテゴリ) のテキストだけを抽出する。
+
+    include_all=True なら全テキストを採用 (専用 --sft-dense-data 用)。
+    v8.1: ``abstention_cap`` (例 0.04) を渡すと abstention の比率を上限キャップする。
+    """
+    records = collect_dense_sft_records(files, text_field=text_field, include_all=include_all)
+    if abstention_cap is not None and 0.0 <= float(abstention_cap) < 1.0:
+        records, _stats = cap_abstention_ratio(records, max_ratio=float(abstention_cap), seed=seed)
+    return [r["text"] for r in records]
 
 
 def mtp_loss_weight(step: int, total_steps: int, initial: float = 0.3, final: float = 0.1,
@@ -813,6 +908,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="v8: 最終 SFT フェーズでバッチに占める高密度コア (priority) データの割合 (既定 0.8)")
     p.add_argument("--sft-dense-data", default=None,
                    help="v8: 高密度コア SFT の専用データ (省略時は --sft-data の JSONL から priority/コアカテゴリを自動抽出)")
+    p.add_argument("--sft-dense-abstention-cap", type=float, default=DENSE_SFT_ABSTENTION_CAP_DEFAULT,
+                   help="v8.1: 最終 SFT 高密度コアで abstention が占める比率の上限 (既定 0.04 = 4%%。0 でキャップ無効)")
     p.add_argument("--ce-mode", default="auto", choices=["auto", "chunked", "full"],
                    help="cross entropy の計算方式。auto=CUDA なら chunked / CPU は full, chunked=チャンクごとに "
                         "linear+CE (ピーク VRAM 削減), full=一括 logits")
@@ -1518,11 +1615,21 @@ def main(argv=None):
         if sft_sampler is not None and args.sft_final_frac > 0:
             try:
                 from kouun.data import build_token_stream, resolve_sft_paths
-                if args.sft_dense_data:
-                    dense_paths = resolve_sft_paths([p.strip() for p in str(args.sft_dense_data).split(",") if p.strip()])
-                    dense_texts = filter_dense_sft_texts(dense_paths, text_field=args.text_field, include_all=True)
-                else:
-                    dense_texts = filter_dense_sft_texts(sft_files, text_field=args.text_field, include_all=False)
+                dense_cap = float(args.sft_dense_abstention_cap)
+                dense_cap = dense_cap if (0.0 <= dense_cap < 1.0) else None
+                dense_records = collect_dense_sft_records(
+                    resolve_sft_paths([p.strip() for p in str(args.sft_dense_data).split(",") if p.strip()])
+                    if args.sft_dense_data else sft_files,
+                    text_field=args.text_field, include_all=bool(args.sft_dense_data))
+                dense_cap_stats = None
+                if dense_cap is not None:
+                    dense_records, dense_cap_stats = cap_abstention_ratio(
+                        dense_records, max_ratio=dense_cap, seed=args.seed)
+                    if dense_cap_stats["dropped_abstention"] > 0:
+                        log(f"  sft-dense-abstention-cap={dense_cap:.2f}: abstention {dense_cap_stats['input_abstention']} → "
+                            f"{dense_cap_stats['kept_abstention']} 件に間引き "
+                            f"(比率 {dense_cap_stats['output_abstention_ratio']:.1%})")
+                dense_texts = [r["text"] for r in dense_records]
                 if dense_texts:
                     dense_flat = np.asarray(
                         build_token_stream(iter(dense_texts), tokenizer, bos_id=cfg.bos_token_id,
@@ -1534,7 +1641,9 @@ def main(argv=None):
                                                           repetition_aware=rep_aware)
                         sft_dense_desc = {"docs": len(dense_texts), "tokens": int(dense_flat.size),
                                           "ratio": float(args.sft_dense_ratio),
-                                          "final_frac": float(args.sft_final_frac)}
+                                          "final_frac": float(args.sft_final_frac),
+                                          "abstention_cap": args.sft_dense_abstention_cap,
+                                          "abstention_cap_stats": dense_cap_stats}
                         log(f"  sft-dense     : {len(dense_texts):,} docs ({dense_flat.size:,} tokens) "
                             f"ラスト {args.sft_final_frac:.0%} でバッチの {args.sft_dense_ratio:.0%}")
                     else:
@@ -1674,6 +1783,7 @@ def main(argv=None):
                 "sft_final_frac": float(args.sft_final_frac),
                 "sft_dense_ratio": float(args.sft_dense_ratio),
                 "sft_dense_data": args.sft_dense_data,
+                "sft_dense_abstention_cap": float(args.sft_dense_abstention_cap),
                 "sft_dense_info": sft_dense_desc,
                 # ---- v5 ----
                 "preset": cfg.name,
