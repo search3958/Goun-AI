@@ -68,12 +68,13 @@ class AdaptiveMixer:
                  roles: Optional[Dict[str, str]] = None,
                  sft_blend: float = 0.1,
                  difficulty_sampling: bool = False, difficulty_gamma: float = 0.5,
-                 difficulty_ema: float = 0.9):
+                 difficulty_ema: float = 0.9, difficulty_update_every: int = 1):
         self.names: List[str] = []
         self.arrays: Dict[str, np.ndarray] = {}
         self.samplers: Dict[str, object] = {}
         self.diff_samplers: Dict[str, DifficultyBlockSampler] = {}
         self.difficulty_sampling = bool(difficulty_sampling)
+        self.difficulty_update_every = max(1, int(difficulty_update_every))
         self.last_sample_ranges: List[Tuple[str, int]] = []
         self.val_batches: Dict[str, tuple] = {}
         self.seq_len = int(seq_len)
@@ -97,7 +98,8 @@ class AdaptiveMixer:
             if self.difficulty_sampling:
                 ds = DifficultyBlockSampler(arr, self.seq_len, seed=seed + len(self.names),
                                             device=self.device, repetition_aware=repetition_aware,
-                                            gamma=difficulty_gamma, ema_decay=difficulty_ema)
+                                            gamma=difficulty_gamma, ema_decay=difficulty_ema,
+                                            update_every=self.difficulty_update_every)
                 self.diff_samplers[name] = ds
                 self.samplers[name] = ds
             else:
@@ -212,7 +214,7 @@ class AdaptiveMixer:
         if not self.difficulty_sampling:
             return 0
         if hasattr(row_losses, "detach"):
-            vals = row_losses.detach().float().cpu().view(-1)
+            vals = row_losses.detach().float().reshape(-1)
         else:
             vals = torch.tensor([float(x) for x in row_losses], dtype=torch.float32)
         off = 0
@@ -223,8 +225,14 @@ class AdaptiveMixer:
             ds = self.diff_samplers.get(name)
             if ds is not None and seg.numel() > 0:
                 ds.last_rows = ds.last_rows[: c]
-                n_total += ds.update(seg)
+                n_total += ds.update(seg, rows=ds.last_rows)
         return n_total
+
+    def flush_difficulty(self) -> int:
+        """v9: update_every でためた難度更新の残りを反映する (学習終了 / checkpoint 保存時)。"""
+        if not self.difficulty_sampling:
+            return 0
+        return sum(ds.flush() for ds in self.diff_samplers.values())
 
     def sync_difficulty_dist(self, device=None) -> int:
         if not self.difficulty_sampling:

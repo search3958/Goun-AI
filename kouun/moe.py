@@ -35,7 +35,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .components import SwiGLU, autocast_disabled
+from .components import SwiGLU, _is_compiling, autocast_disabled
 
 if TYPE_CHECKING:  # pragma: no cover
     from .config import KouunConfig
@@ -69,12 +69,16 @@ def _expert_compute_dtype(flat: torch.Tensor) -> torch.dtype:
 
 
 def _device_bincount(idx: torch.Tensor, n: int) -> torch.Tensor:
-    """idx (int) の出現回数をデバイス上で数える (CPU 転送なし)。"""
+    """idx (int) の出現回数をデバイス上で数える (CPU 転送なし)。
+
+    v9: torch.compile トレース中は固定 shape の scatter_add_ を使う (bincount は出力 shape が
+    データ依存で graph break になる)。eager では従来どおり bincount。
+    """
     idx = idx.reshape(-1).to(torch.int64)
-    if idx.device.type in ("cpu", "cuda"):
-        return torch.bincount(idx, minlength=n)[:n].to(torch.int64)
-    ones = torch.ones_like(idx, dtype=torch.int64)
-    return torch.zeros(n, dtype=torch.int64, device=idx.device).scatter_add_(0, idx, ones)
+    if _is_compiling() or idx.device.type not in ("cpu", "cuda"):
+        ones = torch.ones_like(idx, dtype=torch.int64)
+        return torch.zeros(int(n), dtype=torch.int64, device=idx.device).scatter_add_(0, idx, ones)
+    return torch.bincount(idx, minlength=n)[:n].to(torch.int64)
 
 
 # v6.1: token 割り当て index [0,0,..,1,1,..] を (N,k,device) ごとにキャッシュして毎 forward の
@@ -83,6 +87,9 @@ _TOKEN_ARANGE_CACHE: dict = {}
 
 
 def _token_arange(n_tokens: int, k: int, device: torch.device) -> torch.Tensor:
+    if _is_compiling():
+        # compile 中はグローバルキャッシュを触らない (定数はトレース時にそのまま焼き込まれる)
+        return torch.arange(int(n_tokens), device=device, dtype=torch.int64).repeat_interleave(int(k))
     key = (int(n_tokens), int(k), str(device))
     cached = _TOKEN_ARANGE_CACHE.get(key)
     if cached is not None:
@@ -326,6 +333,10 @@ def _padded_buffers(flat: torch.Tensor, topk_idx: torch.Tensor, topk_weight: tor
     """割り当てを [E*cap] のパッド済みバッファ (token id / weight) に詰める。
 
     各 expert は重み降順で上位 cap 件だけ残す (capacity 超過分はドロップ)。
+
+    v9: boolean mask のデータ依存 index (`order[keep]` → nonzero) を廃止し、破棄行は
+    ダミーの末尾スロット (index = E*cap) に scatter してから切り落とす。形状が常に静的で
+    torch.compile の graph break ゼロ (結果は従来と同一)。
     """
     N = flat.shape[0]
     k = top_k
@@ -334,13 +345,17 @@ def _padded_buffers(flat: torch.Tensor, topk_idx: torch.Tensor, topk_weight: tor
     tok_ids = _token_arange(N, k, flat.device)
     order, e_sorted, pos, counts = _group_sort(flat_e, flat_w, n_experts)
     keep = pos < cap
-    sel = order[keep]
-    slot = e_sorted[keep] * cap + pos[keep]
-    buf_tok = torch.zeros(n_experts * cap, dtype=torch.int64, device=flat.device)
-    buf_tok.scatter_(0, slot, tok_ids[sel])
-    buf_w = torch.zeros(n_experts * cap, dtype=torch.float32, device=flat.device)
-    buf_w.scatter_(0, slot, flat_w[sel])
-    return buf_tok, buf_w, keep, order, e_sorted, pos, flat_w, counts
+    slot = e_sorted * cap + pos
+    dump = torch.full_like(slot, int(n_experts * cap))
+    slot_safe = torch.where(keep, slot, dump)
+    tok_ord = tok_ids[order]
+    w_ord = flat_w[order]
+    total = int(n_experts * cap)
+    buf_tok = torch.zeros(total + 1, dtype=torch.int64, device=flat.device)
+    buf_tok = buf_tok.scatter_(0, slot_safe, torch.where(keep, tok_ord, torch.zeros_like(tok_ord)))
+    buf_w = torch.zeros(total + 1, dtype=torch.float32, device=flat.device)
+    buf_w = buf_w.scatter_(0, slot_safe, torch.where(keep, w_ord, torch.zeros_like(w_ord)))
+    return buf_tok[:total], buf_w[:total], keep, order, e_sorted, pos, flat_w, counts
 
 
 class MoERouter(nn.Module):
@@ -906,7 +921,7 @@ class DeepSeekMoE(nn.Module):
         else:   # sparse
             capacity = (self._capacity_for(N)
                         if (use_capacity and self.capacity_factor is not None) else None)
-        on_cpu = flat.device.type == "cpu"
+        on_cpu = flat.device.type == "cpu" and not _is_compiling()
         if (not self.training) and capacity is None and N * self.top_k <= self.DECODE_MAX_ASSIGN:
             # 生成 (T=1 等): 選ばれた top_k 個の expert だけ実行
             out = self._dispatch_decode(flat, out, topk_idx, topk_weight)

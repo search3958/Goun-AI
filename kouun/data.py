@@ -876,7 +876,8 @@ class DifficultyBlockSampler:
     """
 
     def __init__(self, flat_ids, seq_len: int, seed: int = 0, device=None,
-                 repetition_aware: bool = True, gamma: float = 0.5, ema_decay: float = 0.9):
+                 repetition_aware: bool = True, gamma: float = 0.5, ema_decay: float = 0.9,
+                 update_every: int = 1):
         self.data_np = np.asarray(flat_ids, dtype=np.int32)
         self.seq_len = int(seq_len)
         if self.data_np.size < self.seq_len + 3:
@@ -886,6 +887,11 @@ class DifficultyBlockSampler:
         self.repetition_aware = bool(repetition_aware)
         self.gamma = float(gamma)
         self.ema_decay = float(ema_decay)
+        # v9: update 呼び出し N 回 (≒ N step) 分をデバイス上にため、1 回だけ CPU へ転送する。
+        self.update_every = max(1, int(update_every))
+        self._pending_rows: list = []
+        self._pending_losses: list = []
+        self._pending_updates = 0
         self.rng = np.random.default_rng(int(seed) + 4242)
         self.data_t = torch.from_numpy(self.data_np)
         self.last_rows = []
@@ -906,6 +912,9 @@ class DifficultyBlockSampler:
         self._ptr = 0
         self._epochs = 0
         self._weights = np.full(self.n_blocks, 1.0 / max(1, self.n_blocks), dtype=np.float64)
+        self._pending_rows = []
+        self._pending_losses = []
+        self._pending_updates = 0
 
     def set_seq_len(self, seq_len: int) -> None:
         seq_len = int(seq_len)
@@ -967,18 +976,71 @@ class DifficultyBlockSampler:
         self.last_rows = blocks.tolist()
         return ids, ids.clone()
 
-    def update(self, row_losses) -> int:
-        """最後にサンプルした行の loss (list / テンソル) でブロック難度 EMA を更新する。"""
+    def update(self, row_losses, rows=None) -> int:
+        """最後にサンプルした行の loss (list / テンソル) でブロック難度 EMA を更新する。
+
+        v9: ``update_every > 1`` のときは loss テンソルをデバイス上にため、update 呼び出し
+        N 回 (≒ N step) 分たまったら 1 回だけ CPU へ転送する (戻り値はフラッシュした行数。
+        未フラッシュなら 0)。``rows`` を渡すとそのブロック番号列を使う (mixer 経由のときは必須)。
+        """
+        if self.update_every <= 1:
+            return self._apply_rows(row_losses, rows)
+        if hasattr(row_losses, "detach"):
+            vals = row_losses.detach().float().reshape(-1)
+        else:
+            vals = torch.tensor([float(x) for x in row_losses], dtype=torch.float32)
+        nv = int(vals.numel())
+        if rows is None:
+            rows = self.last_rows[:nv]
+        self._pending_losses.append(vals)
+        self._pending_rows.extend([int(r) for r in list(rows)[:nv]])
+        self._pending_updates += 1
+        if self._pending_updates < self.update_every:
+            return 0
+        return self.flush()
+
+    def _apply_rows(self, row_losses, rows=None) -> int:
         if hasattr(row_losses, "detach"):
             vals = row_losses.detach().float().cpu().tolist()
         else:
             vals = [float(x) for x in row_losses]
-        n = min(len(vals), len(self.last_rows))
+        if rows is None:
+            rows = self.last_rows
+        n = min(len(vals), len(rows))
         for i in range(n):
             v = float(vals[i])
             if not math.isfinite(v):
                 continue
-            b = int(self.last_rows[i])
+            b = int(rows[i])
+            self._sum[b] += v
+            self._cnt[b] += 1.0
+        self._apply_deltas()
+        return n
+
+    def flush(self) -> int:
+        """update_every でためた loss をまとめて反映する (残りが無ければ no-op)。"""
+        if not self._pending_rows:
+            return 0
+        rows = self._pending_rows
+        losses = self._pending_losses
+        self._pending_rows = []
+        self._pending_losses = []
+        self._pending_updates = 0
+        if losses:
+            try:
+                vals = torch.cat([c.reshape(-1) for c in losses]).detach().float().cpu().tolist()
+            except Exception:  # noqa: BLE001  (デバイス混在など)
+                vals = []
+                for c in losses:
+                    vals.extend(c.detach().float().cpu().reshape(-1).tolist())
+        else:
+            vals = []
+        n = min(len(vals), len(rows))
+        for i in range(n):
+            v = float(vals[i])
+            if not math.isfinite(v):
+                continue
+            b = int(rows[i])
             self._sum[b] += v
             self._cnt[b] += 1.0
         self._apply_deltas()
@@ -993,11 +1055,14 @@ class DifficultyBlockSampler:
         step_mean = np.zeros(self.n_blocks, dtype=np.float64)
         step_mean[touched] = d_sum[touched] / d_cnt[touched]
         d = self.ema_decay
-        for b in np.nonzero(touched)[0]:
-            if self.obs_count[b] == 0:
-                self.loss_ema[b] = step_mean[b]
-            else:
-                self.loss_ema[b] = d * self.loss_ema[b] + (1.0 - d) * step_mean[b]
+        # v9: Python ループをやめ numpy のベクトル演算で一括更新
+        touched_idx = np.nonzero(touched)[0]
+        fresh = touched_idx[self.obs_count[touched_idx] == 0]
+        seen = touched_idx[self.obs_count[touched_idx] > 0]
+        if fresh.size:
+            self.loss_ema[fresh] = step_mean[fresh]
+        if seen.size:
+            self.loss_ema[seen] = d * self.loss_ema[seen] + (1.0 - d) * step_mean[seen]
         self.obs_count[touched] += d_cnt[touched].astype(np.int64)
         self._prev_sum = self._sum.copy()
         self._prev_cnt = self._cnt.copy()

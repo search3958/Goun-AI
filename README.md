@@ -1299,3 +1299,72 @@ v8（`11211dd`、0.25b / TIME_LIMIT=900）の実機ログで `こんにちは`�
 ### 12-6. テスト
 
 `tests/test_v8_1_features.py`（21 テスト）+ `tests/test_v8_05b.py` 更新。合計 **261 テスト全合格**。
+
+---
+
+## 13. v9 アップデート（極限高速化パック: SSD撤去 turbo / compile / FP16 CE / 同期撤去）
+
+T4×2 の実測プロファイル (`mb=32, seq=256, FP16 AMP, DDP=796.5 ms/step = 20,570 tok/s, MFU 4.5%`) で確定した
+ボトルネックを潰す **opt-in 高速化パック**。既存プリセット・既定挙動は完全互換のまま。
+
+| 実測ボトルネック | 実測 | v9 の対策 |
+|---|---:|---|
+| SSM (Mamba-2 SSD) 9 層 | fwd 145ms / 帰属 395.7ms (52.5%) | **`0.1b_turbo`**: 全 12 層 GQA Attention (3 層の実測 11.9ms 基準) + Dense SwiGLU ff576 |
+| eager 実行 | compile default 単体で 1.62× | `--compile default` 既定化 (DDP でも有効)、`bincount` / boolean-mask index の graph break を全廃 (fullgraph 検証済み)、`reduce-overhead` は `cudagraph_mark_step_begin()` 対応 |
+| FP32 logits の実体化 (lm_head+CE+MTP) | fwd 43.7ms + bwd ~100ms | `--ce-fp16` (FP16/BF16 logits のまま log_softmax、`[chunk,16384]` FP32 copy 廃止)、`--mtp-ce-every 2` (MTP CE 半周期)、`--mtp-skip-weight 0.02` (終盤 MTP CE 省略、パラメータはゼロ寄与でグラフ接続) |
+| MoE dispatch `index_add` / bmm | fwd 62.7ms (16%) | `turbo` は `--ffn-arch dense --dense-ff 576` で Dense SwiGLU に置換 (`--ffn-arch moe` で従来 MoE も選択可) |
+| 同期・小 H2D | finite check 139.6ms (wall)、difficulty .cpu().tolist 37.5ms、cudaMemcpyAsync 204回/step | `--finite-check-every N` (GradScaler まわりは scale 減少で skip 検知)、`--difficulty-update-every N` (デバイス保持＋まとめ flush、numpy ループ廃止)、mask スカラー / SFT pattern テンソルを起動時キャッシュ |
+| DDP | allreduce +42.4ms | `--ddp-bucket-cap-mb` 既定 25→**100**、難度 allreduce も flush 時のみ |
+| 会話品質 (過学習) | train lm 1.59 vs eval 4.74 | 0.1b / 0.1b_turbo のスクリプト既定に `SFT_FINAL_FRAC=0.04` (穏やか)・`router_bias 4.0→1.0`・`sft_dense_abstention_cap 0.04` をプリセット化、turbo は対話比率を厚め (`jp_curated_chat=24, oasst_ja=16, dolly_ja=12, smol_smoltalk=16`) |
+
+### 13-1. 新プリセット `0.1b_turbo`
+
+| preset | 層構成 | FFN | 総パラメータ | active |
+|---|---|---|---:|---:|
+| `0.1b` (既存互換) | SSM 9 + Attn 3 | MoE 12+1 top2 ff192 | 73,991,520 (vocab 16384) | 38,602,080 |
+| **`0.1b_turbo`** | **Attn 12 (SSM 0)** | **Dense SwiGLU ff576** | **28,951,272 (vocab 16384)** | **28,951,272** |
+
+※ `0.1b_turbo` の `dense_ff=576` は MoE active 3 expert 分 (3×512×192) と同容量。`--attn-window W` で sliding window も選択可。
+
+### 13-2. 新フラグ (`scripts/train.py`)
+
+```
+--preset 0.1b_turbo | --fast-arch turbo | --ffn-arch moe|dense | --dense-ff N | --attn-window W
+--compile off|auto|on|default|reduce-overhead   (CUDAGraphs は cudagraph_mark_step_begin 済み)
+--ce-fp16                                         FP16/BF16 logits のまま log_softmax + CE
+--mtp-ce-every N / --mtp-skip-weight W            MTP CE の半周期化 / 終盤省略
+--finite-check-every N                            loss/grad 有限性 .item() を N step に 1 回
+--difficulty-update-every N                       DifficultyBlockSampler の更新を N step にまとめ
+--ddp-bucket-cap-mb MB                            既定 100 (旧 25)
+```
+
+### 13-3. Kaggle T4×2・2 分判定コマンド
+
+```bash
+# 既存のキャッシュ (corpus/sft/tokenizer) がある Kaggle 環境で:
+./scripts/kaggle_train_t4x2.sh --preset 0.1b_turbo --ten-min --time-limit 120 --steps 0 \
+  --save-every 0 --no-eval-suite --cache-dir /kaggle/input/goun-cache
+# (--cache-dir 省略でも /kaggle/input/goun-cache 等を自動検出)
+
+# 直接 torchrun で回す場合 (data/ と tokenizer が既にある前提):
+torchrun --standalone --nproc_per_node=2 scripts/train.py \
+  --data data/corpus --tokenizer outputs/kouun-0.1b_turbo/tokenizer.json --out outputs/kouun-0.1b_turbo \
+  --preset 0.1b_turbo --vocab-size auto --steps 0 --time-limit 120 --seq-len 256 --micro-batch 32 \
+  --compile default --ce-fp16 --mtp-ce-every 2 --mtp-skip-weight 0.02 \
+  --finite-check-every 4 --difficulty-update-every 8 --ddp-bucket-cap-mb 100 \
+  --difficulty-sampling auto --selective-loss-alpha 0.2 --z-loss 1e-4 --mtp-weight-end 0.02 \
+  --ema --ema-every 4 --ema-decay 0.985 --log-every 5 --save-every 0
+```
+
+判定はログの `tokens ... | <elapsed>s`（または `training_log.json` の `tokens_seen` / `elapsed_sec`）から
+`tok/s = tokens_seen / elapsed_sec` を算出（global = 2 GPU 合計、8192 tok/step/rank × 2）。
+基準: baseline 20,570 tok/s → **≥ 68k tok/s (`step ≤ ~235ms`) で 4×**。
+
+### 13-4. CPU ベンチ (`scripts/bench_v9.py`)
+
+`python scripts/bench_v9.py --device cpu --size tiny --variants baseline,turbo,turbo_ce16` で CPU でも比較可能
+(tiny 構成: n_layers 4, d_model 128, vocab 1024)。
+
+### 13-5. テスト
+
+`tests/test_v9_speed.py` (33 テスト) を追加。既存 261 + 新規 33 = **294 テスト全合格**、`py_compile` / `bash -n` 合格。

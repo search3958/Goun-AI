@@ -132,7 +132,11 @@ class KouunBlock(nn.Module):
         else:
             raise ValueError(f"unknown layer type: {self.layer_type}")
         self.norm2 = RMSNorm(cfg.d_model, cfg.eps)
-        if cfg.moe_mode == "lora":
+        # v9: ffn_arch="dense" は Dense SwiGLU FFN (MoE ではなく 1 本の FFN。0.1b_turbo 用)
+        self.dense_ffn = (getattr(cfg, "ffn_arch", "moe") == "dense")
+        if self.dense_ffn:
+            self.moe = SwiGLU(cfg.d_model, cfg.dense_ff_dim)
+        elif cfg.moe_mode == "lora":
             self.moe = LoRAMoE(cfg)
         elif getattr(cfg, "moe_micro_lora", False):
             self.moe = MicroLoRAMoE(cfg)
@@ -155,7 +159,10 @@ class KouunBlock(nn.Module):
             x = self.mhc.combine(s0, s1)
         else:
             x = x + self.mixer(self.norm1(x), doc_ids=doc_ids)
-            x = x + self.moe(self.norm2(x), doc_ids=doc_ids)
+            if self.dense_ffn:
+                x = x + self.moe(self.norm2(x))
+            else:
+                x = x + self.moe(self.norm2(x), doc_ids=doc_ids)
         if self.titans is not None:
             y, _ = self.titans(self.norm_titans(x))
             x = x + y
@@ -730,6 +737,13 @@ def count_kouun_parameters(cfg: KouunConfig) -> Dict[str, int]:
         moe_total = router + cfg.n_shared_experts * expert + cfg.n_routed_experts * expert
         moe_active = router + cfg.n_shared_experts * expert + cfg.top_k * expert
         routed_component = cfg.n_routed_experts * expert
+    elif getattr(cfg, "ffn_arch", "moe") == "dense":
+        # v9: Dense SwiGLU FFN (router / expert なし。dense_ff_dim = dense_ff or expert_ff*(1+top_k))
+        dense = 3 * d * cfg.dense_ff_dim
+        router = 0
+        moe_total = dense
+        moe_active = dense
+        routed_component = 0
     else:
         router = cfg.n_routed_experts * d + cfg.n_routed_experts   # weight + e_score_correction_bias
         moe_total = router + cfg.n_shared_experts * expert + cfg.n_routed_experts * expert
@@ -766,7 +780,8 @@ def count_kouun_parameters(cfg: KouunConfig) -> Dict[str, int]:
         "moe_total_per_layer": moe_total,
         "moe_active_per_layer": moe_active,
         "router_per_layer": router,
-        "routing_bias_buffers": cfg.n_layers * (cfg.n_lora_experts if cfg.moe_mode == "lora" else cfg.n_routed_experts),
+        "routing_bias_buffers": (0 if getattr(cfg, "ffn_arch", "moe") == "dense"
+                                 else cfg.n_layers * (cfg.n_lora_experts if cfg.moe_mode == "lora" else cfg.n_routed_experts)),
         "n_attn_layers": n_attn,
         "n_ssm_layers": n_ssm,
     }
@@ -792,7 +807,7 @@ def summarize_parameters(model: KouunLLM, cfg: KouunConfig) -> Dict[str, object]
     breakdown = {
         "attn_mixer": 0, "ssm_mixer": 0, "block_norms": 0,
         "router_weight": 0, "routed_experts_total": 0, "shared_experts": 0,
-        "lora_base_ffn": 0, "lora_adapters": 0,
+        "lora_base_ffn": 0, "lora_adapters": 0, "dense_ffn": 0,
         "final_norm": numel(model.norm),
         "mtp": mtp,
     }
@@ -807,6 +822,12 @@ def summarize_parameters(model: KouunLLM, cfg: KouunConfig) -> Dict[str, object]
         n1, n2 = numel(layer.norm1), numel(layer.norm2)
         breakdown["block_norms"] += n1 + n2
         moe = layer.moe
+        if isinstance(moe, SwiGLU):
+            # v9: Dense SwiGLU FFN (ffn_arch='dense')。router も routed expert もない。
+            df = numel(moe)
+            breakdown["dense_ffn"] = breakdown.get("dense_ffn", 0) + df
+            active_trunk += mp + n1 + n2 + df
+            continue
         if isinstance(moe, SplitDimMoE):
             rw = sum(numel(r) for r in moe.routers)
         else:
@@ -885,7 +906,7 @@ def print_parameter_summary(summary: Dict[str, object]) -> None:
     print("  --- 内訳 ---")
     for k in ("attn_mixer", "ssm_mixer", "block_norms", "router_weight",
               "routed_experts_total", "shared_experts", "lora_base_ffn", "lora_adapters",
-              "final_norm", "mtp"):
+              "dense_ffn", "final_norm", "mtp"):
         if b.get(k):
             print(f"    {k:22s}: {m(b[k])}")
     print(f"  設計式 total 一致: {summary['matches_design_total']} / "

@@ -86,6 +86,27 @@ def _mtp_stage_list(mtp_logits):
     return [mtp_logits]
 
 
+def apply_v9_arch_overrides(cfg: KouunConfig, fast_arch: str = "off", ffn_arch: Optional[str] = None,
+                            dense_ff: Optional[int] = None,
+                            attn_window: Optional[int] = None) -> KouunConfig:
+    """v9: 高速アーキテクチャ上書き (--fast-arch / --ffn-arch / --dense-ff / --attn-window)。
+
+    - fast_arch="turbo": 全層 GQA Attention (layer_pattern=("attn",)) + Dense SwiGLU FFN。
+      層数・幅は現 config のまま。(dense_ff 未指定なら expert_ff*(1+top_k) = MoE active 3 expert と同容量)
+    - ffn_arch / dense_ff / attn_window は個別上書き。
+    """
+    if fast_arch == "turbo":
+        cfg = cfg.with_overrides(layer_pattern=("attn",), ffn_arch="dense",
+                                 dense_ff=(int(cfg.expert_ff * (1 + cfg.top_k)) if dense_ff is None else int(dense_ff)))
+    if ffn_arch is not None:
+        cfg = cfg.with_overrides(ffn_arch=ffn_arch)
+    if dense_ff is not None:
+        cfg = cfg.with_overrides(dense_ff=int(dense_ff))
+    if attn_window is not None:
+        cfg = cfg.with_overrides(attn_window=int(attn_window))
+    return cfg
+
+
 def dynamic_micro_batch_at(progress: float, micro_batch: int, first: int = 16,
                            second: int = 0, switch_frac: float = 0.55) -> int:
     """v7 動的バッチスケジュール: progress < switch_frac は小バッチ (更新回数稼ぎ)、
@@ -408,12 +429,16 @@ def compute_kouun_loss_hidden_tensors(h: torch.Tensor, mtp_h: Optional[torch.Ten
                                       repeat_mask: Optional[torch.Tensor] = None,
                                       unlikelihood_weight: float = 0.0,
                                       selective_loss_alpha: float = 0.0,
-                                      token_ce_out: Optional[list] = None):
+                                      token_ce_out: Optional[list] = None,
+                                      ce_fp16: bool = False,
+                                      mtp_skip: bool = False):
     """v3: 隠れ状態から直接 chunked linear CE。メトリクスはデバイステンソル (同期なし)。
 
     v5: ``loss_weights`` / ``repeat_mask`` / ``unlikelihood_weight`` を
         ``linear_ce_terms`` に渡して重み付き CE + Unlikelihood を計算する。
     v6: ``selective_loss_alpha`` / ``token_ce_out`` をそのまま渡す。
+    v9: ``ce_fp16`` で FP16/BF16 logits のまま CE (FP32 cast 廃止)。``mtp_skip`` で
+        MTP CE を省略する (MTP パラメータはゼロ寄与の項でグラフに繋ぎ、DDP の未使用を防ぐ)。
     """
     lm_loss, z_lm, _n_valid, ul_lm = linear_ce_terms(
         h[:, :-1], lm_head, labels[:, 1:], ignore_index=ignore_index,
@@ -423,19 +448,27 @@ def compute_kouun_loss_hidden_tensors(h: torch.Tensor, mtp_h: Optional[torch.Ten
         unlikelihood_weight=unlikelihood_weight,
         selective_loss_alpha=selective_loss_alpha,
         token_ce_out=token_ce_out,
+        ce_fp16=ce_fp16,
     )
     mtp_h_list = _mtp_stage_list(mtp_h)
     mtp_h_parts = []
     z_h_parts = []
+    mtp_dummy = lm_loss.new_zeros(())
     for d, mh in enumerate(mtp_h_list):
         shift = d + 2
         if labels.size(1) <= shift:
+            continue
+        if mtp_skip:
+            # v9: 終盤 / 半周期化で MTP CE (lm_head 投影 + logsumexp) を省略。
+            # MTP のパラメータはゼロ倍の項でグラフに繋ぎ、DDP find_unused=False を保つ。
+            mtp_dummy = mtp_dummy + mh.float().sum() * 0.0
             continue
         l_d, z_d, _, _ul = linear_ce_terms(
             mh[:, :-shift], lm_head, labels[:, shift:], ignore_index=ignore_index,
             chunk_size=chunk_size, z_loss=z_loss,
             loss_weights=(loss_weights[:, shift:] if loss_weights is not None else None),
             repeat_mask=None, unlikelihood_weight=0.0,
+            ce_fp16=ce_fp16,
         )
         mtp_h_parts.append(l_d)
         z_h_parts.append(z_d)
@@ -448,7 +481,7 @@ def compute_kouun_loss_hidden_tensors(h: torch.Tensor, mtp_h: Optional[torch.Ten
     loss = lm_loss + mtp_weight * mtp_loss
     z_term = z_loss * (z_lm + mtp_weight * z_mtp) if z_loss else lm_loss.new_zeros(())
     ul_term = float(unlikelihood_weight) * ul_lm if repeat_mask is not None else lm_loss.new_zeros(())
-    loss = loss + ul_term
+    loss = loss + ul_term + mtp_dummy
     metrics = {
         "loss": loss.detach(),
         "lm_loss": lm_loss.detach(),
@@ -944,9 +977,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--adaptive-mix-every", type=int, default=50, help="Adaptive Mixer の比率更新間隔 step (既定 50)")
     p.add_argument("--adaptive-mix-min-weight", type=float, default=0.02, help="Mixer の最小ソース比率 (既定 0.02)")
     p.add_argument("--adaptive-mix-repeat-penalty", type=float, default=0.15, help="Mixer の重複 (epoch) ペナルティ (既定 0.15)")
-    p.add_argument("--compile", default="off", choices=["off", "auto", "on"],
-                   help="torch.compile の有効化 (既定 off)。auto/on は CUDA + capacity モード + "
-                        "単一 GPU のときだけ有効化される")
+    p.add_argument("--compile", default="off",
+                   choices=["off", "auto", "on", "default", "reduce-overhead"],
+                   help="torch.compile の有効化 (既定 off)。v9: CUDA なら DDP でも有効 (graph break 解消済み)。"
+                        "auto/on/default = mode\"default\", reduce-overhead = CUDAGraphs (cudagraph_mark_step_begin 呼出)")
     p.add_argument("--mix", default=None,
                    help="データ比率の上限。例: 'xuexi=0.12' でパスに xuexi を含むデータを全体の 12%% 以下に抑える "
                         "(トークン化後にブロック単位でサブサンプリング)")
@@ -957,8 +991,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "未使用パラメータが発生しないので off (False) を選ぶ。旧挙動に戻すなら on")
     p.add_argument("--ddp-static-graph", default="auto", choices=["auto", "on", "off"],
                    help="DDP の static_graph。auto は find_unused_parameters=False かつ gradient checkpoint 無効のとき on")
-    p.add_argument("--ddp-bucket-cap-mb", type=float, default=25.0,
-                   help="DDP の gradient bucket サイズ (MB, 既定 25)")
+    p.add_argument("--ddp-bucket-cap-mb", type=float, default=100.0,
+                   help="DDP の gradient bucket サイズ (MB, 既定 v9: 100。旧既定 25)")
     p.add_argument("--no-ddp-gradient-as-bucket-view", action="store_true",
                    help="DDP の gradient_as_bucket_view を無効化 (既定 有効 = メモリコピー削減)")
     p.add_argument("--checkpoint", action="store_true", help="層ごとの gradient checkpointing (メモリ節約・遅い)")
@@ -1049,6 +1083,26 @@ def build_parser() -> argparse.ArgumentParser:
                    help="v7: linear の終盤倍率 (既定 0.35)")
     p.add_argument("--mtp-steps", type=int, default=None,
                    help="v7: 多段 MTP の段数 (1=従来と同一・既存チェックポイント互換, 2〜4 で多段自己投機)")
+    # ---------------- v9 (極限高速化パック) ----------------
+    p.add_argument("--fast-arch", default="off", choices=["off", "turbo"],
+                   help="v9: 高速アーキ構成。turbo = 全層 GQA Attention + Dense SwiGLU FFN (SSD 0 層; 0.1b_turbo プリセットと同義)")
+    p.add_argument("--ffn-arch", default=None, choices=["moe", "dense"],
+                   help="v9: FFN 方式。moe=DeepSeekMoE (既定), dense=Dense SwiGLU FFN (MoE dispatch なし)")
+    p.add_argument("--dense-ff", type=int, default=None,
+                   help="v9: ffn_arch=dense の SwiGLU 次元 (未指定は expert_ff*(1+top_k); 0.1b は 576)")
+    p.add_argument("--attn-window", type=int, default=None,
+                   help="v9: Attention の sliding window (直近 W トークン)。0 で full causal (既定)")
+    p.add_argument("--ce-fp16", action="store_true",
+                   help="v9: FP16/BF16 logits を FP32 にキャストせず log_softmax + CE (chunk の FP32 logits 実体化を廃止)")
+    p.add_argument("--mtp-ce-every", type=int, default=1,
+                   help="v9: MTP CE を N step に 1 回だけ計算 (1=毎 step。2 で半周期化)")
+    p.add_argument("--mtp-skip-weight", type=float, default=0.0,
+                   help="v9: MTP 損失重みがこの値以下の step は MTP CE を省略 (0=無効; 例 0.02 で終盤 skip)")
+    p.add_argument("--finite-check-every", type=int, default=1,
+                   help="v9: loss/grad 有限性チェック (.item() 同期) を N step に 1 回にする (1=毎 step; "
+                        "GradScaler が inf/nan 勾配の step を自動スキップし、scale 減少で検知する)")
+    p.add_argument("--difficulty-update-every", type=int, default=1,
+                   help="v9: DifficultyBlockSampler の更新 (.cpu().tolist 同期) を N step ごとにまとめて 1 回にする")
     return p
 
 # ---------------------------------------------------------------------------
@@ -1174,7 +1228,11 @@ def main(argv=None):
             overrides["moe_router_momentum"] = args.moe_router_momentum
         if args.mtp_steps is not None:
             overrides["mtp_steps"] = int(args.mtp_steps)
+        # ---- v9: 高速アーキ (turbo) ----
+        #   tiny-model 等他の上書きを反映した後の cfg に対して適用する
         cfg = cfg.with_overrides(**overrides)
+        cfg = apply_v9_arch_overrides(cfg, fast_arch=args.fast_arch, ffn_arch=args.ffn_arch,
+                                      dense_ff=args.dense_ff, attn_window=args.attn_window)
         if is_tpu and moe_mode_resolved != "capacity":
             log("[注意] --backend tpu では --moe-mode capacity を推奨します (sparse は動的 shape)")
 
@@ -1276,6 +1334,7 @@ def main(argv=None):
             # v3: batched padded MoE (sparse/capacity/lora + softmax router + controller off) は
             # どの expert もグラフに乗る (ダミーのパッド行で勾配が 0 テンソルとして返る) ので、
             # find_unused_parameters=False で安全に DDP できる。
+            will_compile = (args.compile != "off") and device.type == "cuda"
             static_eligible = (
                 getattr(cfg, "moe_router", "softmax") == "softmax"
                 and cfg.moe_mode in ("sparse", "capacity", "lora")
@@ -1286,7 +1345,9 @@ def main(argv=None):
             else:
                 ddp_find_unused = (args.ddp_find_unused == "on")
             if args.ddp_static_graph == "auto":
-                ddp_static_graph = bool(static_eligible and not ddp_find_unused and not use_grad_checkpoint)
+                # v9: torch.compile と DDP static_graph は併用しない (DDPOptimizer が bucket を分割する)
+                ddp_static_graph = bool(static_eligible and not ddp_find_unused
+                                        and not use_grad_checkpoint and not will_compile)
             else:
                 ddp_static_graph = (args.ddp_static_graph == "on")
             ddp_kwargs = dict(
@@ -1388,7 +1449,8 @@ def main(argv=None):
                             curriculum=curriculum_on, repetition_aware=rep_aware,
                             difficulty_sampling=difficulty_on,
                             difficulty_gamma=args.difficulty_gamma,
-                            difficulty_ema=args.difficulty_ema)
+                            difficulty_ema=args.difficulty_ema,
+                            difficulty_update_every=max(1, int(args.difficulty_update_every)))
                         flat = np.asarray(np.concatenate([source_arrays[n] for n in mixer.names]), dtype=np.int32)
                         if parse_mix_spec(args.mix):
                             log(f"  [mix] {args.mix} をソース別上限として適用 (adaptive-mixer)")
@@ -1469,7 +1531,8 @@ def main(argv=None):
                 diff_sampler = DifficultyBlockSampler(flat, args.seq_len, seed=args.seed + rank,
                                                       device=device, repetition_aware=rep_aware,
                                                       gamma=args.difficulty_gamma,
-                                                      ema_decay=args.difficulty_ema)
+                                                      ema_decay=args.difficulty_ema,
+                                                      update_every=max(1, int(args.difficulty_update_every)))
                 log(f"  difficulty    : {diff_sampler.describe()}")
             except Exception as e:  # noqa: BLE001
                 log(f"  [difficulty] 初期化に失敗したため無効化: {e}")
@@ -1655,21 +1718,21 @@ def main(argv=None):
                 sft_dense_sampler = None
 
         # ---- torch.compile (v6: 失敗時は安全に eager へ自動フォールバック) ----
+        # v9: mode=default / reduce-overhead を追加し、graph break 解消後の DDP でも有効化できる。
         forward_model = model
         compile_used = False
-        if args.compile != "off":
+        compile_mode = str(args.compile)
+        compiled_tmode = "reduce-overhead" if compile_mode == "reduce-overhead" else "default"
+        if compile_mode != "off":
             if device.type != "cuda":
                 log(f"  [compile] スキップ: CUDA 以外 ({device}) では無効です")
-            elif is_dist:
-                log("  [compile] スキップ: DDP 実行時は無効です（単一 GPU で使用してください）")
-            elif args.compile == "auto" and cfg.moe_mode != "capacity":
-                log("  [compile] スキップ: --compile auto は --moe-mode capacity と併用したときだけ有効です")
             else:
                 try:
-                    dyn = False if cfg.moe_mode == "capacity" else None
-                    forward_model = torch.compile(model, dynamic=dyn)
+                    dyn = False if (cfg.moe_mode == "capacity" or compile_mode == "reduce-overhead") else None
+                    forward_model = torch.compile(model, mode=compiled_tmode, dynamic=dyn)
                     compile_used = True
-                    log(f"  [compile] torch.compile(dynamic={dyn}) を有効化しました (失敗時は eager に自動フォールバック)")
+                    log(f"  [compile] torch.compile(mode={compiled_tmode}, dynamic={dyn}, ddp={is_dist}) を有効化しました "
+                        f"(失敗時は eager に自動フォールバック)")
                 except Exception as e:  # noqa: BLE001
                     log(f"  [compile] 初期化に失敗したため無効化: {e}")
                     forward_model = model
@@ -1826,6 +1889,18 @@ def main(argv=None):
                 "router_bias_start_mult": float(args.router_bias_start_mult),
                 "router_bias_end_mult": float(args.router_bias_end_mult),
                 "eval_windows": fixed_eval_info,
+                # ---- v9 (極限高速化パック) ----
+                "compile_mode": compile_mode if compile_used else "off",
+                "fast_arch": str(args.fast_arch),
+                "ffn_arch": getattr(cfg, "ffn_arch", "moe"),
+                "dense_ff": int(getattr(cfg, "dense_ff", 0) or 0),
+                "attn_window": int(getattr(cfg, "attn_window", 0) or 0),
+                "ce_fp16": bool(args.ce_fp16),
+                "mtp_ce_every": int(args.mtp_ce_every),
+                "mtp_skip_weight": float(args.mtp_skip_weight),
+                "finite_check_every": int(args.finite_check_every),
+                "difficulty_update_every": int(args.difficulty_update_every),
+                "ddp_bucket_cap_mb": float(args.ddp_bucket_cap_mb),
             },
             "data": {"corpus_tokens": int(flat.size), "tokenizer_vocab_size": tokenizer_vocab,
                      "vocab_size_embedding": cfg.vocab_size},
@@ -2022,8 +2097,30 @@ def main(argv=None):
         active_micro_batch = dyn_first if dynamic_batch_on else int(args.micro_batch)
         if dynamic_batch_on:
             log(f"[dynamic-batch] 開始: micro_batch={active_micro_batch} (後半 {dyn_second} へ切替 progress={args.dynamic_batch_switch_frac:.2f})")
+        def _flush_difficulty(sync_if_dist: bool = False) -> int:
+            """v9: update_every でためた難度更新の残りを反映する (checkpoint / 学習終了時)。"""
+            if not difficulty_active:
+                return 0
+            n_fl = 0
+            if mixer is not None and getattr(mixer, "difficulty_sampling", False):
+                n_fl = mixer.flush_difficulty()
+            elif diff_sampler is not None:
+                n_fl = diff_sampler.flush()
+            if n_fl > 0 and sync_if_dist and is_dist:
+                if mixer is not None and getattr(mixer, "difficulty_sampling", False):
+                    mixer.sync_difficulty_dist(device=device)
+                elif diff_sampler is not None:
+                    diff_sampler.sync_dist(device=device)
+            return n_fl
+
         for step in range(start_step, steps_cap):
             optimizer.zero_grad(set_to_none=True)
+            if compile_used and compile_mode == "reduce-overhead":
+                # CUDAGraphs: 前 step の出力バッファ上書きエラーを防ぐ
+                try:
+                    torch.compiler.cudagraph_mark_step_begin()
+                except Exception:  # noqa: BLE001
+                    pass
             elapsed_now = time.time() - t_start
             elapsed_frac = (elapsed_now / args.time_limit) if args.time_limit else None
             # v6.1: --steps 0 は経過時間割合 (elapsed / time_limit) を唯一の進捗基準にする
@@ -2154,6 +2251,10 @@ def main(argv=None):
                         ids, window=args.unlikelihood_window, bos_id=cfg.bos_token_id,
                         ignore_ids=(cfg.bos_token_id, cfg.eos_token_id, cfg.pad_token_id))
                 token_ce_buf = [] if difficulty_active else None
+                # v9: MTP CE の半周期化 (--mtp-ce-every) / 終盤省略 (--mtp-skip-weight)
+                mtp_skip_now = bool(use_hidden_path and (
+                    (int(args.mtp_ce_every) > 1 and (step % int(args.mtp_ce_every)) != 0)
+                    or (float(args.mtp_skip_weight) > 0.0 and float(w) <= float(args.mtp_skip_weight))))
                 use_sync = is_dist and (micro == args.grad_accum - 1)
                 ctx = model.no_sync() if (is_dist and not use_sync) else contextlib.nullcontext()
                 with ctx:
@@ -2167,7 +2268,9 @@ def main(argv=None):
                                 loss_weights=loss_weights, repeat_mask=repeat_mask,
                                 unlikelihood_weight=ul_weight_now,
                                 selective_loss_alpha=args.selective_loss_alpha,
-                                token_ce_out=token_ce_buf)
+                                token_ce_out=token_ce_buf,
+                                ce_fp16=bool(args.ce_fp16),
+                                mtp_skip=mtp_skip_now)
                         logits = mtp_logits = None
                     else:
                         with autocast_ctx(device, compute_dtype):
@@ -2181,33 +2284,43 @@ def main(argv=None):
                             token_ce_out=token_ce_buf)
                         h = mtp_h = None
                     # v6 difficulty sampling: per-row loss (lm CE の行平均) でブロック難度 EMA を更新
+                    # v9: update_every>1 のときはサンプラー内でためて N 行ごとに 1 回だけ CPU 転送 + DDP sync
                     if difficulty_active and primary_n > 0 and token_ce_buf:
                         ce_all = torch.cat(token_ce_buf, dim=0)
                         ce_mat = ce_all.reshape(ids.shape[0], ids.shape[1] - 1)
                         row_loss = ce_mat.mean(dim=1)
+                        n_flushed = 0
                         if mixer is not None and getattr(mixer, "difficulty_sampling", False):
-                            mixer.update_difficulty(row_loss[:primary_n])
+                            n_flushed = mixer.update_difficulty(row_loss[:primary_n])
                         elif diff_sampler is not None:
-                            diff_sampler.update(row_loss[:primary_n])
+                            n_flushed = diff_sampler.update(row_loss[:primary_n])
+                        if n_flushed > 0 and is_dist:
+                            if mixer is not None and getattr(mixer, "difficulty_sampling", False):
+                                mixer.sync_difficulty_dist(device=device)
+                            elif diff_sampler is not None:
+                                diff_sampler.sync_dist(device=device)
                     # v3: ここで .item() しない。有限性はデバイス上で集計し、backward は常に実行する
                     # (NaN が出ても DDP の allreduce は完了し、下の grad_norm チェックで step を捨てる)。
                     loss_finite_t = loss_finite_t & torch.isfinite(loss.detach())
                     scaler.scale(loss / args.grad_accum).backward()
                     step_metrics = metrics
 
-            if difficulty_active and is_dist:
-                if mixer is not None and getattr(mixer, "difficulty_sampling", False):
-                    mixer.sync_difficulty_dist(device=device)
-                elif diff_sampler is not None:
-                    diff_sampler.sync_dist(device=device)
-
             # --- clip + 最小限のホスト読み出し: スキップ判定は bool 1 個だけ。grad_norm の数値はログ step のみ ---
             if scaler.is_enabled():
                 scaler.unscale_(optimizer)
             grad_norm_t = _clip_grad_norm(model.parameters(), args.max_grad_norm, device)
-            ok_t = loss_finite_t.to(torch.bool) & torch.isfinite(grad_norm_t)
-            loss_ok = bool(ok_t.item())
             is_log_step = (step % args.log_every == 0) or (not time_driven and step == args.steps - 1)
+            # v9: --finite-check-every N で .item() 同期を N step に 1 回へ間引く
+            #     (それ以外の step は GradScaler が inf/nan 勾配の optimizer.step を自動スキップし、
+            #      scale の減少で検知する)。GradScaler 無効時は常にチェックする。
+            finite_every = max(1, int(args.finite_check_every))
+            finite_check_now = (finite_every <= 1) or (step % finite_every == 0) or is_log_step \
+                or (not scaler.is_enabled())
+            if finite_check_now:
+                ok_t = loss_finite_t.to(torch.bool) & torch.isfinite(grad_norm_t)
+                loss_ok = bool(ok_t.item())
+            else:
+                loss_ok = True
             grad_norm = float(grad_norm_t.item()) if is_log_step else grad_norm_t.detach().float()
             # DDP では all_reduce 済みの同一勾配から全 rank が同じ grad_norm を計算するので判断は一致する
             if not loss_ok:
@@ -2283,6 +2396,7 @@ def main(argv=None):
             for g in optimizer.param_groups:
                 g["lr"] = lr * float(g.get("lr_scale", 1.0))
             stepped = False
+            scale_before = scaler.get_scale() if scaler.is_enabled() else None
             if scaler.is_enabled():
                 scaler.step(optimizer)      # 勾配に inf/nan があれば GradScaler が自動でスキップ
                 scaler.update()
@@ -2297,6 +2411,25 @@ def main(argv=None):
                 else:
                     optimizer.step()
                 stepped = True
+            # v9: finite check を間引いた step では .item() を見ない代わりに、GradScaler の scale 減少
+            #     (= inf/nan を検知して optimizer.step をスキップした) で検知する。
+            if (scaler.is_enabled() and not finite_check_now and scale_before is not None
+                    and float(scaler.get_scale()) < float(scale_before)):
+                stepped = False
+                skipped_steps += 1
+                nonfinite_grad_count += 1
+                optimizer.zero_grad(set_to_none=True)
+                if is_main and logger is not None:
+                    logger.log({
+                        "step": step, "tokens_seen": tokens_seen, "lr": 0.0, "loss": float("nan"),
+                        "lm_loss": float("nan"), "mtp_loss": float("nan"), "mtp_weight": w,
+                        "router_bias_min": 0.0, "router_bias_max": 0.0, "router_load_max_ratio": 0.0,
+                        "grad_norm": 0.0, "elapsed_sec": time.time() - t_start, "skipped": True,
+                        "reason": "gradscaler_scale_backoff",
+                    })
+                if is_tpu:
+                    xm.mark_step()
+                continue
 
             # --- EMA / SWA (--ema): 終盤だけ重み平均を保持 (v6: --ema-every N で更新を間引く) ---
             if args.ema and stepped:
@@ -2401,6 +2534,7 @@ def main(argv=None):
 
             # --- 定期チェックポイント (rank 0 のみ保存) ---
             if args.save_every > 0 and (step + 1) % args.save_every == 0 and (time_driven or (step + 1) < args.steps):
+                _flush_difficulty(sync_if_dist=True)   # v9: ためた難度更新を state 保存前に反映
                 _save_checkpoint(_summary("checkpoint", {"checkpoint_step": step + 1}),
                                  stage=f"checkpoint_step_{step + 1}")
 
@@ -2419,6 +2553,7 @@ def main(argv=None):
 
         # ---------------- 最終 eval: raw vs EMA を同じ固定 eval で比較し良い方を採用 (v5 ⑦) ----------------
         model.eval()
+        _flush_difficulty(sync_if_dist=True)   # v9: 学習終了時にためた難度更新を反映
         final_eval = None
         raw_eval = None
         ema_eval = None
@@ -2514,6 +2649,8 @@ def main(argv=None):
                             "router_bias_schedule": str(args.router_bias_schedule),
                             "eval_windows": fixed_eval_info,
                             "compile_active": bool(compile_used),
+                            "compile_mode": (compile_mode if compile_used else "off"),
+                            "ce_fp16": bool(args.ce_fp16),
                             "engram_stats": (base_model.engram.last_stats if getattr(base_model, "engram", None) is not None else None)})
         if is_dist:
             dist.barrier()

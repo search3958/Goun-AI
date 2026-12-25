@@ -98,6 +98,32 @@ _SINK_BASE_MASK_CACHE: dict = {}
 # doc_ids は 1 回の forward で全 Attention 層 (+ MTP) に同じテンソルが渡されるので、
 # オブジェクト同一性 (is) で判定して Boundary Mask の再構築をスキップする (同期ゼロ)。
 _SINK_DOC_MASK_CACHE: dict = {"ids": None, "dtype": None, "mask": None}
+# v9: 小さなスカラー定数 (0 / -inf / 1 など) を (dtype, device) ごとに 1 回だけ作って共有する。
+#     毎 forward の torch.tensor(..., device=cuda) は小さな H2D 転送になるため、起動時に 1 回で済ませる。
+_SCALAR_CACHE: dict = {}
+
+
+def _is_compiling() -> bool:
+    """torch.compile (Dynamo) のトレース中かどうか。"""
+    try:
+        return bool(torch.compiler.is_compiling())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def cached_scalar(value: float, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """0 次元スカラー定数をキャッシュして返す (v9: 小 H2D 撤去)。compile 中はキャッシュを触らず新規作成。"""
+    if _is_compiling():
+        return torch.tensor(float(value), dtype=dtype, device=device)
+    key = (float(value), str(device), str(dtype))
+    t = _SCALAR_CACHE.get(key)
+    if t is None:
+        with _normal_tensor_ctx():
+            t = torch.tensor(float(value), dtype=dtype, device=device)
+        if len(_SCALAR_CACHE) > 64:
+            _SCALAR_CACHE.clear()
+        _SCALAR_CACHE[key] = t
+    return t
 
 
 def _normal_tensor_ctx():
@@ -269,6 +295,8 @@ class KouunAttention(nn.Module):
         self.sink_logits = nn.Parameter(torch.zeros(cfg.n_q_heads, dtype=torch.float32))
 
         self.rotary = RotaryEmbedding(cfg.head_dim, cfg.rope_theta)
+        # v9: optional sliding window (0 = full causal)
+        self.window = int(getattr(cfg, "attn_window", 0) or 0)
 
         # 実装選択
         impl = cfg.attn_impl
@@ -282,28 +310,36 @@ class KouunAttention(nn.Module):
 
     # ------------------------------------------------------------------ mask
     def _sink_base_mask(self, T: int, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-        """[1, 1, T, T+1]: キー 0..T-1 は causal、最後の列 T は sink 用に常に 0。
+        """[1, 1, T, T+1]: キー 0..T-1 は causal (window>0 なら直近 window のみ)、最後の列 T は sink 用に常に 0。
 
         v6.1: キャッシュをモジュール全体で共有し、同じ T の層をまたいでマスク生成を 1 回にする。
+        v9: sliding window (`attn_window`) と compile 対応。compile トレース中はグローバル
+        キャッシュを書き換えずにその場で構築する (graph break 防止)。
         """
-        key = (int(T), str(device), str(dtype))
-        cached = _SINK_BASE_MASK_CACHE.get(key)
-        if cached is not None:
-            return cached
+        window = int(self.window)
+        key = (int(T), str(device), str(dtype), window)
+        if not _is_compiling():
+            cached = _SINK_BASE_MASK_CACHE.get(key)
+            if cached is not None:
+                return cached
         with _normal_tensor_ctx():
-            neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
-            bias = torch.full((T, T + 1), float("-inf"), dtype=torch.float32, device=device)
+            neg_inf = cached_scalar(float("-inf"), device, torch.float32)
+            zero = cached_scalar(0.0, device, torch.float32)
             rows = torch.arange(T, device=device).unsqueeze(1)
             cols = torch.arange(T, device=device).unsqueeze(0)
             causal_ok = cols <= rows  # [T, T]
-            bias[:, :T] = torch.where(causal_ok, torch.zeros((), dtype=torch.float32, device=device), neg_inf)
-            bias[:, T] = 0.0
+            if window > 0:
+                causal_ok = causal_ok & ((rows - cols) < window)
+            bias_tt = torch.where(causal_ok, zero, neg_inf).to(torch.float32)      # [T, T]
+            sink_zero = torch.zeros(T, 1, dtype=torch.float32, device=device)
+            bias = torch.cat([bias_tt, sink_zero], dim=1)                           # [T, T+1]
             mask = bias.view(1, 1, T, T + 1)
             if dtype != torch.float32:
                 mask = mask.to(dtype)
-        if len(_SINK_BASE_MASK_CACHE) > 16:
-            _SINK_BASE_MASK_CACHE.clear()
-        _SINK_BASE_MASK_CACHE[key] = mask
+        if not _is_compiling():
+            if len(_SINK_BASE_MASK_CACHE) > 16:
+                _SINK_BASE_MASK_CACHE.clear()
+            _SINK_BASE_MASK_CACHE[key] = mask
         return mask
 
     def _gqa_kv(self, k: torch.Tensor, v: torch.Tensor):
@@ -324,10 +360,14 @@ class KouunAttention(nn.Module):
         v6.1: 同じ doc_ids テンソル (オブジェクト同一性) が層をまたいで渡されたら前回のマスクを
         再利用する (train の 1 forward で Attention 3 層 + MTP が同じ doc_ids を受け取る)。
         """
-        cached_ids = _SINK_DOC_MASK_CACHE.get("ids")
-        if cached_ids is doc_ids and _SINK_DOC_MASK_CACHE.get("dtype") == dtype \
-                and _SINK_DOC_MASK_CACHE.get("mask") is not None:
-            return _SINK_DOC_MASK_CACHE["mask"]
+        window = int(self.window)
+        compiling = _is_compiling()
+        if not compiling:
+            cached_ids = _SINK_DOC_MASK_CACHE.get("ids")
+            if (cached_ids is doc_ids and _SINK_DOC_MASK_CACHE.get("dtype") == dtype
+                    and _SINK_DOC_MASK_CACHE.get("window") == window
+                    and _SINK_DOC_MASK_CACHE.get("mask") is not None):
+                return _SINK_DOC_MASK_CACHE["mask"]
         orig_ids = doc_ids
         if doc_ids.dim() == 1:
             doc_ids = doc_ids.unsqueeze(0)
@@ -337,16 +377,22 @@ class KouunAttention(nn.Module):
             rows = torch.arange(T, device=device).view(1, T, 1)
             cols = torch.arange(T, device=device).view(1, 1, T)
             allowed = same_doc & (cols <= rows)
-            neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
-            bias = torch.full((B, T, T + 1), float("-inf"), dtype=torch.float32, device=device)
-            bias[:, :, :T] = torch.where(allowed, torch.zeros((), dtype=torch.float32, device=device), neg_inf)
-            bias[:, :, T] = 0.0
+            if window > 0:
+                allowed = allowed & ((rows - cols) < window)
+            neg_inf = cached_scalar(float("-inf"), device, torch.float32)
+            zero = cached_scalar(0.0, device, torch.float32)
+            # in-place 代入を避け、全要素を torch.where で構築する (compile / CUDAGraph 安全)
+            bias_tt = torch.where(allowed, zero, neg_inf)                    # [B,T,T]
+            sink_zero = torch.zeros(B, T, 1, dtype=torch.float32, device=device)
+            bias = torch.cat([bias_tt, sink_zero], dim=2)                    # [B,T,T+1]
             mask = bias.view(B, 1, T, T + 1)
             if dtype != torch.float32:
                 mask = mask.to(dtype)
-        _SINK_DOC_MASK_CACHE["ids"] = orig_ids
-        _SINK_DOC_MASK_CACHE["dtype"] = dtype
-        _SINK_DOC_MASK_CACHE["mask"] = mask
+        if not compiling:
+            _SINK_DOC_MASK_CACHE["ids"] = orig_ids
+            _SINK_DOC_MASK_CACHE["dtype"] = dtype
+            _SINK_DOC_MASK_CACHE["window"] = window
+            _SINK_DOC_MASK_CACHE["mask"] = mask
         return mask
 
     def _attend_sdpa_sink(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
@@ -377,9 +423,9 @@ class KouunAttention(nn.Module):
         else:
             base = self._sink_base_mask(T, q.device, a_dtype)  # [1,1,T,T+1]
         if s == 1:
-            sink_col = torch.zeros(1, H, 1, T + 1, device=q.device, dtype=a_dtype)
-            sink_col[..., -1] = self.sink_logits.to(a_dtype).view(1, H, 1)
-            mask = base + sink_col
+            # sink 列: 先頭 T 列は 0、末尾列だけ head ごとの sink_logits (in-place 代入なし)
+            sink_vals = self.sink_logits.to(a_dtype).view(1, H, 1, 1)
+            mask = base + F.pad(sink_vals, (T, 0))
         else:  # 将来 sink を複数にした場合（先頭 n_sink 列を使う）
             base = base[..., :T]
             extra = self.sink_logits.to(a_dtype).view(1, H, 1, 1).expand(1, H, T, s)
@@ -460,7 +506,10 @@ class KouunAttention(nn.Module):
         else:
             cols = torch.arange(L, device=q.device).unsqueeze(0)                        # [1, L]
             rows = torch.arange(past_len, past_len + Tq, device=q.device).unsqueeze(1)  # [Tq, 1]
-            base = torch.where(cols <= rows, torch.zeros((), dtype=a_dtype, device=q.device),
+            ok = cols <= rows
+            if self.window > 0:
+                ok = ok & ((rows - cols) < self.window)
+            base = torch.where(ok, torch.zeros((), dtype=a_dtype, device=q.device),
                                torch.full((), float("-inf"), dtype=a_dtype, device=q.device))
             base = base.view(1, 1, Tq, L)
         if s == 1:

@@ -83,6 +83,9 @@ done
 for _k in TWENTY_MIN GRAD_CHECKPOINT OPTIMIZER_BITS SFT_FINAL_FRAC SFT_DENSE_RATIO SFT_DENSE_DATA SFT_DENSE_ABSTENTION_CAP V8_DENSE_WEIGHT INCLUDE_V8_DENSE MAX_SYNTHETIC_PER_SOURCE CORPUS_WEIGHTS_PROFILE; do
   [[ -n "${!_k+x}" ]] && mark_set "$_k"
 done
+for _k in FAST_ARCH FFN_ARCH DENSE_FF ATTN_WINDOW CE_FP16 MTP_CE_EVERY MTP_SKIP_WEIGHT FINITE_CHECK_EVERY DIFFICULTY_UPDATE_EVERY DDP_BUCKET_CAP_MB; do
+  [[ -n "${!_k+x}" ]] && mark_set "$_k"
+done
 
 PROFILE="${PROFILE:-starter}"
 PRESET="${PRESET:-0.1b}"
@@ -189,6 +192,17 @@ SFT_DENSE_DATA="${SFT_DENSE_DATA:-}"
 SFT_DENSE_ABSTENTION_CAP="${SFT_DENSE_ABSTENTION_CAP:-0.04}"
 V8_DENSE_WEIGHT="${V8_DENSE_WEIGHT:-1.0}"
 INCLUDE_V8_DENSE="${INCLUDE_V8_DENSE:-1}"
+# ---- v9 (極限高速化パック) ----
+FAST_ARCH="${FAST_ARCH:-off}"
+FFN_ARCH="${FFN_ARCH:-}"
+DENSE_FF="${DENSE_FF:-}"
+ATTN_WINDOW="${ATTN_WINDOW:-}"
+CE_FP16="${CE_FP16:-0}"
+MTP_CE_EVERY="${MTP_CE_EVERY:-}"
+MTP_SKIP_WEIGHT="${MTP_SKIP_WEIGHT:-}"
+FINITE_CHECK_EVERY="${FINITE_CHECK_EVERY:-}"
+DIFFICULTY_UPDATE_EVERY="${DIFFICULTY_UPDATE_EVERY:-}"
+DDP_BUCKET_CAP_MB="${DDP_BUCKET_CAP_MB:-}"
 DRY_RUN=0
 
 CORPUS_DIR="data/corpus"
@@ -305,7 +319,7 @@ v6 オプション (--ten-min で一括設定可):
   --selective-loss-alpha <a> 簡単な低損失トークンの重みを下げる Selective Loss
   --difficulty-sampling <auto|off>  オンライン難度ベース・サンプリング (per-block loss EMA、DDP 同期)
   --data-prefetch <auto|on|off>     非同期先読み (pinned memory / non_blocking)
-  --compile <off|auto|on>           torch.compile (失敗時は自動で eager へ fallback)
+  --compile <off|auto|on|default|reduce-overhead>  torch.compile (v9: DDP でも有効。失敗時は自動で eager へ fallback)
   --corpus-weights <spec>           prepare_corpus.py の --weights 上書き (例 wiki_ja=36,fineweb_ja=28,...)
   --sft-sources <list>              prepare_sft.py の --sources (ten-min は知識解説/自然日本語対話/実用コード説明寄り)
   --no-practical                    prepare_sft の実用合成 SFT (scripts/build_practical_sft.py) 統合を無効化
@@ -346,7 +360,23 @@ v8 オプション (0.25b / 0.5b を MODEL_SIZE で指定すると推奨既定�
      dynamic-batch 4→8 (switch=0.25), router-bias linear (4.0→1.0), SFT_FINAL_FRAC=0.08,
      OOM 降格: mb8/gc1 → mb4/gc1 → mb2/gc1
 
+v9 オプション (極限高速化パック。--preset 0.1b_turbo で推奨既定を一括設定):
+  --preset 0.1b_turbo     全 12 層 Attention + Dense SwiGLU (ff=576) の高速構成 (総 28.95M / active 28.95M)
+  --fast-arch <off|turbo> 別プリセットに turbo 構成 (全層 Attention + Dense FFN) を強制適用
+  --ffn-arch <moe|dense>  FFN 方式。dense=Dense SwiGLU (MoE dispatch なし)
+  --dense-ff <N>          dense FFN の次元 (未指定は expert_ff*(1+top_k); 0.1b は 576)
+  --attn-window <W>       Attention の sliding window (直近 W トークン。0=full causal)
+  --ce-fp16               FP16/BF16 logits のまま log_softmax+CE (FP32 cast/logsumexp 廃止)
+  --mtp-ce-every <N>      MTP CE を N step に 1 回だけ計算 (2=半周期化, 1=毎 step)
+  --mtp-skip-weight <w>   MTP 損失重みが w 以下の step は MTP CE を省略 (例 0.02)
+  --finite-check-every <N>  loss/grad 有限性チェック (.item 同期) を N step に 1 回 (GradScaler が skip 制御)
+  --difficulty-update-every <N>  DifficultyBlockSampler 更新 (.cpu().tolist 同期) を N step にまとめて 1 回
+  --ddp-bucket-cap-mb <MB>  DDP gradient bucket (既定 v9: 100MB)
+  ※ 0.1b_turbo 既定: compile=default, ce-fp16, mtp-ce-every=2, finite-check-every=4, difficulty-update-every=8,
+     ddp-bucket-cap-mb=100, SFT_FINAL_FRAC=0.04 (終盤 SFT 過学習を和らげる穏やかな値)
+
 例:
+  ./scripts/kaggle_train_t4x2.sh --preset 0.1b_turbo --ten-min --time-limit 120 --save-every 0 --no-eval-suite
   ./scripts/kaggle_train_t4x2.sh
   ./scripts/kaggle_train_t4x2.sh --ten-min
   ./scripts/kaggle_train_t4x2.sh --ten-min --cache-dir /kaggle/input/goun-cache
@@ -516,6 +546,26 @@ while [[ $# -gt 0 ]]; do
     --sft-dense-abstention-cap) need_value "$1" "$#"; SFT_DENSE_ABSTENTION_CAP="$2"; mark_set SFT_DENSE_ABSTENTION_CAP; shift ;;
     --sft-dense-abstention-cap=*) SFT_DENSE_ABSTENTION_CAP="${1#*=}"; mark_set SFT_DENSE_ABSTENTION_CAP ;;
     --twenty-min)       TWENTY_MIN=1 ;;
+    --fast-arch)        need_value "$1" "$#"; FAST_ARCH="$2"; mark_set FAST_ARCH; shift ;;
+    --fast-arch=*)      FAST_ARCH="${1#*=}"; mark_set FAST_ARCH ;;
+    --ffn-arch)         need_value "$1" "$#"; FFN_ARCH="$2"; mark_set FFN_ARCH; shift ;;
+    --ffn-arch=*)       FFN_ARCH="${1#*=}"; mark_set FFN_ARCH ;;
+    --dense-ff)         need_value "$1" "$#"; DENSE_FF="$2"; mark_set DENSE_FF; shift ;;
+    --dense-ff=*)       DENSE_FF="${1#*=}"; mark_set DENSE_FF ;;
+    --attn-window)      need_value "$1" "$#"; ATTN_WINDOW="$2"; mark_set ATTN_WINDOW; shift ;;
+    --attn-window=*)    ATTN_WINDOW="${1#*=}"; mark_set ATTN_WINDOW ;;
+    --ce-fp16)          CE_FP16=1 ; mark_set CE_FP16 ;;
+    --no-ce-fp16)       CE_FP16=0 ; mark_set CE_FP16 ;;
+    --mtp-ce-every)     need_value "$1" "$#"; MTP_CE_EVERY="$2"; mark_set MTP_CE_EVERY; shift ;;
+    --mtp-ce-every=*)   MTP_CE_EVERY="${1#*=}"; mark_set MTP_CE_EVERY ;;
+    --mtp-skip-weight)  need_value "$1" "$#"; MTP_SKIP_WEIGHT="$2"; mark_set MTP_SKIP_WEIGHT; shift ;;
+    --mtp-skip-weight=*) MTP_SKIP_WEIGHT="${1#*=}"; mark_set MTP_SKIP_WEIGHT ;;
+    --finite-check-every) need_value "$1" "$#"; FINITE_CHECK_EVERY="$2"; mark_set FINITE_CHECK_EVERY; shift ;;
+    --finite-check-every=*) FINITE_CHECK_EVERY="${1#*=}"; mark_set FINITE_CHECK_EVERY ;;
+    --difficulty-update-every) need_value "$1" "$#"; DIFFICULTY_UPDATE_EVERY="$2"; mark_set DIFFICULTY_UPDATE_EVERY; shift ;;
+    --difficulty-update-every=*) DIFFICULTY_UPDATE_EVERY="${1#*=}"; mark_set DIFFICULTY_UPDATE_EVERY ;;
+    --ddp-bucket-cap-mb) need_value "$1" "$#"; DDP_BUCKET_CAP_MB="$2"; mark_set DDP_BUCKET_CAP_MB; shift ;;
+    --ddp-bucket-cap-mb=*) DDP_BUCKET_CAP_MB="${1#*=}"; mark_set DDP_BUCKET_CAP_MB ;;
     --dry-run)          DRY_RUN=1 ;;
     *) die "未知のオプション: $1" ;;
   esac
@@ -628,6 +678,35 @@ case "$PRESET" in
     is_set SAVE_EVERY || SAVE_EVERY=100
     echo "[v8 0.5b] micro_batch=$MICRO_BATCH seq_len=$SEQ_LEN grad_checkpoint=$GRAD_CHECKPOINT optimizer_bits=$OPTIMIZER_BITS dynamic_batch=$DYNAMIC_BATCH(first=$DYNAMIC_BATCH_FIRST,switch=$DYNAMIC_BATCH_SWITCH_FRAC) router_bias=$ROUTER_BIAS_SCHEDULE($ROUTER_BIAS_START_MULT->$ROUTER_BIAS_END_MULT) lr=$LR sft_final_frac=$SFT_FINAL_FRAC dense_ratio=$SFT_DENSE_RATIO abstention_cap=$SFT_DENSE_ABSTENTION_CAP"
     ;;
+  0.1b_turbo)
+    # v9 高速 0.1B: 全 12 層 Attention + Dense SwiGLU ff576 (SSD 0 層、総 28.95M / active 28.95M)。
+    #   compile=default を既定にし、FP16 CE / MTP CE 半周期 / 同期削減 / DDP bucket 100MB を有効化。
+    #   会話品質: 終盤 80 step 集中 SFT の過学習を避けるため SFT_FINAL_FRAC は 0.04 と穏やかにし、
+    #   知識偏重を戻して対話 (jp_curated_chat / oasst_ja / dolly_ja / smol_smoltalk) を厚めにする。
+    is_set MICRO_BATCH || MICRO_BATCH=32
+    is_set SEQ_LEN || SEQ_LEN=256
+    is_set COMPILE || COMPILE=default
+    is_set CE_FP16 || CE_FP16=1
+    is_set MTP_CE_EVERY || MTP_CE_EVERY=2
+    is_set FINITE_CHECK_EVERY || FINITE_CHECK_EVERY=4
+    is_set DIFFICULTY_UPDATE_EVERY || DIFFICULTY_UPDATE_EVERY=8
+    is_set DDP_BUCKET_CAP_MB || DDP_BUCKET_CAP_MB=100
+    is_set SFT_FINAL_FRAC || SFT_FINAL_FRAC=0.04
+    is_set SFT_FRAC || SFT_FRAC=0.18
+    is_set SFT_DENSE_ABSTENTION_CAP || SFT_DENSE_ABSTENTION_CAP=0.04
+    is_set ROUTER_BIAS_START_MULT || ROUTER_BIAS_START_MULT=4.0
+    is_set ROUTER_BIAS_END_MULT || ROUTER_BIAS_END_MULT=1.0
+    is_set CORPUS_WEIGHTS || CORPUS_WEIGHTS="wiki_ja=24,fineweb_ja=8,fineweb_edu=14,wiki_en=12,tinystories=1,stack_python=3,code_ja=3,oasst_ja=16,dolly_ja=12,oasst_en=5,dolly_en=5,alpaca_en=5,code_en=1,jp_qa_reasoning=16,jp_curated_chat=24,smol_smoltalk=16,gsm8k_en=6"
+    echo "[v9 0.1b_turbo] micro_batch=$MICRO_BATCH seq_len=$SEQ_LEN compile=$COMPILE ce_fp16=$CE_FP16 mtp_ce_every=$MTP_CE_EVERY finite_check_every=$FINITE_CHECK_EVERY difficulty_update_every=$DIFFICULTY_UPDATE_EVERY ddp_bucket_cap_mb=$DDP_BUCKET_CAP_MB sft_final_frac=$SFT_FINAL_FRAC sft_frac=$SFT_FRAC router_bias=$ROUTER_BIAS_SCHEDULE($ROUTER_BIAS_START_MULT->$ROUTER_BIAS_END_MULT)"
+    ;;
+  0.1b)
+    # v8.1 0.1b 推奨既定のプリセット化 (env 漏れ防止): router bias 4.0→1.0, SFT_FINAL_FRAC 0.04, abstention cap 0.04
+    is_set ROUTER_BIAS_START_MULT || ROUTER_BIAS_START_MULT=4.0
+    is_set ROUTER_BIAS_END_MULT || ROUTER_BIAS_END_MULT=1.0
+    is_set SFT_DENSE_ABSTENTION_CAP || SFT_DENSE_ABSTENTION_CAP=0.04
+    is_set SFT_FINAL_FRAC || SFT_FINAL_FRAC=0.04
+    echo "[v8.1 0.1b] router_bias=$ROUTER_BIAS_SCHEDULE($ROUTER_BIAS_START_MULT->$ROUTER_BIAS_END_MULT) sft_final_frac=$SFT_FINAL_FRAC sft_dense_abstention_cap=$SFT_DENSE_ABSTENTION_CAP"
+    ;;
   *)
     ;;
 esac
@@ -708,6 +787,7 @@ echo "  v6 cache         : cache_dir=${CACHE_DIR:-auto-detect} save_cache=${SAVE
 echo "  v7               : dynamic_batch=$DYNAMIC_BATCH(first=$DYNAMIC_BATCH_FIRST,switch=$DYNAMIC_BATCH_SWITCH_FRAC) router_bias_schedule=$ROUTER_BIAS_SCHEDULE mtp_steps=${MTP_STEPS:-cfg} eval_file=${EVAL_FILE:-none} save_eval_windows=${SAVE_EVAL_WINDOWS:-off} v7_dense=$INCLUDE_V7_DENSE"
 echo "  v8               : grad_checkpoint=$GRAD_CHECKPOINT optimizer_bits=$OPTIMIZER_BITS sft_final_frac=$SFT_FINAL_FRAC sft_dense_ratio=$SFT_DENSE_RATIO v8_dense=$INCLUDE_V8_DENSE(weight=$V8_DENSE_WEIGHT) twenty_min=$TWENTY_MIN"
 echo "  v8.1             : router_bias_mult=${ROUTER_BIAS_START_MULT}->${ROUTER_BIAS_END_MULT} corpus_weights_profile=${CORPUS_WEIGHTS_PROFILE:-default} sft_dense_abstention_cap=$SFT_DENSE_ABSTENTION_CAP max_synthetic_per_source=$MAX_SYNTHETIC_PER_SOURCE oom_fallback_gc=auto"
+echo "  v9               : fast_arch=$FAST_ARCH ffn_arch=${FFN_ARCH:-preset} dense_ff=${DENSE_FF:-preset} attn_window=${ATTN_WINDOW:-preset} ce_fp16=$CE_FP16 mtp_ce_every=${MTP_CE_EVERY:-1} mtp_skip_weight=${MTP_SKIP_WEIGHT:-off} finite_check_every=${FINITE_CHECK_EVERY:-1} difficulty_update_every=${DIFFICULTY_UPDATE_EVERY:-1} ddp_bucket_cap_mb=${DDP_BUCKET_CAP_MB:-100}"
 echo "  save-every       : $SAVE_EVERY"
 echo "  out              : $OUT_DIR"
 echo "  dry-run          : $DRY_RUN"
@@ -984,6 +1064,17 @@ if [[ "$SFT_ENABLE" == "1" && "$SFT_FINAL_FRAC" != "0" && "$SFT_FINAL_FRAC" != "
                --sft-dense-abstention-cap "$SFT_DENSE_ABSTENTION_CAP")
   if [[ -n "$SFT_DENSE_DATA" ]]; then EXTRA_ARGS+=(--sft-dense-data "$SFT_DENSE_DATA"); fi
 fi
+# ---- v9 ----
+if [[ -n "$FAST_ARCH" && "$FAST_ARCH" != "off" ]]; then EXTRA_ARGS+=(--fast-arch "$FAST_ARCH"); fi
+if [[ -n "$FFN_ARCH" ]]; then EXTRA_ARGS+=(--ffn-arch "$FFN_ARCH"); fi
+if [[ -n "$DENSE_FF" ]]; then EXTRA_ARGS+=(--dense-ff "$DENSE_FF"); fi
+if [[ -n "$ATTN_WINDOW" ]]; then EXTRA_ARGS+=(--attn-window "$ATTN_WINDOW"); fi
+if [[ "$CE_FP16" == "1" ]]; then EXTRA_ARGS+=(--ce-fp16); fi
+if [[ -n "$MTP_CE_EVERY" && "$MTP_CE_EVERY" != "1" ]]; then EXTRA_ARGS+=(--mtp-ce-every "$MTP_CE_EVERY"); fi
+if [[ -n "$MTP_SKIP_WEIGHT" ]]; then EXTRA_ARGS+=(--mtp-skip-weight "$MTP_SKIP_WEIGHT"); fi
+if [[ -n "$FINITE_CHECK_EVERY" && "$FINITE_CHECK_EVERY" != "1" ]]; then EXTRA_ARGS+=(--finite-check-every "$FINITE_CHECK_EVERY"); fi
+if [[ -n "$DIFFICULTY_UPDATE_EVERY" && "$DIFFICULTY_UPDATE_EVERY" != "1" ]]; then EXTRA_ARGS+=(--difficulty-update-every "$DIFFICULTY_UPDATE_EVERY"); fi
+if [[ -n "$DDP_BUCKET_CAP_MB" ]]; then EXTRA_ARGS+=(--ddp-bucket-cap-mb "$DDP_BUCKET_CAP_MB"); fi
 
 BASE_TRAIN_ARGS=(
   "${TORCHRUN_CMD[@]}" --standalone --nproc_per_node="$NPROC" scripts/train.py

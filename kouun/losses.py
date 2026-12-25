@@ -17,7 +17,28 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .components import autocast_disabled, cached_scalar
 from .head import AdaptiveLMHead
+
+
+# v9: SFT pattern テンソルを (pattern, dtype, device) ごとに起動時 1 回だけ作ってキャッシュする
+#     (毎 step の torch.tensor(list(pat), device=cuda) が小さな H2D 転送になっていたのを撤去)。
+_PATTERN_TENSOR_CACHE: dict = {}
+
+
+def _pattern_tensor(pat: Sequence[int], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    key = (tuple(int(x) for x in pat), str(dtype), str(device))
+    t = _PATTERN_TENSOR_CACHE.get(key)
+    if t is None:
+        try:
+            with torch.inference_mode(False):
+                t = torch.tensor(list(pat), dtype=dtype, device=device)
+        except Exception:  # noqa: BLE001
+            t = torch.tensor(list(pat), dtype=dtype, device=device)
+        if len(_PATTERN_TENSOR_CACHE) > 128:
+            _PATTERN_TENSOR_CACHE.clear()
+        _PATTERN_TENSOR_CACHE[key] = t
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -37,7 +58,7 @@ def _pattern_masks(ids: torch.Tensor, patterns: Sequence[Sequence[int]],
         L = len(pat)
         if L == 0 or T < L:
             continue
-        pat_t = torch.tensor(list(pat), dtype=ids.dtype, device=ids.device)
+        pat_t = _pattern_tensor(pat, ids.dtype, ids.device)
         win = ids.unfold(1, L, 1)                     # [B, T-L+1, L]
         eq = (win == pat_t).all(dim=-1)                # [B, T-L+1]
         start[:, :T - L + 1] |= eq
@@ -84,8 +105,9 @@ def build_sft_token_weights(ids: torch.Tensor, answer_patterns: Sequence[Sequenc
     has_header = ((hlast & 1) == 1) & (hlast > 0)
 
     w = torch.ones((B, T), dtype=torch.float32, device=device)
-    w = torch.where(has_header, torch.where(in_response, torch.tensor(float(response_weight), device=device),
-                                            torch.tensor(float(prompt_weight), device=device)), w)
+    w_resp = cached_scalar(float(response_weight), device)
+    w_prompt = cached_scalar(float(prompt_weight), device)
+    w = torch.where(has_header, torch.where(in_response, w_resp, w_prompt), w)
     return w
 
 
@@ -149,7 +171,8 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
                     repeat_mask: Optional[torch.Tensor] = None,
                     unlikelihood_weight: float = 0.0,
                     selective_loss_alpha: float = 0.0,
-                    token_ce_out: Optional[list] = None
+                    token_ce_out: Optional[list] = None,
+                    ce_fp16: bool = False
                     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """v5: 重み付き CE + z-loss + Unlikelihood をまとめて計算する。
 
@@ -159,6 +182,8 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
     - ``selective_loss_alpha`` (v6, 0..1): 簡単すぎる低損失トークンを軽く下げる Selective Loss。
       トークン重み ``1 - alpha * exp(-ce_t)`` (正解確率 p が高いほど小さい) を掛け、重み合計で正規化。
     - ``token_ce_out`` (v6, list 任意): 渡すと per-token CE (detached, [chunk] の list) を追記する。
+    - ``ce_fp16`` (v9): True なら FP16/BF16 logits を FP32 にキャストせず log_softmax をそのまま
+      計算する (logits の FP32 実体化 [chunk,V] を廃止。出力 dtype が fp16/bf16 のときだけ有効)。
     - 戻り値: (total_loss, z_loss_mean, n_valid_tokens, unlikelihood_loss)
 
     すべてデバイス上のテンソルでホスト同期しない。重みも Unlikelihood も無いときは従来の
@@ -191,21 +216,44 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
     if ul_on:
         ul_mask_flat = (repeat_mask.reshape(-1).to(device=hidden.device) & valid).to(torch.float32)
     weighted = (w_flat is not None) or sel_on
-    safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
+    zf = torch.float32
 
     def _chunk_terms(lf: torch.Tensor, ys: torch.Tensor, vs: torch.Tensor, ws, um):
-        """1 チャンク分 [n, V] logits → (ce_sum, z_sum, ul_sum, ul_count, wden, tok_ce)。"""
-        logZ = None
-        raw = None
-        ce_tok = None
-        if weighted or ul_on or want_tok:
+        """1 チャンク分 [n, V] logits → (ce_sum, z_sum, ul_sum, ul_count, wden, tok_ce)。
+
+        lf が fp16/bf16 (ce_fp16) のときは FP32 キャストを作らず、
+        F.log_softmax をそのまま計算して正解トークンの log-prob だけ抜く (v9)。
+        """
+        half = lf.dtype in (torch.float16, torch.bfloat16)
+        dev = lf.device
+        tok_ce = None
+        if half:
+            # log_softmax は CUDA カーネル内部で fp32 累積 (出力は入力 dtype)。
+            # ※ autocast 下では log_softmax が fp32 へ昇格されるポリシーなので、明示的に無効化して
+            #    fp16/bf16 のまま計算する (FP32 [chunk,V] の実体化を作らないのが v9 ce_fp16 の狙い)。
+            # logprob = logit - logsumexp なので raw = -logprob(target) で CE になる。
+            with autocast_disabled(lf.device):
+                lp = F.log_softmax(lf, dim=-1)
+            tgt_lp = lp.gather(-1, ys.clamp(min=0).unsqueeze(-1)).squeeze(-1).to(zf)
+            raw = -tgt_lp
+            ce_tok = torch.where(vs, raw, torch.zeros_like(raw))
+            prob = torch.exp(tgt_lp) if ul_on else None
+            logZ = None
+        elif weighted or ul_on or want_tok:
             logZ = torch.logsumexp(lf, dim=-1)
             tgt_logit = lf.gather(-1, ys.clamp(min=0).unsqueeze(-1)).squeeze(-1)
             raw = logZ - tgt_logit
             ce_tok = torch.where(vs, raw, torch.zeros_like(raw))
-        tok_ce = ce_tok.detach() if want_tok else None
-        wden = lf.new_zeros(())
-        if weighted or ul_on:
+            prob = torch.exp(tgt_logit - logZ) if ul_on else None
+        else:
+            logZ = None
+            raw = None
+            ce_tok = None
+            prob = None
+        if want_tok:
+            tok_ce = ce_tok.detach()
+        wden = torch.zeros((), dtype=zf, device=dev)
+        if half or weighted or ul_on:
             if weighted:
                 if sel_on:
                     w_eff = 1.0 - sel_alpha * torch.exp(-raw.detach().clamp(max=30.0))
@@ -223,29 +271,33 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
         else:
             ce_s = F.cross_entropy(lf, ys, ignore_index=ignore_index, reduction="sum")
         if z_loss:
-            lse = logZ if logZ is not None else torch.logsumexp(lf, dim=-1)
-            z_s = ((lse * lse) * vs.to(lf.dtype)).sum()
+            with autocast_disabled(lf.device):
+                lse = (logZ if logZ is not None else torch.logsumexp(lf, dim=-1)).to(zf)
+            z_s = ((lse * lse) * vs.to(zf)).sum()
         else:
-            z_s = lf.new_zeros(())
+            z_s = torch.zeros((), dtype=zf, device=dev)
         if ul_on:
-            tgt_logit = lf.gather(-1, ys.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-            p = torch.exp(tgt_logit - (logZ if logZ is not None else torch.logsumexp(lf, dim=-1)))
-            p = torch.clamp(p, max=1.0 - 1e-6)
+            p = torch.clamp(prob, max=1.0 - 1e-6)
             ul_tok = -torch.log1p(-p)
             ul_s = (ul_tok * um).sum()
             ul_c = um.sum()
         else:
-            ul_s = lf.new_zeros(())
-            ul_c = lf.new_zeros(())
+            ul_s = torch.zeros((), dtype=zf, device=dev)
+            ul_c = torch.zeros((), dtype=zf, device=dev)
         return ce_s, z_s, ul_s, ul_c, wden, tok_ce
+
+    def _to_loss_dtype(logits: torch.Tensor) -> torch.Tensor:
+        if ce_fp16 and logits.dtype in (torch.float16, torch.bfloat16):
+            return logits
+        return logits.float()
 
     step = None if (chunk_size is None or chunk_size >= N) else int(chunk_size)
     if step is None:
         logits = F.linear(hidden, weight)
-        lf = logits.float()
+        lf = _to_loss_dtype(logits)
         ws = None
         if weighted or ul_on:
-            ws = torch.where(valid, w_flat.to(lf.dtype), torch.zeros((), dtype=lf.dtype, device=lf.device)) \
+            ws = torch.where(valid, w_flat.to(zf), torch.zeros((), dtype=zf, device=lf.device)) \
                 if w_flat is not None else None
         ce_sum, z_sum, ul_sum, ul_cnt, wden_t, tok_ce = _chunk_terms(lf, targets, valid, ws, ul_mask_flat)
         if token_ce_out is not None:
@@ -259,14 +311,14 @@ def linear_ce_terms(hidden: torch.Tensor, head, targets: torch.Tensor, *,
         for s in range(0, N, step):
             e = min(N, s + step)
             logits = F.linear(hidden[s:e], weight)
-            lf = logits.float()
+            lf = _to_loss_dtype(logits)
             ys = targets[s:e]
             vs = valid[s:e]
             ws = None
             if weighted or ul_on:
                 if w_flat is not None:
-                    ws = torch.where(vs, w_flat[s:e].to(lf.dtype),
-                                     torch.zeros((), dtype=lf.dtype, device=lf.device))
+                    ws = torch.where(vs, w_flat[s:e].to(zf),
+                                     torch.zeros((), dtype=zf, device=lf.device))
             um = ul_mask_flat[s:e] if ul_mask_flat is not None else None
             cs, zs, us, uc, wd, tok_ce = _chunk_terms(lf, ys, vs, ws, um)
             ce_sum = ce_sum + cs

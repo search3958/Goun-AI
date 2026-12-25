@@ -56,6 +56,11 @@ class KouunConfig:
     ssm_impl: str = "auto"             # "auto" | "mamba_ssm" | "torch"
     ssm_mode: str = "mamba2"           # "mamba2" (既定) | "mamba3" (台形則 SISO) | "kda" (Delta 則再帰アテンション)
 
+    # ---- v9: 高速アーキテクチャ (turbo) — すべて既定 off で既存互換 ----
+    ffn_arch: str = "moe"             # "moe" (DeepSeekMoE 既定) | "dense" (Dense SwiGLU FFN; 0.1b_turbo 用)
+    dense_ff: int = 0                  # ffn_arch="dense" の FFN 次元 (0 → expert_ff * (1 + top_k))
+    attn_window: int = 0               # >0 で Attention を直近 W トークンの sliding window に制限 (0=full causal)
+
     # ---- MoE (DeepSeekMoE 型・全層配置) ----
     n_routed_experts: int = 12
     n_shared_experts: int = 1
@@ -164,6 +169,13 @@ class KouunConfig:
             errs.append(f"moe_mode must be 'sparse', 'capacity' or 'lora' (got {self.moe_mode!r})")
         if self.ssm_mode not in ("mamba2", "mamba3", "kda"):
             errs.append(f"ssm_mode must be 'mamba2', 'mamba3' or 'kda' (got {self.ssm_mode!r})")
+        # ---- v9 高速アーキテクチャ ----
+        if self.ffn_arch not in ("moe", "dense"):
+            errs.append(f"ffn_arch must be 'moe' or 'dense' (got {self.ffn_arch!r})")
+        if int(self.dense_ff) < 0:
+            errs.append("dense_ff must be >= 0 (0 = expert_ff * (1 + top_k))")
+        if int(self.attn_window) < 0:
+            errs.append("attn_window must be >= 0 (0 = full causal attention)")
         if self.residual_mode not in ("std", "mhc2"):
             errs.append(f"residual_mode must be 'std' or 'mhc2' (got {self.residual_mode!r})")
         if not isinstance(self.engram_n_grams, tuple):
@@ -249,6 +261,12 @@ class KouunConfig:
     def d_inner(self) -> int:
         return self.expand * self.d_model
 
+    @property
+    def dense_ff_dim(self) -> int:
+        """ffn_arch='dense' の SwiGLU FFN 次元 (dense_ff=0 なら MoE active と同容量の expert_ff*(1+top_k))。"""
+        d = int(self.dense_ff or 0)
+        return d if d > 0 else int(self.expert_ff * (1 + self.top_k))
+
     def moe_path_for_controller(self) -> bool:
         return self.moe_mode in ("sparse", "capacity") and self.moe_router == "softmax"
 
@@ -276,6 +294,7 @@ class KouunConfig:
         d["d_inner"] = self.d_inner
         d["ssm_nheads"] = self.ssm_nheads
         d["layer_types"] = self.layer_types
+        d["dense_ff_dim"] = self.dense_ff_dim
         return d
 
     @classmethod
@@ -360,6 +379,17 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     # 0.1B: 0.5B の exact 1/2 スケール（Net2Net 0.1B→0.5B 用）
     "0.1b": dict(
         n_layers=12, d_model=512, n_q_heads=8, n_kv_heads=2, head_dim=64,
+        n_routed_experts=12, top_k=2, expert_ff=192, n_expert_groups=4, top_k_groups=2,
+        max_seq_len=4096,
+    ),
+    # v9 高速 0.1B (turbo): 全 12 層 GQA Attention + Dense SwiGLU FFN (ff=576)。
+    #   T4×2 プロファイルで SSM 9 層 (fwd 145ms / 帰属 395.7ms) vs Attention 3 層 (11.9ms) と
+    #   4 倍差が確定したため、v9 turbo は SSD を 0 層にして Attention 12 層 + Dense SwiGLU で学習する
+    #   (dense_ff=576 は MoE active 3 expert 分 = 3*512*192 と同容量)。既存 0.1b は完全互換のまま維持。
+    "0.1b_turbo": dict(
+        n_layers=12, d_model=512, n_q_heads=8, n_kv_heads=2, head_dim=64,
+        layer_pattern=("attn",),
+        ffn_arch="dense", dense_ff=576,
         n_routed_experts=12, top_k=2, expert_ff=192, n_expert_groups=4, top_k_groups=2,
         max_seq_len=4096,
     ),
