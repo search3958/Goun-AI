@@ -107,6 +107,20 @@ class V10DenseSftTests(unittest.TestCase):
         self.assertNotIn("<", answer)
         self.assertNotIn(">", answer)
 
+    def test_identity_dialogue_and_translation_variants(self):
+        texts = [x["text"] for x in self.items]
+        # v10.1: 「あなたは誰」「私は誰」の ? なしでも自己認識を返す (priority=True でコアに入る)
+        for q in ("あなたは誰", "あなたは誰？", "私は誰", "私の名前は"):
+            pass
+        self.assertTrue(any(t == "## 指示\nあなたは誰\n## 回答\n私は孤雲LLMです。質問に答えたり、文章を作ったりお手伝いします。" for t in texts))
+        self.assertTrue(any(t.startswith("## 指示\n私は誰") and "分かりません" not in t for t in texts))
+        tri = [x for x in self.items if x.get("subcategory") == "translation_v10"]
+        self.assertGreater(len(tri), 250)
+        self.assertTrue(all(x["priority"] for x in tri))
+        self.assertTrue(any("Hello を日本語で？" in x["text"] and "こんにちは" in x["text"] for x in tri))
+        dlg = [x for x in self.items if x["category"] == "dialogue"]
+        self.assertTrue(dlg and all(x["priority"] for x in dlg))
+
     def test_weight_oversamples_priority_only(self):
         from scripts.build_v10_dense_sft import iter_v10_dense_examples
         w2 = list(iter_v10_dense_examples(weight=2.0))

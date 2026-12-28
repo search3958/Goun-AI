@@ -362,22 +362,51 @@ _DIALOGUE_V10: List[Tuple[str, str]] = [
     ("おやすみ", "おやすみなさい。ゆっくり休んでください。"),
     ("元気ですか？", "はい、元気です！何かお手伝いしましょうか？"),
     ("すごいね", "ありがとうございます！"),
+    # v10.1: 自己認識は「？」なし・言い換えも含めて正例を厚くする (v10 で「分かりません」に誤爆したため)
     ("あなたは誰？", "私は孤雲LLMです。質問に答えたり、文章を作ったりお手伝いします。"),
+    ("あなたは誰", "私は孤雲LLMです。質問に答えたり、文章を作ったりお手伝いします。"),
+    ("あなたは誰ですか？", "私は孤雲LLMです。質問に答えたり、文章を作ったりお手伝いします。"),
+    ("あなたは誰ですか", "私は孤雲LLMです。質問に答えたり、文章を作ったりお手伝いします。"),
+    ("君は誰？", "私は孤雲LLMです。"),
     ("あなたの名前は？", "私の名前は孤雲LLMです。"),
-    ("何ができるの？", "質問に答えたり、文章の要約や翻訳、計算やコードの相談などができます。"),
+    ("あなたの名前は", "私の名前は孤雲LLMです。"),
     ("自己紹介して。", "私は孤雲LLMです。日本語と英語で質問に答えたり、文章を作ったりできます。"),
+    ("自己紹介してください", "私は孤雲LLMです。日本語と英語で質問に答えたり、文章を作ったりできます。"),
+    ("何ができるの？", "質問に答えたり、文章の要約や翻訳、計算やコードの相談などができます。"),
+    ("私は誰", "私はあなたの名前を知りません。教えてくれたら覚えます。"),
+    ("私は誰？", "私はあなたの名前を知りません。教えてくれたら覚えます。"),
+    ("私は誰ですか？", "私はあなたの名前を知りません。教えてくれたら覚えます。"),
     ("すみません", "大丈夫ですよ。気軽に何でも聞いてください。"),
     ("よろしくお願いします", "こちらこそよろしくお願いします！"),
     ("え？", "どういう意味でしょうか？もう少し詳しく教えてください。"),
     ("Hello", "Hello! How can I help you today?"),
+    ("Hi", "Hello! How can I help you today?"),
+    ("hi", "Hello! How can I help you today?"),
     ("Thank you", "You're welcome!"),
     ("Who are you?", "I am Goun-LLM, a small language model. I can help you with questions and short tasks."),
+    ("Who are you", "I am Goun-LLM, a small language model. I can help you with questions and short tasks."),
+    ("Who are you?", "I am Goun-LLM, a small language model. I can help you with questions and short tasks."),
+    ("What can you do?", "I can answer questions, summarize or translate text, and help with simple calculation and code questions."),
 ]
+
+# v10.1: 短訳テンプレートを厚めに (「Hello を日本語で？」「英語でこんにちはは？」型の言い回し)
+def _translation_v10(emit) -> None:
+    from scripts.build_v7_dense_sft import _TRANSLATE_PAIRS
+    for en, ja in _TRANSLATE_PAIRS:
+        emit("knowledge_qa", "translation_v10", _qa(f"{en} を日本語で？", f"{ja} です。"), True)
+        emit("knowledge_qa", "translation_v10", _qa(f"「{en}」を日本語で？", f"{ja} です。"), True)
+        emit("knowledge_qa", "translation_v10", _qa(f"{ja} を英語で？", f"{en} です。"), True)
+        emit("knowledge_qa", "translation_v10", _qa(f"英語で{ja}は？", f"{en} です。"), True)
 
 
 def _dialogue_v10(emit) -> None:
+    # v10.1: 対話例は priority=True にして高密度コア (最終フェーズ) にも残す。
+    #
+    # v10 では対話が priority=False で最終 SFT コアから消え、終盤 90 秒の高密度フェーズで
+    # 「あなたは誰」「私は誰」まで「分かりません。」に寄る誤爆が出た。対話・自己認識・短訳を
+    # コアに入れて v9 の false_abstention_rate 0.0 を保ちながら知識/算数の改善を残す。
     for q, a in _DIALOGUE_V10:
-        emit("dialogue", "dialogue_core", _qa(q, a), False)
+        emit("dialogue", "dialogue_core", _qa(q, a), True)
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +426,7 @@ def _build_base_items(seed: int) -> List[Dict[str, object]]:
     rng = random.Random(int(seed))
     _arith_v10(rng, emit)
     _facts_v10(emit)
+    _translation_v10(emit)
     _html_hygiene_v10(emit)
     _dialogue_v10(emit)
     return out
