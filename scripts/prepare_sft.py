@@ -336,6 +336,26 @@ def _template_kind(text: str) -> str:
     return "raw"
 
 
+_MARKUP_TAG_RE = re.compile(r"<[A-Za-z!/][^>\n]{0,60}>")
+
+
+def is_markup_noisy_text(text: str, max_tags: int = 3, max_ratio: float = 0.10) -> bool:
+    """v10: HTML/XML タグが多すぎる文書を弾く (タグ反復ループの学習源を減らす)。
+
+    タグが max_tags 個以上、または文字数に占めるタグ文字の割合が max_ratio を超えたら True。
+    コード系ソースには使わない。
+    """
+    s = str(text or "")
+    if "<" not in s or ">" not in s:
+        return False
+    tags = _MARKUP_TAG_RE.findall(s)
+    if len(tags) >= max_tags:
+        return True
+    if tags and sum(len(t) for t in tags) / max(1, len(s)) > max_ratio:
+        return True
+    return False
+
+
 def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "default",
                 max_per_source: Optional[int] = 12000, min_chars: int = DEFAULT_MIN_CHARS,
                 max_chars: int = DEFAULT_MAX_CHARS, dry_run: bool = False,
@@ -344,7 +364,9 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 include_practical: Optional[bool] = None,
                 include_v7_dense: Optional[bool] = None,
                 include_v8_dense: Optional[bool] = None,
+                include_v10_dense: Optional[bool] = None,
                 v8_dense_weight: float = 1.0,
+                v10_dense_weight: float = 1.0,
                 max_synthetic_per_source: Optional[int] = None) -> Dict[str, Any]:
     """SFT データセット (JSONL: {"text": ..., "source": ...}) と manifest を作る。
 
@@ -363,6 +385,8 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
         include_v7_dense = (loader is None)
     if include_v8_dense is None:
         include_v8_dense = (loader is None)
+    if include_v10_dense is None:
+        include_v10_dense = (loader is None)
     names = parse_source_names(sources)
     load = loader or default_loader
     out_dir = os.path.dirname(os.path.abspath(out_path))
@@ -415,6 +439,10 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                         row["skipped"] += 1
                         continue
                     if len(text) < min_chars or len(text) > max_chars:
+                        row["skipped"] += 1
+                        continue
+                    # v10: HTML/XML タグだらけの文書 (タグ反復ループの学習源) を除外 (コード系は対象外)
+                    if n not in _CODE_SFT_SOURCES and is_markup_noisy_text(text):
                         row["skipped"] += 1
                         continue
                     if dedup:
@@ -580,6 +608,57 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
                 print(f"  [v8_dense_sft] {v8_w['status']}: {v8_w['docs']:,} docs "
                       f"(priority {v8_prio:,}, weight={v8_dense_weight}), "
                       f"categories={v8_cat_counts}, templates={v8_w['template_counts']}", flush=True)
+        # ---- v10: 位取り算数 + 基礎事実 + HTML 衛生の超高密度 SFT ----
+        v10_dense_docs = 0
+        if include_v10_dense:
+            from scripts.build_v10_dense_sft import iter_v10_dense_examples
+            v10_w = {"name": "v10_dense_sft", "dataset": "synthetic (scripts/build_v10_dense_sft.py)",
+                     "license": "project-origin (MIT 相当)", "url": None, "docs": 0, "skipped": 0,
+                     "bytes": 0, "template_counts": {"ja": 0, "en": 0, "mixed": 0, "raw": 0},
+                     "status": "dry_run", "error": None}
+            v10_cat_counts: Dict[str, int] = {}
+            v10_prio = 0
+            for item in iter_v10_dense_examples(weight=float(v10_dense_weight)):
+                text = (item.get("text") or "").strip()
+                if not text:
+                    continue
+                kind = _template_kind(text)
+                cat = str(item.get("category", "dense"))
+                prio = bool(item.get("priority", False))
+                if dry_run:
+                    v10_w["docs"] += 1
+                    v10_w["template_counts"][kind] += 1
+                    v10_cat_counts[cat] = v10_cat_counts.get(cat, 0) + 1
+                    if prio:
+                        v10_prio += 1
+                    continue
+                line = json.dumps({"text": text, "source": "v10_dense_sft", "category": cat,
+                                   "subcategory": item.get("subcategory"), "priority": prio},
+                                  ensure_ascii=False)
+                f_out.write(line + "\n")
+                v10_w["docs"] += 1
+                v10_dense_docs += 1
+                total_docs += 1
+                nb = len(line.encode("utf-8")) + 1
+                v10_w["bytes"] += nb
+                total_bytes += nb
+                v10_w["template_counts"][kind] += 1
+                template_counts[kind] += 1
+                v10_cat_counts[cat] = v10_cat_counts.get(cat, 0) + 1
+                if prio:
+                    v10_prio += 1
+                if max_synthetic_per_source is not None and v10_w["docs"] >= int(max_synthetic_per_source):
+                    v10_w["status"] = "max_synthetic_per_source"
+                    break
+            if v10_w["status"] not in ("max_synthetic_per_source",):
+                v10_w["status"] = "dry_run" if dry_run else "ok"
+            v10_w["categories"] = v10_cat_counts
+            v10_w["priority_docs"] = v10_prio
+            stats_rows.append(v10_w)
+            if verbose:
+                print(f"  [v10_dense_sft] {v10_w['status']}: {v10_w['docs']:,} docs "
+                      f"(priority {v10_prio:,}, weight={v10_dense_weight}), "
+                      f"categories={v10_cat_counts}, templates={v10_w['template_counts']}", flush=True)
     finally:
         if f_out is not None:
             f_out.close()
@@ -606,6 +685,9 @@ def prepare_sft(out_path: str, sources: Optional[str] = None, profile: str = "de
         "include_v8_dense": bool(include_v8_dense),
         "v8_dense_docs": v8_dense_docs,
         "v8_dense_weight": float(v8_dense_weight),
+        "include_v10_dense": bool(include_v10_dense),
+        "v10_dense_docs": v10_dense_docs,
+        "v10_dense_weight": float(v10_dense_weight),
         "total_docs": total_docs,
         "total_bytes": total_bytes,
         "template_counts": template_counts,
@@ -650,6 +732,10 @@ def main(argv=None) -> int:
                    help="v8: 超高密度合成 SFT (scripts/build_v8_dense_sft.py) を自動統合 (既定 on)")
     p.add_argument("--v8-dense-weight", type=float, default=1.0,
                    help="v8: priority 例のオーバーサンプリング倍率 (既定 1.0、例 2.0)")
+    p.add_argument("--include-v10-dense", action=argparse.BooleanOptionalAction, default=True,
+                   help="v10: 位取り算数+基礎事実+HTML衛生の超高密度合成 SFT (scripts/build_v10_dense_sft.py) を自動統合 (既定 on)")
+    p.add_argument("--v10-dense-weight", type=float, default=1.0,
+                   help="v10: priority 例のオーバーサンプリング倍率 (既定 1.0)")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
 
@@ -664,7 +750,9 @@ def main(argv=None) -> int:
         include_practical=args.include_practical,
         include_v7_dense=args.include_v7_dense,
         include_v8_dense=args.include_v8_dense,
+        include_v10_dense=args.include_v10_dense,
         v8_dense_weight=args.v8_dense_weight,
+        v10_dense_weight=args.v10_dense_weight,
         max_synthetic_per_source=syn_caps,
     )
     return 0

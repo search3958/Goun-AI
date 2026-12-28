@@ -115,6 +115,8 @@ def main(argv=None):
     p.add_argument("--prompt", type=str, default=None,
                    help="これを指定すると 1 回だけ生成して終了 (非対話。--mode の形式でラップされる)")
     p.add_argument("--no-format", action="store_true", help="--prompt を mode でラップせずそのまま渡す")
+    p.add_argument("--tools", action="store_true",
+                   help="v10: 推論時ツール (純粋な四則演算は安全な計算器で回答 / 反復・HTML タグ反復をカット) を有効にする")
     args = p.parse_args(argv)
 
     if not os.path.isdir(args.bundle):
@@ -216,6 +218,13 @@ def main(argv=None):
         else:
             out = generate(model, tok, prompt, on_text=on_text, **kwargs)
         dt = time.time() - t0
+        if args.tools and on_text is None:
+            # v10: 推論時ツール (計算器 + 反復/HTML タグ反復カット)
+            from kouun.runtime_tools import apply_runtime_tools
+            tr = apply_runtime_tools(text, out.get("generated_text", ""),
+                                     lang=("ja" if _has_cjk(text) else "en"))
+            out = dict(out)
+            out["generated_text"] = tr["text"]
         return out, dt
 
     # ---- 非対話 1 回 ----

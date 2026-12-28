@@ -152,7 +152,7 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
               temperature: float = None, top_k: int = None, top_p: float = None,
               repetition_penalty: float = None, mode: str = "auto",
               device_arg: str = "auto", dtype_arg: str = "auto", no_cache: bool = False,
-              quiet: bool = False) -> Dict[str, Any]:
+              quiet: bool = False, runtime_tools: bool = False) -> Dict[str, Any]:
     suite = load_suite(suite_path)
     defaults = suite.get("defaults", {}) or {}
     max_new = int(max_new_tokens if max_new_tokens is not None else defaults.get("max_new_tokens", 96))
@@ -218,7 +218,18 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
         else:
             out = generate(model, tok, prompt, **kwargs)
         dt = time.time() - t0
-        text = out.get("generated_text", "")
+        raw_text = out.get("generated_text", "")
+        text = raw_text
+        tool_meta = None
+        if runtime_tools:
+            # v10: 推論時ツール (安全な計算器 + 反復/HTML タグ反復カット) を任意適用
+            from kouun.runtime_tools import apply_runtime_tools
+            lang_hint = item.get("language") if item.get("language") in ("ja", "en") else None
+            tr = apply_runtime_tools(prompt_text, raw_text, lang=lang_hint)
+            tool_meta = {"calc_used": bool(tr["calc_used"]), "changed": bool(tr["changed"]),
+                         "reasons": (["calc"] if tr["calc_used"]
+                                     else list(tr["sanitize"].get("reasons", [])))}
+            text = tr["text"]
         gids = out.get("generated_ids", [])
         rec = {
             "id": item.get("id", f"item_{i}"),
@@ -234,6 +245,10 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
             "unique_token_ratio": round(unique_token_ratio(gids), 4),
             "elapsed_s": round(dt, 3),
         }
+        if runtime_tools:
+            rec["raw_generated_text"] = raw_text
+            rec["raw_repetition_rate"] = round(repetition_rate(raw_text), 4)
+            rec["runtime_tools"] = tool_meta
         results.append(rec)
         if not quiet:
             print(f"  [{rec['id']:<24}] stop={rec['stop_reason']:<14} tokens={rec['generated_token_count']:3d} "
@@ -258,6 +273,14 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
                                        else round(regression["should_abstain_correct_rate"], 4)),
         "total_elapsed_s": round(time.time() - t_all, 2),
     }
+    if runtime_tools:
+        summary["avg_repetition_rate_raw"] = round(
+            sum(r.get("raw_repetition_rate", r["repetition_rate"]) for r in results) / n, 4)
+        summary["runtime_tools_calc_used"] = sum(
+            1 for r in results if (r.get("runtime_tools") or {}).get("calc_used"))
+        summary["runtime_tools_trimmed"] = sum(
+            1 for r in results if (r.get("runtime_tools") or {}).get("changed")
+            and not (r.get("runtime_tools") or {}).get("calc_used"))
     report: Dict[str, Any] = {
         "suite": suite.get("name", os.path.basename(suite_path)),
         "suite_version": suite.get("version"),
@@ -267,6 +290,7 @@ def run_suite(bundle: str, suite_path: str = DEFAULT_SUITE, out_path: str = None
         "device": str(device),
         "dtype": str(next(model.parameters()).dtype),
         "cache": bool(use_cache),
+        "runtime_tools": bool(runtime_tools),
         "generation": {"seed": int(seed), "max_new_tokens": max_new, "temperature": temp,
                        "top_k": tk, "top_p": tp, "repetition_penalty": rep, "mode": mode},
         "summary": summary,
@@ -307,13 +331,15 @@ def main(argv=None) -> int:
     p.add_argument("--device", default="auto")
     p.add_argument("--dtype", default="auto", choices=["auto", "float32", "bfloat16", "float16"])
     p.add_argument("--no-cache", action="store_true")
+    p.add_argument("--runtime-tools", action="store_true",
+                   help="v10: 推論時ツール (安全な計算器 + 反復/HTML タグ反復カット) を適用して評価")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
     run_suite(args.bundle, suite_path=args.suite, out_path=args.out, seed=args.seed,
               limit=args.limit, max_new_tokens=args.max_new_tokens, temperature=args.temperature,
               top_k=args.top_k, top_p=args.top_p, repetition_penalty=args.repetition_penalty,
               mode=args.mode, device_arg=args.device, dtype_arg=args.dtype,
-              no_cache=args.no_cache, quiet=args.quiet)
+              no_cache=args.no_cache, quiet=args.quiet, runtime_tools=args.runtime_tools)
     return 0
 
 

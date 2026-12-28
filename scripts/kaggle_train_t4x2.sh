@@ -80,7 +80,7 @@ done
 for _k in DYNAMIC_BATCH DYNAMIC_BATCH_FIRST DYNAMIC_BATCH_SWITCH_FRAC ROUTER_BIAS_SCHEDULE ROUTER_BIAS_START_MULT ROUTER_BIAS_END_MULT MTP_STEPS EVAL_FILE SAVE_EVAL_WINDOWS INCLUDE_V7_DENSE; do
   [[ -n "${!_k+x}" ]] && mark_set "$_k"
 done
-for _k in TWENTY_MIN GRAD_CHECKPOINT OPTIMIZER_BITS SFT_FINAL_FRAC SFT_DENSE_RATIO SFT_DENSE_DATA SFT_DENSE_ABSTENTION_CAP V8_DENSE_WEIGHT INCLUDE_V8_DENSE MAX_SYNTHETIC_PER_SOURCE CORPUS_WEIGHTS_PROFILE; do
+for _k in TWENTY_MIN GRAD_CHECKPOINT OPTIMIZER_BITS SFT_FINAL_FRAC SFT_DENSE_RATIO SFT_DENSE_DATA SFT_DENSE_ABSTENTION_CAP V8_DENSE_WEIGHT INCLUDE_V8_DENSE INCLUDE_V10_DENSE V10_DENSE_WEIGHT EVAL_RUNTIME_TOOLS MAX_SYNTHETIC_PER_SOURCE CORPUS_WEIGHTS_PROFILE; do
   [[ -n "${!_k+x}" ]] && mark_set "$_k"
 done
 for _k in FAST_ARCH FFN_ARCH DENSE_FF ATTN_WINDOW CE_FP16 MTP_CE_EVERY MTP_SKIP_WEIGHT FINITE_CHECK_EVERY DIFFICULTY_UPDATE_EVERY DDP_BUCKET_CAP_MB; do
@@ -192,6 +192,9 @@ SFT_DENSE_DATA="${SFT_DENSE_DATA:-}"
 SFT_DENSE_ABSTENTION_CAP="${SFT_DENSE_ABSTENTION_CAP:-0.04}"
 V8_DENSE_WEIGHT="${V8_DENSE_WEIGHT:-1.0}"
 INCLUDE_V8_DENSE="${INCLUDE_V8_DENSE:-1}"
+V10_DENSE_WEIGHT="${V10_DENSE_WEIGHT:-1.0}"
+INCLUDE_V10_DENSE="${INCLUDE_V10_DENSE:-1}"
+EVAL_RUNTIME_TOOLS="${EVAL_RUNTIME_TOOLS:-0}"
 # ---- v9 (極限高速化パック) ----
 FAST_ARCH="${FAST_ARCH:-off}"
 FFN_ARCH="${FFN_ARCH:-}"
@@ -353,6 +356,8 @@ v8 オプション (0.25b / 0.5b を MODEL_SIZE で指定すると推奨既定�
   --router-bias-start-mult / --router-bias-end-mult <x>  router bias 更新率の始点/終点倍率
   --v8-dense-weight <w>   v8 高密度 SFT の priority 例のオーバーサンプリング倍率 (既定 1.0)
   --no-v8-dense           prepare_sft の v8 超高密度合成 SFT 統合を無効化
+  --v10-dense-weight <w>  v10 高密度 SFT (位取り算数/基礎事実/HTML衛生) の priority 例倍率 (既定 1.0)
+  --no-v10-dense          prepare_sft の v10 超高密度合成 SFT 統合を無効化
   ※ 0.25b 既定 (v8.1): micro_batch=12, seq_len=256, grad_checkpoint=OFF, optimizer-bits 8, LR 8e-4,
      dynamic-batch 8→12 (switch=0.25), router-bias linear (4.0→1.0), SFT_FINAL_FRAC=0.08,
      OOM 降格: mb12/gc0 → mb12/gc1 → mb6/gc1 → mb3/gc1 → mb2/gc1
@@ -533,6 +538,11 @@ while [[ $# -gt 0 ]]; do
     --include-v8-dense) INCLUDE_V8_DENSE=1 ; mark_set INCLUDE_V8_DENSE ;;
     --v8-dense-weight)  need_value "$1" "$#"; V8_DENSE_WEIGHT="$2"; mark_set V8_DENSE_WEIGHT; shift ;;
     --v8-dense-weight=*) V8_DENSE_WEIGHT="${1#*=}"; mark_set V8_DENSE_WEIGHT ;;
+    --no-v10-dense)     INCLUDE_V10_DENSE=0 ; mark_set INCLUDE_V10_DENSE ;;
+    --include-v10-dense) INCLUDE_V10_DENSE=1 ; mark_set INCLUDE_V10_DENSE ;;
+    --v10-dense-weight) need_value "$1" "$#"; V10_DENSE_WEIGHT="$2"; mark_set V10_DENSE_WEIGHT; shift ;;
+    --v10-dense-weight=*) V10_DENSE_WEIGHT="${1#*=}"; mark_set V10_DENSE_WEIGHT ;;
+    --runtime-tools-eval) EVAL_RUNTIME_TOOLS=1 ; mark_set EVAL_RUNTIME_TOOLS ;;
     --grad-checkpoint)  GRAD_CHECKPOINT=1 ; mark_set GRAD_CHECKPOINT ;;
     --no-grad-checkpoint) GRAD_CHECKPOINT=0 ; mark_set GRAD_CHECKPOINT ;;
     --optimizer-bits)   need_value "$1" "$#"; OPTIMIZER_BITS="$2"; mark_set OPTIMIZER_BITS; shift ;;
@@ -698,6 +708,31 @@ case "$PRESET" in
     is_set ROUTER_BIAS_END_MULT || ROUTER_BIAS_END_MULT=1.0
     is_set CORPUS_WEIGHTS || CORPUS_WEIGHTS="wiki_ja=24,fineweb_ja=8,fineweb_edu=14,wiki_en=12,tinystories=1,stack_python=3,code_ja=3,oasst_ja=16,dolly_ja=12,oasst_en=5,dolly_en=5,alpaca_en=5,code_en=1,jp_qa_reasoning=16,jp_curated_chat=24,smol_smoltalk=16,gsm8k_en=6"
     echo "[v9 0.1b_turbo] micro_batch=$MICRO_BATCH seq_len=$SEQ_LEN compile=$COMPILE ce_fp16=$CE_FP16 mtp_ce_every=$MTP_CE_EVERY finite_check_every=$FINITE_CHECK_EVERY difficulty_update_every=$DIFFICULTY_UPDATE_EVERY ddp_bucket_cap_mb=$DDP_BUCKET_CAP_MB sft_final_frac=$SFT_FINAL_FRAC sft_frac=$SFT_FRAC router_bias=$ROUTER_BIAS_SCHEDULE($ROUTER_BIAS_START_MULT->$ROUTER_BIAS_END_MULT)"
+    ;;
+  0.1b_v10)
+    # v10: v9 高速構成 (0.1b_turbo) のまま、10 分予算を回答品質に寄せる SFT 重点スケジュール + v10 高密度データ。
+    #   ・v9 は 600s のうち SFT 18% / 最終高密度 4% だけだった。v10 は SFT 38% / 最終高密度 15% に増やし、
+    #     v10 の位取り算数・基礎事実・HTML 衛生データをこの区間で集中的に学習する。
+    #   ・速度は v9 のベンチ最速構成 (mb32 / compile default / ce-fp16 / mtp-ce-every 4 / attn-window 128)。
+    is_set MICRO_BATCH || MICRO_BATCH=32
+    is_set SEQ_LEN || SEQ_LEN=256
+    is_set COMPILE || COMPILE=default
+    is_set CE_FP16 || CE_FP16=1
+    is_set MTP_CE_EVERY || MTP_CE_EVERY=4
+    is_set ATTN_WINDOW || ATTN_WINDOW=128
+    is_set FINITE_CHECK_EVERY || FINITE_CHECK_EVERY=4
+    is_set DIFFICULTY_UPDATE_EVERY || DIFFICULTY_UPDATE_EVERY=8
+    is_set DDP_BUCKET_CAP_MB || DDP_BUCKET_CAP_MB=100
+    is_set SFT_FRAC || SFT_FRAC=0.38
+    is_set SFT_RATIO || SFT_RATIO=0.85
+    is_set SFT_FINAL_FRAC || SFT_FINAL_FRAC=0.15
+    is_set SFT_DENSE_RATIO || SFT_DENSE_RATIO=0.90
+    is_set SFT_DENSE_ABSTENTION_CAP || SFT_DENSE_ABSTENTION_CAP=0.03
+    is_set ROUTER_BIAS_START_MULT || ROUTER_BIAS_START_MULT=4.0
+    is_set ROUTER_BIAS_END_MULT || ROUTER_BIAS_END_MULT=1.0
+    is_set EVAL_RUNTIME_TOOLS || EVAL_RUNTIME_TOOLS=1
+    is_set CORPUS_WEIGHTS || CORPUS_WEIGHTS="wiki_ja=24,fineweb_ja=8,fineweb_edu=14,wiki_en=12,tinystories=1,stack_python=3,code_ja=3,oasst_ja=16,dolly_ja=12,oasst_en=5,dolly_en=5,alpaca_en=5,code_en=1,jp_qa_reasoning=16,jp_curated_chat=24,smol_smoltalk=16,gsm8k_en=6"
+    echo "[v10 0.1b_v10] micro_batch=$MICRO_BATCH seq_len=$SEQ_LEN compile=$COMPILE ce_fp16=$CE_FP16 mtp_ce_every=$MTP_CE_EVERY attn_window=$ATTN_WINDOW sft_frac=$SFT_FRAC sft_ratio=$SFT_RATIO sft_final_frac=$SFT_FINAL_FRAC sft_dense_ratio=$SFT_DENSE_RATIO runtime_tools_eval=$EVAL_RUNTIME_TOOLS v10_dense=$INCLUDE_V10_DENSE(weight=$V10_DENSE_WEIGHT)"
     ;;
   0.1b)
     # v8.1 0.1b 推奨既定のプリセット化 (env 漏れ防止): router bias 4.0→1.0, SFT_FINAL_FRAC 0.04, abstention cap 0.04
@@ -899,7 +934,7 @@ if [[ "$SFT_ENABLE" == "1" ]]; then
   elif [[ -f "$SFT_DATA" ]]; then
     echo "[OK] 既存の SFT データを使います: $SFT_DATA"
   else
-    echo "[情報] $SFT_DATA が無いので prepare_sft.py で生成します (sources=${SFT_SOURCES:-all} max-per-source=$SFT_MAX_PER_SOURCE max-synthetic-per-source=$MAX_SYNTHETIC_PER_SOURCE practical=$INCLUDE_PRACTICAL v7_dense=$INCLUDE_V7_DENSE v8_dense=$INCLUDE_V8_DENSE)"
+    echo "[情報] $SFT_DATA が無いので prepare_sft.py で生成します (sources=${SFT_SOURCES:-all} max-per-source=$SFT_MAX_PER_SOURCE max-synthetic-per-source=$MAX_SYNTHETIC_PER_SOURCE practical=$INCLUDE_PRACTICAL v7_dense=$INCLUDE_V7_DENSE v8_dense=$INCLUDE_V8_DENSE v10_dense=$INCLUDE_V10_DENSE)"
     SFT_EXTRA=(--out "$SFT_DATA" --max-per-source "$SFT_MAX_PER_SOURCE")
     if [[ "$MAX_SYNTHETIC_PER_SOURCE" != "0" && -n "$MAX_SYNTHETIC_PER_SOURCE" ]]; then SFT_EXTRA+=(--max-synthetic-per-source "$MAX_SYNTHETIC_PER_SOURCE"); fi
     if [[ -n "$SFT_SOURCES" ]]; then SFT_EXTRA+=(--sources "$SFT_SOURCES"); fi
@@ -907,6 +942,8 @@ if [[ "$SFT_ENABLE" == "1" ]]; then
     if [[ "$INCLUDE_V7_DENSE" == "1" ]]; then SFT_EXTRA+=(--include-v7-dense); else SFT_EXTRA+=(--no-v7-dense); fi
     if [[ "$INCLUDE_V8_DENSE" == "1" ]]; then SFT_EXTRA+=(--include-v8-dense); else SFT_EXTRA+=(--no-v8-dense); fi
     if [[ "$V8_DENSE_WEIGHT" != "1.0" && "$V8_DENSE_WEIGHT" != "1" ]]; then SFT_EXTRA+=(--v8-dense-weight "$V8_DENSE_WEIGHT"); fi
+    if [[ "$INCLUDE_V10_DENSE" == "1" ]]; then SFT_EXTRA+=(--include-v10-dense); else SFT_EXTRA+=(--no-v10-dense); fi
+    if [[ "$V10_DENSE_WEIGHT" != "1.0" && "$V10_DENSE_WEIGHT" != "1" ]]; then SFT_EXTRA+=(--v10-dense-weight "$V10_DENSE_WEIGHT"); fi
     run "$PY" scripts/prepare_sft.py "${SFT_EXTRA[@]}"
   fi
 else
@@ -1229,6 +1266,21 @@ if [[ "$EVAL_SUITE" == "1" ]]; then
     else
       if ! "$PY" scripts/eval_suite.py --bundle "$OUT_DIR" --suite eval/regression_v8_1_userlog.json --out "$OUT_DIR/eval_regression_v8_1.json" --seed 20261223; then
         echo "[注意] 回帰 eval_suite.py が失敗しました（学習自体は完了しています）"
+      fi
+    fi
+  fi
+  # v10: 推論時ツール (計算器 + 反復/HTML タグ反復カット) を適用した評価も保存する
+  if [[ "$EVAL_RUNTIME_TOOLS" == "1" ]]; then
+    if [[ "$DRY_RUN" == 1 ]]; then
+      printf '  [dry-run] %s scripts/eval_suite.py --bundle %s --suite %s --out %s/eval_suite_tools.json --seed 20261223 --runtime-tools\n' "$PY" "$OUT_DIR" "$EVAL_SUITE_FILE" "$OUT_DIR"
+    else
+      if ! "$PY" scripts/eval_suite.py --bundle "$OUT_DIR" --suite "$EVAL_SUITE_FILE" --out "$OUT_DIR/eval_suite_tools.json" --seed 20261223 --runtime-tools; then
+        echo "[注意] eval_suite.py (--runtime-tools) が失敗しました"
+      fi
+      if [[ -f eval/regression_v8_1_userlog.json ]]; then
+        if ! "$PY" scripts/eval_suite.py --bundle "$OUT_DIR" --suite eval/regression_v8_1_userlog.json --out "$OUT_DIR/eval_regression_v8_1_tools.json" --seed 20261223 --runtime-tools; then
+          echo "[注意] 回帰 eval_suite.py (--runtime-tools) が失敗しました"
+        fi
       fi
     fi
   fi

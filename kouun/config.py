@@ -393,6 +393,15 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         n_routed_experts=12, top_k=2, expert_ff=192, n_expert_groups=4, top_k_groups=2,
         max_seq_len=4096,
     ),
+    # v10: v9 0.1b_turbo と同じ高速アーキテクチャのまま、10 分予算の SFT 重点スケジュールと
+    #   v10 高密度 SFT (位取り算数 / 基礎事実 / HTML 衛生) を使うプリセット。
+    "0.1b_v10": dict(
+        n_layers=12, d_model=512, n_q_heads=8, n_kv_heads=2, head_dim=64,
+        layer_pattern=("attn",),
+        ffn_arch="dense", dense_ff=576,
+        n_routed_experts=12, top_k=2, expert_ff=192, n_expert_groups=4, top_k_groups=2,
+        max_seq_len=4096,
+    ),
     # v8 主役 0.25B: 20 層 [SSM 15 → Attn 5] / 768 / 12-3 / 12 experts top2 / ff288 / vocab 16,384
     #   総 ~254M / active ~121M（T4 15.36 GiB × 2 枚で余裕をもって収まり 10〜20 分ランの主役）
     "0.25b": dict(

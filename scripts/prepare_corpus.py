@@ -646,6 +646,22 @@ def build_plan(profile: str, selected: List[str], scale: float = 1.0,
     return plan
 
 
+_MARKUP_TAG_RE = re.compile(r"<[A-Za-z!/][^>\n]{0,60}>")
+
+
+def _is_markup_dump(text: str, max_tags: int = 6, max_ratio: float = 0.12) -> bool:
+    """v10: HTML/XML タグが多すぎる文書 (タグ反復ループの学習源) を弾く。"""
+    s = str(text or "")
+    if "<" not in s or ">" not in s:
+        return False
+    tags = _MARKUP_TAG_RE.findall(s)
+    if len(tags) >= max_tags:
+        return True
+    if tags and sum(len(t) for t in tags) / max(1, len(s)) > max_ratio:
+        return True
+    return False
+
+
 def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = None,
                  min_chars: int = 20, dry_run: bool = False, retries: int = 1,
                  verbose: bool = True, dedup_filter: Any = None,
@@ -731,6 +747,10 @@ def fetch_source(item: Dict[str, Any], out_dir: str, max_docs: Optional[int] = N
                             v7_stats["reasons"][r] = int(v7_stats["reasons"].get(r, 0)) + 1
                             continue
                     if not text or len(text) < min_chars:
+                        skipped_short += 1
+                        continue
+                    # v10: HTML/XML タグだらけの Web 文書を除外 (タグ反復ループの学習源を減らす)
+                    if not clean_code and _is_markup_dump(text):
                         skipped_short += 1
                         continue
                     if dedup_filter is not None:
